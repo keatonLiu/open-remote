@@ -23,8 +23,12 @@ public:
     explicit SignalBarsWidget(QWidget* parent = nullptr);
     void SetRttMs(double rtt_ms, bool connected);
 
+signals:
+    void clicked();
+
 protected:
     void paintEvent(QPaintEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
 
 private:
     int bars_ = 4;

@@ -32,6 +32,19 @@ endif()
 if(WIN32 OR APPLE)
     find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network)
 
+    # macOS 26+ SDK removed the legacy AGL.framework; strip it from Qt6's imported targets if present.
+    if(APPLE)
+        foreach(_qt_tgt IN ITEMS WrapOpenGL::WrapOpenGL Qt6::Gui Qt6::OpenGL)
+            if(TARGET ${_qt_tgt})
+                get_target_property(_tgt_libs ${_qt_tgt} INTERFACE_LINK_LIBRARIES)
+                if(_tgt_libs)
+                    list(REMOVE_ITEM _tgt_libs "-framework AGL" "AGL")
+                    set_target_properties(${_qt_tgt} PROPERTIES INTERFACE_LINK_LIBRARIES "${_tgt_libs}")
+                endif()
+            endif()
+        endforeach()
+    endif()
+
     set(CLIENT_COMMON_SRCS
         common/udp_transport.cpp
         engine/remote_host.cpp

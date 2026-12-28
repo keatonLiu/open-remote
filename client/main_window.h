@@ -63,6 +63,8 @@ private:
     void DeleteDevice(const QString& dev_id);
     void RebuildDeviceViews();
     void RefreshSelectedDeviceHero();
+    void CopyWithFeedback(const QString& text, QPushButton* btn, const QString& done_text = QStringLiteral("✓ 已复制"));
+    QString FormatDeviceId(const QString& raw) const;
     QString LookupAlias(const QString& dev_id) const;
     QString GenerateDeviceId() const;
     QString GeneratePassword() const;
@@ -91,26 +93,25 @@ private:
     bool ignore_next_host_clip_ = false;
     QString last_host_clip_;
 
+    // Top Header Bar
+    QLabel* top_status_pill_ = nullptr;
+
     // Left Sidebar (Screenshot-matched)
     QVBoxLayout* sidebar_devices_layout_ = nullptr;
     QPushButton* nav_all_devices_btn_ = nullptr;
     QPushButton* nav_assist_btn_ = nullptr;
     QPushButton* nav_favorites_btn_ = nullptr;
     QPushButton* nav_settings_btn_ = nullptr;
-    QPushButton* nav_logs_btn_ = nullptr;
     QStackedWidget* pages_ = nullptr;
 
-    QLabel* signal_status_lbl_ = nullptr;
-    QLabel* nat_badge_lbl_ = nullptr;
-
-    // Page 0: Device Detail Hero View (Screenshot-matched!)
+    // Page 0: Device Detail Hero View (1:1 Screenshot-matched!)
     QLabel* hero_status_pill_ = nullptr;
     QLabel* hero_device_name_ = nullptr;
-    QPushButton* hero_star_btn_ = nullptr;
-    QPushButton* hero_rename_btn_ = nullptr;
+    QPushButton* hero_more_btn_ = nullptr;
     QFrame* hero_banner_ = nullptr;
+    QLabel* hero_banner_tag_ = nullptr;
     QLabel* hero_banner_lbl_ = nullptr;
-    QPushButton* hero_banner_disc_btn_ = nullptr;
+    QPushButton* hero_banner_btn_ = nullptr;
     QLabel* hero_center_status_lbl_ = nullptr;
     QPushButton* hero_primary_btn_ = nullptr;
     QPushButton* hero_viewonly_btn_ = nullptr;
@@ -125,6 +126,7 @@ private:
     QCheckBox* default_privacy_chk_ = nullptr;
 
     // Page 1: Remote Assist & History
+    QLabel* assist_my_id_lbl_ = nullptr;
     QLineEdit* target_id_edit_ = nullptr;
     QLineEdit* target_pwd_edit_ = nullptr;
     QComboBox* init_quality_combo_ = nullptr;

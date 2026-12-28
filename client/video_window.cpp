@@ -4,6 +4,7 @@
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QFormLayout>
+#include <QGraphicsDropShadowEffect>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -110,6 +111,12 @@ QFrame* MakeDivider(QWidget* parent) {
 SignalBarsWidget::SignalBarsWidget(QWidget* parent) : QWidget(parent) {
     setFixedSize(18, 16);
     setStyleSheet("background:transparent;");
+    setCursor(Qt::PointingHandCursor);
+}
+
+void SignalBarsWidget::mousePressEvent(QMouseEvent* event) {
+    emit clicked();
+    QWidget::mousePressEvent(event);
 }
 
 void SignalBarsWidget::SetRttMs(double rtt_ms, bool connected) {
@@ -436,20 +443,22 @@ void VideoWindow::BuildFloatingTopBar() {
     top_display_layout_->addWidget(scr1);
     hb->addWidget(top_display_tabs_);
 
-    // Signal strength + live session duration capsule (click to toggle Latency Popover!)
-    auto* sig_wrap = new QWidget(hub_bar_);
-    sig_wrap->setStyleSheet("background:transparent;");
-    auto* sig_lay = new QHBoxLayout(sig_wrap);
-    sig_lay->setContentsMargins(4, 0, 2, 0);
-    sig_lay->setSpacing(5);
-    top_signal_bars_ = new SignalBarsWidget(sig_wrap);
+    // Signal strength + live session duration capsule (click anywhere on bars or time to toggle Latency Popover!)
+    auto* sig_pill = new QFrame(hub_bar_);
+    sig_pill->setObjectName("SignalTimerPill");
+    auto* sig_lay = new QHBoxLayout(sig_pill);
+    sig_lay->setContentsMargins(8, 3, 8, 3);
+    sig_lay->setSpacing(6);
+    top_signal_bars_ = new SignalBarsWidget(sig_pill);
+    connect(top_signal_bars_, &SignalBarsWidget::clicked, this, &VideoWindow::onToggleLatencyPopover);
     sig_lay->addWidget(top_signal_bars_);
-    signal_capsule_btn_ = new QPushButton(QStringLiteral("00:00:00"), sig_wrap);
-    signal_capsule_btn_->setProperty("class", "SignalCapsuleBtn");
+    signal_capsule_btn_ = new QPushButton(QStringLiteral("00:00:00"), sig_pill);
+    signal_capsule_btn_->setStyleSheet("background:transparent; color:#334155; border:none; padding:0px; font-family:Consolas,'SF Mono',monospace; font-size:12px; font-weight:600;");
+    signal_capsule_btn_->setCursor(Qt::PointingHandCursor);
     signal_capsule_btn_->setToolTip(QStringLiteral("点击查看网络延时与编解码详情"));
     connect(signal_capsule_btn_, &QPushButton::clicked, this, &VideoWindow::onToggleLatencyPopover);
     sig_lay->addWidget(signal_capsule_btn_);
-    hb->addWidget(sig_wrap);
+    hb->addWidget(sig_pill);
 
     // Control Center trigger button (right side of floating bar)
     hub_cc_btn_ = new QPushButton(QStringLiteral("⚙ 控制中心"), hub_bar_);
@@ -480,6 +489,11 @@ void VideoWindow::BuildLatencyPopover() {
     latency_popover_ = new QFrame(canvas_);
     latency_popover_->setObjectName("LatencyPopover");
     latency_popover_->setFixedWidth(316);
+    auto* lp_shadow = new QGraphicsDropShadowEffect(latency_popover_);
+    lp_shadow->setBlurRadius(26);
+    lp_shadow->setOffset(0, 6);
+    lp_shadow->setColor(QColor(15, 23, 42, 48));
+    latency_popover_->setGraphicsEffect(lp_shadow);
 
     auto* root = new QVBoxLayout(latency_popover_);
     root->setContentsMargins(20, 16, 20, 18);
@@ -549,6 +563,8 @@ void VideoWindow::BuildLatencyPopover() {
     pop_os_val_->setText(QSysInfo::prettyProductName());
     pop_ctrl_ip_val_->setText(local_pub_ip_.isEmpty() ? QStringLiteral("127.0.0.1") : local_pub_ip_);
     pop_host_ip_val_->setText(remote_pub_ip_.isEmpty() ? QStringLiteral("--") : remote_pub_ip_);
+    pop_ctrl_ip_val_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    pop_host_ip_val_->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
     latency_popover_->adjustSize();
     latency_popover_->hide();
@@ -558,6 +574,11 @@ void VideoWindow::BuildControlCenterPanel() {
     cc_panel_ = new QFrame(canvas_);
     cc_panel_->setObjectName("ControlCenterPanel");
     cc_panel_->setFixedWidth(366);
+    auto* cc_shadow = new QGraphicsDropShadowEffect(cc_panel_);
+    cc_shadow->setBlurRadius(26);
+    cc_shadow->setOffset(0, 6);
+    cc_shadow->setColor(QColor(15, 23, 42, 48));
+    cc_panel_->setGraphicsEffect(cc_shadow);
     auto* lay = new QVBoxLayout(cc_panel_);
     lay->setContentsMargins(16, 14, 16, 16);
     lay->setSpacing(11);
@@ -724,22 +745,22 @@ void VideoWindow::RepositionOverlays() {
     if (!canvas_ || !hub_bar_) return;
     hub_bar_->adjustSize();
     int margin_r = 16;
-    int margin_t = 10;
-    int hx = std::max(8, canvas_->width() - hub_bar_->width() - margin_r);
-    hub_bar_->move(hx, margin_t);
+    // Dock cleanly at top-center (matching screenshot top floating bar)
+    int hx = std::max(8, (canvas_->width() - hub_bar_->width()) / 2);
+    hub_bar_->move(hx, 0);
     hub_bar_->raise();
 
-    int pop_y = margin_t + hub_bar_->height() + 8;
+    int pop_y = hub_bar_->height() + 8;
 
     if (latency_popover_) {
         latency_popover_->adjustSize();
-        int lx = std::max(8, std::min(hx, canvas_->width() - latency_popover_->width() - margin_r));
+        int lx = std::max(8, std::min(hx + 24, canvas_->width() - latency_popover_->width() - margin_r));
         latency_popover_->move(lx, pop_y);
         latency_popover_->raise();
     }
     if (cc_panel_) {
         cc_panel_->adjustSize();
-        int cx = std::max(8, canvas_->width() - cc_panel_->width() - margin_r);
+        int cx = std::max(8, std::min(hx + hub_bar_->width() - cc_panel_->width(), canvas_->width() - cc_panel_->width() - margin_r));
         cc_panel_->move(cx, pop_y);
         cc_panel_->raise();
     }

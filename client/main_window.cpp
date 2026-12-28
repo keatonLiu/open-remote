@@ -5,12 +5,21 @@
 #include <QDateTime>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGraphicsDropShadowEffect>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLinearGradient>
+#include <QMenu>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPixmap>
+#include <QPolygonF>
+#include <QPointer>
 #include <QRandomGenerator>
 #include <QScrollArea>
 #include <QSettings>
@@ -22,17 +31,321 @@
 namespace uuremote {
 
 namespace {
+
 constexpr const char* kSelfDeviceKey = "__SELF__";
+
+// Clean custom-painted vector brand logo (matches top-left blue geometric mark)
+class BrandLogoWidget : public QWidget {
+public:
+    explicit BrandLogoWidget(QWidget* parent = nullptr) : QWidget(parent) {
+        setFixedSize(24, 24);
+        setStyleSheet("background:transparent;");
+    }
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(Qt::NoPen);
+
+        QPolygonF leftWing;
+        leftWing << QPointF(3, 5) << QPointF(14, 10) << QPointF(9, 20);
+        p.setBrush(QColor(43, 117, 243));
+        p.drawPolygon(leftWing);
+
+        QPolygonF rightWing;
+        rightWing << QPointF(21, 4) << QPointF(14, 10) << QPointF(19, 18);
+        p.setBrush(QColor(86, 165, 255));
+        p.drawPolygon(rightWing);
+    }
+};
+
+// Crisp vector icons painted onto QIcon (zero blurry monochrome emoji)
+QIcon MakeVectorIcon(const QString& kind, const QColor& color = QColor(43, 117, 243), int sz = 18) {
+    QPixmap pm(sz * 2, sz * 2);
+    pm.setDevicePixelRatio(2.0);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    if (kind == "all_devices") {
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        p.drawEllipse(QRectF(2.5, 2.5, 5.5, 5.5));
+        p.drawEllipse(QRectF(10.0, 2.5, 5.5, 5.5));
+        p.drawEllipse(QRectF(2.5, 10.0, 5.5, 5.5));
+        p.setBrush(color.lighter(135));
+        p.drawEllipse(QRectF(10.0, 10.0, 5.5, 5.5));
+    } else if (kind == "assist") {
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        p.drawRoundedRect(QRectF(2, 3, 9, 8), 2, 2);
+        p.setBrush(color.lighter(130));
+        p.drawRoundedRect(QRectF(7, 7, 9, 8), 2, 2);
+    } else if (kind == "favorite") {
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        p.drawRoundedRect(QRectF(3, 2, 12, 14), 2.5, 2.5);
+        p.setBrush(Qt::white);
+        QPolygonF star;
+        star << QPointF(9, 4.8) << QPointF(10.2, 7.4) << QPointF(13.0, 7.7)
+             << QPointF(10.9, 9.6) << QPointF(11.5, 12.3) << QPointF(9, 10.9)
+             << QPointF(6.5, 12.3) << QPointF(7.1, 9.6) << QPointF(5.0, 7.7)
+             << QPointF(7.8, 7.4);
+        p.drawPolygon(star);
+    } else if (kind == "settings") {
+        QPen pen(color, 1.6);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(QPointF(9, 9), 5.6, 5.6);
+        p.drawEllipse(QPointF(9, 9), 2.2, 2.2);
+    } else if (kind == "monitor_outline") {
+        QPen pen(color, 1.5);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(QRectF(2, 3, 14, 10), 2, 2);
+        p.drawLine(QPointF(6, 15.5), QPointF(12, 15.5));
+    } else if (kind == "shield") {
+        QPen pen(color, 1.5);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        QPainterPath path;
+        path.moveTo(9, 2.5);
+        path.lineTo(15, 5);
+        path.lineTo(15, 9.5);
+        path.quadTo(15, 14, 9, 16);
+        path.quadTo(3, 14, 3, 9.5);
+        path.lineTo(3, 5);
+        path.closeSubpath();
+        p.drawPath(path);
+    } else if (kind == "copy") {
+        QPen pen(color, 1.5);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(QRectF(6, 5.5, 9, 10), 1.8, 1.8);
+        p.drawRoundedRect(QRectF(3, 2.5, 9, 10), 1.8, 1.8);
+    } else if (kind == "grid") {
+        QPen pen(color, 1.5);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(QRectF(2.5, 2.5, 5.2, 5.2), 1.2, 1.2);
+        p.drawRoundedRect(QRectF(10.2, 2.5, 5.2, 5.2), 1.2, 1.2);
+        p.drawRoundedRect(QRectF(2.5, 10.2, 5.2, 5.2), 1.2, 1.2);
+        p.drawRoundedRect(QRectF(10.2, 10.2, 5.2, 5.2), 1.2, 1.2);
+    } else if (kind == "play_screen") {
+        QPen pen(color, 1.5);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(QRectF(2, 3.5, 14, 11), 2, 2);
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        QPolygonF tri;
+        tri << QPointF(7.5, 6.5) << QPointF(12.2, 9.0) << QPointF(7.5, 11.5);
+        p.drawPolygon(tri);
+    }
+    return QIcon(pm);
 }
+
+// Screenshot-matched sidebar device row (left 3px blue bar + green dot + OS icon + name + session pill)
+class SidebarDeviceButton : public QPushButton {
+public:
+    SidebarDeviceButton(const QString& dev_id, const QString& label,
+                        bool online, bool active_session, bool is_mac_hint, QWidget* parent = nullptr)
+        : QPushButton(parent), dev_id_(dev_id), label_(label),
+          online_(online), active_session_(active_session), is_mac_(is_mac_hint)
+    {
+        setFixedHeight(38);
+        setCursor(Qt::PointingHandCursor);
+        setProperty("dev_id", dev_id);
+        setFlat(true);
+    }
+
+    void SetSelected(bool sel) {
+        selected_ = sel;
+        update();
+    }
+
+protected:
+    void enterEvent(QEnterEvent* e) override {
+        hovered_ = true;
+        update();
+        QPushButton::enterEvent(e);
+    }
+    void leaveEvent(QEvent* e) override {
+        hovered_ = false;
+        update();
+        QPushButton::leaveEvent(e);
+    }
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        // Background pill
+        if (selected_) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(227, 236, 248));
+            p.drawRoundedRect(rect().adjusted(4, 1, -2, -1), 8, 8);
+
+            // Far-left crisp 3px vertical blue bar (matches screenshot)
+            p.setBrush(QColor(43, 117, 243));
+            p.drawRoundedRect(QRectF(0, 10, 3.2, height() - 20), 1.6, 1.6);
+        } else if (hovered_) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(233, 239, 248));
+            p.drawRoundedRect(rect().adjusted(4, 1, -2, -1), 8, 8);
+        }
+
+        // Tiny status dot
+        if (online_) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(34, 197, 94));
+            p.drawEllipse(QPointF(15, height() / 2.0), 3.0, 3.0);
+        }
+
+        // Rounded OS badge (20x20)
+        QRectF badge(24, (height() - 20) / 2.0, 20, 20);
+        p.setPen(Qt::NoPen);
+        p.setBrush(online_ ? QColor(43, 117, 243) : QColor(190, 197, 208));
+        p.drawRoundedRect(badge, 5, 5);
+
+        // Crisp white OS glyph inside badge
+        p.setBrush(Qt::white);
+        if (is_mac_) {
+            // Simple clean Apple/Mac rounded emblem
+            p.drawEllipse(QRectF(badge.x() + 5.2, badge.y() + 6.5, 9.6, 9.2));
+            p.drawRoundedRect(QRectF(badge.x() + 9.2, badge.y() + 3.5, 2.2, 3.2), 1.0, 1.0);
+        } else {
+            // 4-pane Windows grid
+            double bx = badge.x() + 5.0;
+            double by = badge.y() + 5.0;
+            p.drawRect(QRectF(bx, by, 4.4, 4.4));
+            p.drawRect(QRectF(bx + 5.6, by, 4.4, 4.4));
+            p.drawRect(QRectF(bx, by + 5.6, 4.4, 4.4));
+            p.drawRect(QRectF(bx + 5.6, by + 5.6, 4.4, 4.4));
+        }
+
+        // Optional right connected badge [1]
+        int right_limit = width() - 10;
+        if (active_session_) {
+            QRectF tag(width() - 36, (height() - 20) / 2.0, 26, 20);
+            p.setBrush(QColor(232, 242, 255));
+            p.setPen(QPen(QColor(156, 194, 250), 1.0));
+            p.drawRoundedRect(tag, 5, 5);
+            p.setPen(QColor(29, 99, 219));
+            QFont tf = font();
+            tf.setPixelSize(11);
+            tf.setBold(true);
+            p.setFont(tf);
+            p.drawText(tag, Qt::AlignCenter, QStringLiteral("●1"));
+            right_limit = static_cast<int>(tag.left()) - 6;
+        }
+
+        // Device name (elided)
+        QFont f = font();
+        f.setPixelSize(13);
+        f.setWeight(selected_ ? QFont::DemiBold : QFont::Normal);
+        p.setFont(f);
+        p.setPen(online_ ? QColor(31, 35, 41) : QColor(126, 134, 148));
+        QRect text_rect(52, 0, qMax(20, right_limit - 52), height());
+        QString elided = p.fontMetrics().elidedText(label_, Qt::ElideRight, text_rect.width());
+        p.drawText(text_rect, Qt::AlignVCenter | Qt::AlignLeft, elided);
+    }
+
+private:
+    QString dev_id_;
+    QString label_;
+    bool online_ = true;
+    bool active_session_ = false;
+    bool is_mac_ = false;
+    bool selected_ = false;
+    bool hovered_ = false;
+};
+
+// Screenshot-matched Hero Preview Backdrop (atmospheric sunset dusk gradient + crisp vector monitor+waves icon)
+class HeroBackdropWidget : public QFrame {
+public:
+    explicit HeroBackdropWidget(QWidget* parent = nullptr) : QFrame(parent) {
+        setMinimumHeight(248);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        QPainterPath clip;
+        clip.addRoundedRect(QRectF(rect()), 11, 11);
+        // Keep bottom corners square so it meets the white bottom bar seamlessly
+        clip.addRect(QRectF(0, height() - 14, width(), 14));
+        p.setClipPath(clip);
+
+        // Warm sunset-dusk atmospheric backdrop matching the screenshot's aesthetic
+        QLinearGradient sky(0, 0, width(), height());
+        sky.setColorAt(0.0, QColor(88, 76, 66));
+        sky.setColorAt(0.35, QColor(122, 86, 56));
+        sky.setColorAt(0.70, QColor(68, 56, 52));
+        sky.setColorAt(1.0, QColor(28, 36, 48));
+        p.fillRect(rect(), sky);
+
+        // Soft golden horizon glow
+        QRadialGradient sun(width() * 0.66, height() * 0.56, width() * 0.45);
+        sun.setColorAt(0.0, QColor(244, 174, 96, 115));
+        sun.setColorAt(0.55, QColor(178, 108, 62, 55));
+        sun.setColorAt(1.0, QColor(24, 32, 44, 0));
+        p.fillRect(rect(), sun);
+
+        // Subtle dark horizon water/hill silhouette at bottom 36%
+        QPainterPath hills;
+        double hy = height() * 0.68;
+        hills.moveTo(0, height());
+        hills.lineTo(0, hy + 8);
+        hills.quadTo(width() * 0.25, hy - 14, width() * 0.52, hy + 6);
+        hills.quadTo(width() * 0.78, hy + 20, width(), hy - 4);
+        hills.lineTo(width(), height());
+        hills.closeSubpath();
+        p.fillPath(hills, QColor(22, 26, 34, 150));
+
+        // Subtle scrim for crisp readability of white icon/text/CTA
+        p.fillRect(rect(), QColor(18, 22, 30, 72));
+    }
+};
+
+// Crisp white vector Monitor + Wi-Fi waves icon centered inside HeroBackdrop (exact match to screenshot)
+class HeroMonitorIcon : public QWidget {
+public:
+    explicit HeroMonitorIcon(QWidget* parent = nullptr) : QWidget(parent) {
+        setFixedSize(64, 56);
+        setStyleSheet("background:transparent;");
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        QPen pen(QColor(255, 255, 255, 235), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+
+        // Wi-Fi / Remote signal arcs above monitor
+        p.drawArc(QRectF(24, 6, 16, 12), 30 * 16, 120 * 16);
+        p.drawArc(QRectF(18, 1, 28, 20), 32 * 16, 116 * 16);
+
+        // Rounded monitor screen frame
+        p.drawRoundedRect(QRectF(10, 18, 44, 28), 5.5, 5.5);
+        // Monitor stand bar
+        p.drawLine(QPointF(21, 52), QPointF(43, 52));
+    }
+};
+
+} // namespace
 
 MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     : QMainWindow(parent), profile_name_(profile_name), selected_device_id_(kSelfDeviceKey)
 {
     setWindowTitle(profile_name_ == "default"
-        ? QStringLiteral("OpenRemote 远程控制")
-        : QStringLiteral("OpenRemote 远程控制 [%1]").arg(profile_name_));
-    resize(1020, 680);
-    setMinimumSize(880, 580);
+        ? QStringLiteral("OpenRemote")
+        : QStringLiteral("OpenRemote [%1]").arg(profile_name_));
+    resize(1040, 690);
+    setMinimumSize(900, 600);
 
     host_transport_.BindLocal(0);
     viewer_transport_.BindLocal(0);
@@ -81,195 +394,316 @@ QString MainWindow::GeneratePassword() const {
     return QString::number(v);
 }
 
+QString MainWindow::FormatDeviceId(const QString& raw) const {
+    if (raw.size() == 9) {
+        return raw.mid(0, 3) + " " + raw.mid(3, 3) + " " + raw.mid(6, 3);
+    }
+    return raw;
+}
+
+void MainWindow::CopyWithFeedback(const QString& text, QPushButton* btn, const QString& done_text) {
+    if (text.isEmpty()) return;
+    if (auto* cb = QApplication::clipboard()) {
+        cb->setText(text, QClipboard::Clipboard);
+    }
+    onAppendLog(QStringLiteral("[剪贴板] 已复制: %1").arg(text));
+
+    if (!btn) return;
+    QString orig = btn->property("orig_text").toString();
+    if (orig.isEmpty()) {
+        orig = btn->text();
+        btn->setProperty("orig_text", orig);
+    }
+    btn->setText(done_text);
+    QPointer<QPushButton> safe_btn(btn);
+    QTimer::singleShot(1600, this, [safe_btn, orig]() {
+        if (safe_btn) safe_btn->setText(orig);
+    });
+}
+
 void MainWindow::BuildUi() {
     auto* central = new QWidget(this);
-    auto* root = new QHBoxLayout(central);
-    root->setContentsMargins(0, 0, 0, 0);
-    root->setSpacing(0);
+    auto* outer = new QVBoxLayout(central);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
 
-    // ================= Left Sidebar (Screenshot-matched Light Frost) =================
+    // ================= 1. Unified Top Header Bar (Matches Screenshot) =================
+    auto* top_bar = new QFrame(central);
+    top_bar->setObjectName("TopHeaderBar");
+    top_bar->setFixedHeight(48);
+    auto* tb_lay = new QHBoxLayout(top_bar);
+    tb_lay->setContentsMargins(16, 0, 14, 0);
+    tb_lay->setSpacing(8);
+
+    tb_lay->addWidget(new BrandLogoWidget(top_bar));
+    auto* brand_title = new QLabel(QStringLiteral("OpenRemote"), top_bar);
+    brand_title->setObjectName("BrandTitle");
+    tb_lay->addWidget(brand_title);
+    tb_lay->addStretch(1);
+
+    top_status_pill_ = new QLabel(QStringLiteral("○ 正在连接信令..."), top_bar);
+    top_status_pill_->setStyleSheet("background-color:#EAEFF7; color:#4E5969; border-radius:11px; padding:4px 10px; font-size:11px; font-weight:600;");
+    tb_lay->addWidget(top_status_pill_);
+
+    auto* top_dev_btn = new QPushButton(QStringLiteral("开始协助"), top_bar);
+    top_dev_btn->setProperty("class", "TopIconBtn");
+    top_dev_btn->setIcon(MakeVectorIcon("assist", QColor(78, 89, 105), 15));
+    connect(top_dev_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(1); });
+    tb_lay->addWidget(top_dev_btn);
+
+    auto* top_log_btn = new QPushButton(QStringLiteral("日志"), top_bar);
+    top_log_btn->setProperty("class", "TopIconBtn");
+    connect(top_log_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(4); });
+    tb_lay->addWidget(top_log_btn);
+
+    auto* top_set_btn = new QPushButton(QStringLiteral("≡"), top_bar);
+    top_set_btn->setProperty("class", "TopIconBtn");
+    top_set_btn->setToolTip(QStringLiteral("网络与系统设置"));
+    connect(top_set_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(3); });
+    tb_lay->addWidget(top_set_btn);
+
+    outer->addWidget(top_bar);
+
+    // ================= 2. Body: Left Sidebar + Right Pure White Canvas =================
+    auto* body = new QHBoxLayout();
+    body->setContentsMargins(0, 0, 0, 0);
+    body->setSpacing(0);
+
+    // ---------- Left Sidebar (#F4F6FA, clean & faithful to screenshot) ----------
     auto* sidebar = new QWidget(central);
     sidebar->setObjectName("Sidebar");
     sidebar->setFixedWidth(232);
     auto* sb_lay = new QVBoxLayout(sidebar);
-    sb_lay->setContentsMargins(12, 16, 12, 14);
-    sb_lay->setSpacing(4);
+    sb_lay->setContentsMargins(10, 12, 10, 10);
+    sb_lay->setSpacing(3);
 
-    // Brand row
-    auto* brand_row = new QHBoxLayout();
-    brand_row->setContentsMargins(6, 0, 6, 10);
-    auto* brand_icon = new QLabel(QStringLiteral("◆"), sidebar);
-    brand_icon->setStyleSheet("color:#2B75F3; font-size:20px; font-weight:800; background:transparent;");
-    brand_row->addWidget(brand_icon);
-    auto* brand_title = new QLabel(QStringLiteral("OpenRemote"), sidebar);
-    brand_title->setObjectName("BrandTitle");
-    brand_row->addWidget(brand_title);
-    brand_row->addStretch(1);
-    sb_lay->addLayout(brand_row);
-
-    // Group 1: 我的设备
-    auto* g1 = new QLabel(QStringLiteral("💻  我的设备"), sidebar);
-    g1->setProperty("class", "GroupHeader");
-    sb_lay->addWidget(g1);
+    // Group 1 header: 我的设备  ^
+    auto* g1_row = new QHBoxLayout();
+    g1_row->setContentsMargins(6, 2, 8, 4);
+    auto* g1_ico = new QLabel(sidebar);
+    g1_ico->setPixmap(MakeVectorIcon("monitor_outline", QColor(78, 89, 105), 16).pixmap(16, 16));
+    g1_ico->setStyleSheet("background:transparent;");
+    g1_row->addWidget(g1_ico);
+    auto* g1_lbl = new QLabel(QStringLiteral("我的设备"), sidebar);
+    g1_lbl->setProperty("class", "GroupHeader");
+    g1_row->addWidget(g1_lbl);
+    g1_row->addStretch(1);
+    auto* g1_chev = new QLabel(QStringLiteral("⌃"), sidebar);
+    g1_chev->setStyleSheet("color:#86909C; font-size:12px; background:transparent;");
+    g1_row->addWidget(g1_chev);
+    sb_lay->addLayout(g1_row);
 
     auto* dev_scroll = new QScrollArea(sidebar);
     dev_scroll->setWidgetResizable(true);
-    dev_scroll->setMaximumHeight(240);
+    dev_scroll->setMaximumHeight(248);
     auto* dev_holder = new QWidget(dev_scroll);
     dev_holder->setStyleSheet("background:transparent;");
     sidebar_devices_layout_ = new QVBoxLayout(dev_holder);
     sidebar_devices_layout_->setContentsMargins(0, 0, 0, 0);
-    sidebar_devices_layout_->setSpacing(3);
+    sidebar_devices_layout_->setSpacing(2);
     dev_scroll->setWidget(dev_holder);
     sb_lay->addWidget(dev_scroll);
 
-    nav_all_devices_btn_ = new QPushButton(QStringLiteral("  ⊞  全部设备"), sidebar);
+    nav_all_devices_btn_ = new QPushButton(QStringLiteral("  全部设备"), sidebar);
     nav_all_devices_btn_->setProperty("class", "NavBtn");
+    nav_all_devices_btn_->setIcon(MakeVectorIcon("all_devices", QColor(43, 117, 243), 16));
+    nav_all_devices_btn_->setIconSize(QSize(16, 16));
     connect(nav_all_devices_btn_, &QPushButton::clicked, this, [this]() { onSwitchPage(1); });
     sb_lay->addWidget(nav_all_devices_btn_);
 
-    sb_lay->addSpacing(8);
+    sb_lay->addSpacing(10);
 
-    // Group 2: 远程协助
-    auto* g2 = new QLabel(QStringLiteral("🔗  远程协助"), sidebar);
-    g2->setProperty("class", "GroupHeader");
-    sb_lay->addWidget(g2);
+    // Group 2 header: 远程协助  ^
+    auto* g2_row = new QHBoxLayout();
+    g2_row->setContentsMargins(6, 2, 8, 4);
+    auto* g2_ico = new QLabel(sidebar);
+    g2_ico->setPixmap(MakeVectorIcon("grid", QColor(78, 89, 105), 15).pixmap(15, 15));
+    g2_ico->setStyleSheet("background:transparent;");
+    g2_row->addWidget(g2_ico);
+    auto* g2_lbl = new QLabel(QStringLiteral("远程协助"), sidebar);
+    g2_lbl->setProperty("class", "GroupHeader");
+    g2_row->addWidget(g2_lbl);
+    g2_row->addStretch(1);
+    auto* g2_chev = new QLabel(QStringLiteral("⌃"), sidebar);
+    g2_chev->setStyleSheet("color:#86909C; font-size:12px; background:transparent;");
+    g2_row->addWidget(g2_chev);
+    sb_lay->addLayout(g2_row);
 
-    nav_assist_btn_ = new QPushButton(QStringLiteral("  ↗  开始协助"), sidebar);
+    nav_assist_btn_ = new QPushButton(QStringLiteral("  开始协助"), sidebar);
     nav_assist_btn_->setProperty("class", "NavBtn");
+    nav_assist_btn_->setIcon(MakeVectorIcon("assist", QColor(43, 117, 243), 16));
+    nav_assist_btn_->setIconSize(QSize(16, 16));
     connect(nav_assist_btn_, &QPushButton::clicked, this, [this]() { onSwitchPage(1); });
     sb_lay->addWidget(nav_assist_btn_);
 
-    nav_favorites_btn_ = new QPushButton(QStringLiteral("  ★  收藏设备"), sidebar);
+    nav_favorites_btn_ = new QPushButton(QStringLiteral("  收藏设备"), sidebar);
     nav_favorites_btn_->setProperty("class", "NavBtn");
+    nav_favorites_btn_->setIcon(MakeVectorIcon("favorite", QColor(43, 117, 243), 16));
+    nav_favorites_btn_->setIconSize(QSize(16, 16));
     connect(nav_favorites_btn_, &QPushButton::clicked, this, [this]() { onSwitchPage(2); });
     sb_lay->addWidget(nav_favorites_btn_);
 
     sb_lay->addStretch(1);
 
-    // Bottom status & Settings
-    nat_badge_lbl_ = new QLabel(QStringLiteral("NAT: 探测中..."), sidebar);
-    nat_badge_lbl_->setStyleSheet("background-color:#EAEFF7; color:#4E5969; border-radius:7px; padding:5px 9px; font-size:11px;");
-    sb_lay->addWidget(nat_badge_lbl_);
-
-    signal_status_lbl_ = new QLabel(QStringLiteral("○ 信令未连接"), sidebar);
-    signal_status_lbl_->setStyleSheet("color:#7B8597; font-size:11px; padding:2px 6px 6px 6px; background:transparent;");
-    sb_lay->addWidget(signal_status_lbl_);
-
+    // Bottom clean divider + ONLY 设置 (matching screenshot!)
     auto* sb_div = new QFrame(sidebar);
     sb_div->setFrameShape(QFrame::HLine);
     sb_div->setFixedHeight(1);
-    sb_div->setStyleSheet("background-color:#E2E8F0; border:none;");
+    sb_div->setStyleSheet("background-color:#E6EAF2; border:none;");
     sb_lay->addWidget(sb_div);
+    sb_lay->addSpacing(4);
 
-    nav_settings_btn_ = new QPushButton(QStringLiteral("  ⚙  设置"), sidebar);
+    nav_settings_btn_ = new QPushButton(QStringLiteral("  设置"), sidebar);
     nav_settings_btn_->setProperty("class", "NavBtn");
+    nav_settings_btn_->setIcon(MakeVectorIcon("settings", QColor(78, 89, 105), 16));
+    nav_settings_btn_->setIconSize(QSize(16, 16));
     connect(nav_settings_btn_, &QPushButton::clicked, this, [this]() { onSwitchPage(3); });
     sb_lay->addWidget(nav_settings_btn_);
 
-    nav_logs_btn_ = new QPushButton(QStringLiteral("  📄  链路日志"), sidebar);
-    nav_logs_btn_->setProperty("class", "NavBtn");
-    connect(nav_logs_btn_, &QPushButton::clicked, this, [this]() { onSwitchPage(4); });
-    sb_lay->addWidget(nav_logs_btn_);
+    body->addWidget(sidebar);
 
-    root->addWidget(sidebar);
-
-    // ================= Right Main Content Pages =================
+    // ---------- Right Stacked Content Pages ----------
     pages_ = new QStackedWidget(central);
-    root->addWidget(pages_, 1);
+    body->addWidget(pages_, 1);
+    outer->addLayout(body, 1);
 
-    // ---------- Page 0: Screenshot-Matched Device Detail Hero Page ----------
+    // ========== Page 0: 1:1 Screenshot-Aligned Device Detail Hero Page ==========
     auto* hero_page = new QWidget(pages_);
     auto* hp_lay = new QVBoxLayout(hero_page);
-    hp_lay->setContentsMargins(34, 26, 34, 24);
+    hp_lay->setContentsMargins(38, 24, 38, 20);
     hp_lay->setSpacing(14);
 
-    // Top row: [● 在线] Device Name [★] [备注]
+    // Row 1: [● 在线] Device Name [⋮]
     auto* title_row = new QHBoxLayout();
     title_row->setSpacing(10);
-    hero_status_pill_ = new QLabel(QStringLiteral("● 在线"), hero_page);
-    hero_status_pill_->setProperty("class", "OnlinePill");
-    hero_status_pill_->setStyleSheet("background-color:#1A1E24; color:#FFFFFF; border-radius:11px; padding:4px 11px; font-size:12px; font-weight:700;");
+
+    hero_status_pill_ = new QLabel(QStringLiteral("<span style='color:#22C55E;'>●</span>&nbsp;在线"), hero_page);
+    hero_status_pill_->setTextFormat(Qt::RichText);
+    hero_status_pill_->setStyleSheet("background-color:#181C22; color:#FFFFFF; border-radius:12px; padding:4px 11px; font-size:12px; font-weight:700;");
     title_row->addWidget(hero_status_pill_);
 
     hero_device_name_ = new QLabel(QSysInfo::machineHostName(), hero_page);
-    hero_device_name_->setStyleSheet("color:#111827; font-size:21px; font-weight:800; background:transparent;");
+    hero_device_name_->setStyleSheet("color:#111827; font-size:22px; font-weight:700; background:transparent;");
     title_row->addWidget(hero_device_name_);
+
+    hero_more_btn_ = new QPushButton(QStringLiteral("⋮"), hero_page);
+    hero_more_btn_->setProperty("class", "IconDotBtn");
+    hero_more_btn_->setFixedSize(28, 28);
+    connect(hero_more_btn_, &QPushButton::clicked, this, [this]() {
+        QMenu menu(this);
+        if (selected_device_id_ == kSelfDeviceKey) {
+            menu.addAction(QStringLiteral("复制本机控制码"), [this]() {
+                CopyWithFeedback(device_id_, hero_copy_btn_);
+            });
+            menu.addAction(QStringLiteral("复制控制码 + 密码"), [this]() {
+                QString txt = QStringLiteral("设备ID: %1  密码: %2").arg(device_id_, password_edit_->text());
+                CopyWithFeedback(txt, hero_copy_btn_);
+            });
+            menu.addAction(QStringLiteral("查看实时链路日志"), [this]() { onSwitchPage(4); });
+        } else {
+            bool is_fav = false;
+            for (const auto& d : saved_devices_) {
+                if (d.device_id == selected_device_id_) { is_fav = d.favorite; break; }
+            }
+            menu.addAction(is_fav ? QStringLiteral("取消收藏") : QStringLiteral("加入收藏设备"), [this]() {
+                ToggleFavoriteDevice(selected_device_id_);
+                RefreshSelectedDeviceHero();
+            });
+            menu.addAction(QStringLiteral("重命名设备备注"), [this]() {
+                RenameDevice(selected_device_id_);
+                RefreshSelectedDeviceHero();
+            });
+            menu.addAction(QStringLiteral("复制设备 ID"), [this]() {
+                CopyWithFeedback(selected_device_id_, hero_copy_btn_);
+            });
+            menu.addSeparator();
+            menu.addAction(QStringLiteral("从列表删除"), [this]() {
+                DeleteDevice(selected_device_id_);
+            });
+        }
+        menu.exec(hero_more_btn_->mapToGlobal(QPoint(0, hero_more_btn_->height() + 4)));
+    });
+    title_row->addWidget(hero_more_btn_);
     title_row->addStretch(1);
-
-    hero_star_btn_ = new QPushButton(QStringLiteral("☆"), hero_page);
-    hero_star_btn_->setProperty("class", "StarBtn");
-    connect(hero_star_btn_, &QPushButton::clicked, this, [this]() {
-        if (selected_device_id_ != kSelfDeviceKey) {
-            ToggleFavoriteDevice(selected_device_id_);
-            RefreshSelectedDeviceHero();
-        }
-    });
-    title_row->addWidget(hero_star_btn_);
-
-    hero_rename_btn_ = new QPushButton(QStringLiteral("重命名"), hero_page);
-    hero_rename_btn_->setProperty("class", "SecondaryBtn");
-    connect(hero_rename_btn_, &QPushButton::clicked, this, [this]() {
-        if (selected_device_id_ != kSelfDeviceKey) {
-            RenameDevice(selected_device_id_);
-            RefreshSelectedDeviceHero();
-        }
-    });
-    title_row->addWidget(hero_rename_btn_);
     hp_lay->addLayout(title_row);
 
-    // Blue Info Banner (Matches "被控中 本机正在控制此电脑 [断开所有远控]")
+    // Row 2: Light-Blue Status Banner (Matches "被控中  本机正在控制此电脑  [断开所有远控] ⌄")
     hero_banner_ = new QFrame(hero_page);
     hero_banner_->setObjectName("InfoBanner");
+    hero_banner_->setFixedHeight(48);
     auto* bn_lay = new QHBoxLayout(hero_banner_);
-    bn_lay->setContentsMargins(16, 10, 14, 10);
+    bn_lay->setContentsMargins(16, 0, 14, 0);
     bn_lay->setSpacing(10);
 
-    hero_banner_lbl_ = new QLabel(QStringLiteral("📡  就绪 · P2P 直连引擎已启动，支持多屏幕、隐私屏与自动剪贴板"), hero_banner_);
-    hero_banner_lbl_->setStyleSheet("color:#1D63DB; font-size:13px; font-weight:600; background:transparent;");
+    auto* bn_ico = new QLabel(hero_banner_);
+    bn_ico->setPixmap(MakeVectorIcon("monitor_outline", QColor(29, 99, 219), 18).pixmap(18, 18));
+    bn_ico->setStyleSheet("background:transparent;");
+    bn_lay->addWidget(bn_ico);
+
+    hero_banner_tag_ = new QLabel(QStringLiteral("已在线"), hero_banner_);
+    hero_banner_tag_->setStyleSheet("color:#1D63DB; font-size:14px; font-weight:700; background:transparent;");
+    bn_lay->addWidget(hero_banner_tag_);
+
+    hero_banner_lbl_ = new QLabel(QStringLiteral("本机控制码已就绪，可复制给主控端建立超低延迟 P2P 连接"), hero_banner_);
+    hero_banner_lbl_->setStyleSheet("color:#2C6EE0; font-size:13px; background:transparent;");
     bn_lay->addWidget(hero_banner_lbl_, 1);
 
-    hero_banner_disc_btn_ = new QPushButton(QStringLiteral("断开所有远控"), hero_banner_);
-    hero_banner_disc_btn_->setProperty("class", "SecondaryBtn");
-    hero_banner_disc_btn_->setVisible(false);
-    connect(hero_banner_disc_btn_, &QPushButton::clicked, this, [this]() {
-        if (remote_host_.IsRunning()) onKickHostSession();
-        if (video_window_) video_window_->close();
-        RefreshSelectedDeviceHero();
+    hero_banner_btn_ = new QPushButton(QStringLiteral("复制控制码"), hero_banner_);
+    hero_banner_btn_->setProperty("class", "BannerBtn");
+    connect(hero_banner_btn_, &QPushButton::clicked, this, [this]() {
+        bool has_active = (selected_device_id_ == kSelfDeviceKey && remote_host_.IsRunning()) ||
+                          (video_window_ && video_window_->TargetId() == selected_device_id_);
+        if (has_active) {
+            if (remote_host_.IsRunning()) onKickHostSession();
+            if (video_window_) video_window_->close();
+            RefreshSelectedDeviceHero();
+        } else {
+            QString id = (selected_device_id_ == kSelfDeviceKey) ? device_id_ : selected_device_id_;
+            CopyWithFeedback(id, hero_banner_btn_, QStringLiteral("✓ 已复制"));
+        }
     });
-    bn_lay->addWidget(hero_banner_disc_btn_);
+    bn_lay->addWidget(hero_banner_btn_);
+
+    auto* bn_chev = new QLabel(QStringLiteral("⌄"), hero_banner_);
+    bn_chev->setStyleSheet("color:#4B7BE5; font-size:14px; background:transparent; padding-left:2px;");
+    bn_lay->addWidget(bn_chev);
     hp_lay->addWidget(hero_banner_);
 
-    // Central Hero Preview Card + Bottom Action Bar (1:1 Screenshot structure!)
+    // Row 3: Rounded Hero Preview Card + White Bottom Action Bar (1:1 Screenshot!)
     auto* hero_card = new QFrame(hero_page);
     hero_card->setObjectName("HeroCard");
+    auto* hc_shadow = new QGraphicsDropShadowEffect(hero_card);
+    hc_shadow->setBlurRadius(20);
+    hc_shadow->setOffset(0, 4);
+    hc_shadow->setColor(QColor(15, 23, 42, 18));
+    hero_card->setGraphicsEffect(hc_shadow);
+
     auto* hc_lay = new QVBoxLayout(hero_card);
     hc_lay->setContentsMargins(0, 0, 0, 0);
     hc_lay->setSpacing(0);
 
-    auto* backdrop = new QFrame(hero_card);
-    backdrop->setObjectName("HeroBackdrop");
-    backdrop->setMinimumHeight(250);
+    auto* backdrop = new HeroBackdropWidget(hero_card);
     auto* bd_lay = new QVBoxLayout(backdrop);
     bd_lay->setAlignment(Qt::AlignCenter);
     bd_lay->setSpacing(12);
 
-    auto* big_icon = new QLabel(QStringLiteral("📡"), backdrop);
-    big_icon->setAlignment(Qt::AlignCenter);
-    big_icon->setStyleSheet("font-size:44px; color:#FFFFFF; background:transparent;");
-    bd_lay->addWidget(big_icon);
+    bd_lay->addWidget(new HeroMonitorIcon(backdrop), 0, Qt::AlignCenter);
 
     hero_center_status_lbl_ = new QLabel(QStringLiteral("本机已准备就绪，等待连接"), backdrop);
     hero_center_status_lbl_->setAlignment(Qt::AlignCenter);
-    hero_center_status_lbl_->setStyleSheet("color:#F1F5F9; font-size:15px; font-weight:600; background:transparent;");
+    hero_center_status_lbl_->setStyleSheet("color:#F8FAFC; font-size:15px; font-weight:500; background:transparent;");
     bd_lay->addWidget(hero_center_status_lbl_);
 
-    hero_primary_btn_ = new QPushButton(QStringLiteral("进入桌面"), backdrop);
+    hero_primary_btn_ = new QPushButton(QStringLiteral("发起远程控制"), backdrop);
     hero_primary_btn_->setProperty("class", "PrimaryBtn");
-    hero_primary_btn_->setFixedWidth(168);
+    hero_primary_btn_->setFixedSize(156, 38);
     connect(hero_primary_btn_, &QPushButton::clicked, this, [this]() {
         if (selected_device_id_ == kSelfDeviceKey) {
-            onSwitchPage(1);
+            if (remote_host_.IsRunning()) {
+                onKickHostSession();
+            } else {
+                onSwitchPage(1);
+            }
             return;
         }
         if (video_window_ && video_window_->TargetId() == selected_device_id_) {
@@ -286,18 +720,28 @@ void MainWindow::BuildUi() {
         }
     });
     bd_lay->addWidget(hero_primary_btn_, 0, Qt::AlignCenter);
-    hc_lay->addWidget(backdrop, 1);
+    hc_lay->addWidget(backdrop);
 
-    // Bottom White Toolbar inside Hero Card (观看模式 / 隐私屏 / 复制ID / 快捷连接)
+    // Bottom White Action Bar (观看模式 [只读] | 隐私屏 | 复制控制码 | 网络设置 | ⊞)
     auto* bar = new QWidget(hero_card);
-    bar->setFixedHeight(50);
-    bar->setStyleSheet("background:#FFFFFF; border-bottom-left-radius:11px; border-bottom-right-radius:11px;");
+    bar->setFixedHeight(54);
+    bar->setStyleSheet("background:#FFFFFF; border-top:1px solid #EEF1F6; border-bottom-left-radius:11px; border-bottom-right-radius:11px;");
     auto* bar_lay = new QHBoxLayout(bar);
-    bar_lay->setContentsMargins(16, 4, 16, 4);
-    bar_lay->setSpacing(6);
+    bar_lay->setContentsMargins(16, 0, 12, 0);
+    bar_lay->setSpacing(4);
 
-    hero_viewonly_btn_ = new QPushButton(QStringLiteral("👁  观看模式"), bar);
+    // Action 1: 观看模式 + small amber badge matching screenshot
+    auto* vo_wrap = new QWidget(bar);
+    vo_wrap->setStyleSheet("background:transparent;");
+    auto* vo_lay = new QHBoxLayout(vo_wrap);
+    vo_lay->setContentsMargins(0, 0, 0, 0);
+    vo_lay->setSpacing(3);
+    vo_lay->setAlignment(Qt::AlignCenter);
+
+    hero_viewonly_btn_ = new QPushButton(QStringLiteral(" 观看模式"), vo_wrap);
     hero_viewonly_btn_->setProperty("class", "HeroActionBtn");
+    hero_viewonly_btn_->setIcon(MakeVectorIcon("play_screen", QColor(46, 54, 70), 16));
+    hero_viewonly_btn_->setIconSize(QSize(16, 16));
     connect(hero_viewonly_btn_, &QPushButton::clicked, this, [this]() {
         for (const auto& d : saved_devices_) {
             if (d.device_id == selected_device_id_) {
@@ -307,13 +751,23 @@ void MainWindow::BuildUi() {
         }
         onSwitchPage(1);
     });
-    bar_lay->addWidget(hero_viewonly_btn_, 1);
+    vo_lay->addWidget(hero_viewonly_btn_);
 
-    hero_privacy_btn_ = new QPushButton(QStringLiteral("🛡  隐私屏"), bar);
+    auto* vo_tag = new QLabel(QStringLiteral("只读"), vo_wrap);
+    vo_tag->setStyleSheet("background-color:#B5833B; color:#FFFFFF; border-radius:3px; padding:1px 4px; font-size:10px; font-weight:700;");
+    vo_lay->addWidget(vo_tag);
+    bar_lay->addWidget(vo_wrap, 1);
+
+    // Action 2: 隐私屏
+    hero_privacy_btn_ = new QPushButton(QStringLiteral(" 隐私屏"), bar);
     hero_privacy_btn_->setProperty("class", "HeroActionBtn");
+    hero_privacy_btn_->setIcon(MakeVectorIcon("shield", QColor(46, 54, 70), 16));
+    hero_privacy_btn_->setIconSize(QSize(16, 16));
     connect(hero_privacy_btn_, &QPushButton::clicked, this, [this]() {
         if (remote_host_.IsRunning()) {
-            remote_host_.SetPrivacyScreen(!remote_host_.IsPrivacyScreenEnabled());
+            bool next = !remote_host_.IsPrivacyScreenEnabled();
+            remote_host_.SetPrivacyScreen(next);
+            hero_privacy_btn_->setText(next ? QStringLiteral(" 隐私屏(开)") : QStringLiteral(" 隐私屏"));
         } else {
             default_privacy_chk_->setChecked(!default_privacy_chk_->isChecked());
             SaveSettings();
@@ -321,24 +775,39 @@ void MainWindow::BuildUi() {
     });
     bar_lay->addWidget(hero_privacy_btn_, 1);
 
-    hero_copy_btn_ = new QPushButton(QStringLiteral("📋  复制设备ID"), bar);
+    // Action 3: 复制控制码
+    hero_copy_btn_ = new QPushButton(QStringLiteral(" 复制控制码"), bar);
     hero_copy_btn_->setProperty("class", "HeroActionBtn");
+    hero_copy_btn_->setIcon(MakeVectorIcon("copy", QColor(46, 54, 70), 16));
+    hero_copy_btn_->setIconSize(QSize(16, 16));
     connect(hero_copy_btn_, &QPushButton::clicked, this, [this]() {
         QString id = (selected_device_id_ == kSelfDeviceKey) ? device_id_ : selected_device_id_;
-        QApplication::clipboard()->setText(id);
-        onAppendLog(QStringLiteral("[UI] 已复制设备 ID: %1").arg(id));
+        CopyWithFeedback(id, hero_copy_btn_, QStringLiteral(" ✓ 已复制"));
     });
     bar_lay->addWidget(hero_copy_btn_, 1);
 
-    auto* go_settings_quick = new QPushButton(QStringLiteral("⚙  网络配置"), bar);
+    // Action 4: 网络设置
+    auto* go_settings_quick = new QPushButton(QStringLiteral(" 网络设置"), bar);
     go_settings_quick->setProperty("class", "HeroActionBtn");
+    go_settings_quick->setIcon(MakeVectorIcon("settings", QColor(46, 54, 70), 16));
+    go_settings_quick->setIconSize(QSize(16, 16));
     connect(go_settings_quick, &QPushButton::clicked, this, [this]() { onSwitchPage(3); });
     bar_lay->addWidget(go_settings_quick, 1);
+
+    // Action 5: Right grid button (Logs / All Devices)
+    auto* grid_btn = new QPushButton(bar);
+    grid_btn->setProperty("class", "HeroActionBtn");
+    grid_btn->setIcon(MakeVectorIcon("grid", QColor(78, 89, 105), 16));
+    grid_btn->setIconSize(QSize(16, 16));
+    grid_btn->setFixedSize(36, 36);
+    grid_btn->setToolTip(QStringLiteral("查看实时链路日志"));
+    connect(grid_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(4); });
+    bar_lay->addWidget(grid_btn);
 
     hc_lay->addWidget(bar);
     hp_lay->addWidget(hero_card);
 
-    // Self-host credentials & toggles compact panel (shown when Local Machine is selected)
+    // Row 4: Clean Copyable Local Control Code & Password Bar (Visible when Local Machine selected)
     self_cred_panel_ = new QFrame(hero_page);
     self_cred_panel_->setProperty("class", "SubCard");
     auto* scp = new QVBoxLayout(self_cred_panel_);
@@ -346,25 +815,44 @@ void MainWindow::BuildUi() {
     scp->setSpacing(10);
 
     auto* cred_row = new QHBoxLayout();
-    cred_row->setSpacing(14);
-    auto* id_cap = new QLabel(QStringLiteral("本机 ID:"), self_cred_panel_);
+    cred_row->setSpacing(8);
+
+    auto* id_cap = new QLabel(QStringLiteral("本机控制码:"), self_cred_panel_);
     id_cap->setProperty("class", "Muted");
     cred_row->addWidget(id_cap);
 
     device_id_lbl_ = new QLabel(QStringLiteral("000 000 000"), self_cred_panel_);
     device_id_lbl_->setObjectName("DeviceIdLabel");
+    // CRITICAL FIX: Allow mouse selection & Ctrl+C copy!
+    device_id_lbl_->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    device_id_lbl_->setCursor(Qt::IBeamCursor);
     cred_row->addWidget(device_id_lbl_);
 
-    auto* pwd_cap = new QLabel(QStringLiteral("访问密码:"), self_cred_panel_);
+    auto* copy_id_btn = new QPushButton(QStringLiteral("复制"), self_cred_panel_);
+    copy_id_btn->setProperty("class", "SecondaryBtn");
+    connect(copy_id_btn, &QPushButton::clicked, this, [this, copy_id_btn]() {
+        CopyWithFeedback(device_id_, copy_id_btn, QStringLiteral("✓ 已复制"));
+    });
+    cred_row->addWidget(copy_id_btn);
+
+    cred_row->addSpacing(12);
+
+    auto* pwd_cap = new QLabel(QStringLiteral("连接密码:"), self_cred_panel_);
     pwd_cap->setProperty("class", "Muted");
-    cred_row->addSpacing(14);
     cred_row->addWidget(pwd_cap);
 
     password_edit_ = new QLineEdit(self_cred_panel_);
-    password_edit_->setFixedWidth(120);
+    password_edit_->setFixedWidth(96);
     cred_row->addWidget(password_edit_);
 
-    auto* rand_pwd_btn = new QPushButton(QStringLiteral("刷新密码"), self_cred_panel_);
+    auto* copy_pwd_btn = new QPushButton(QStringLiteral("复制密码"), self_cred_panel_);
+    copy_pwd_btn->setProperty("class", "SecondaryBtn");
+    connect(copy_pwd_btn, &QPushButton::clicked, this, [this, copy_pwd_btn]() {
+        CopyWithFeedback(password_edit_->text(), copy_pwd_btn, QStringLiteral("✓ 已复制"));
+    });
+    cred_row->addWidget(copy_pwd_btn);
+
+    auto* rand_pwd_btn = new QPushButton(QStringLiteral("刷新"), self_cred_panel_);
     rand_pwd_btn->setProperty("class", "SecondaryBtn");
     connect(rand_pwd_btn, &QPushButton::clicked, this, [this]() {
         password_edit_->setText(GeneratePassword());
@@ -376,6 +864,15 @@ void MainWindow::BuildUi() {
                                       password_edit_->text());
     });
     cred_row->addWidget(rand_pwd_btn);
+
+    auto* copy_both_btn = new QPushButton(QStringLiteral("复制ID+密码"), self_cred_panel_);
+    copy_both_btn->setProperty("class", "PrimaryBtn");
+    copy_both_btn->setStyleSheet("padding:5px 12px; font-size:12px;");
+    connect(copy_both_btn, &QPushButton::clicked, this, [this, copy_both_btn]() {
+        QString combined = QStringLiteral("设备ID: %1  密码: %2").arg(device_id_, password_edit_->text());
+        CopyWithFeedback(combined, copy_both_btn, QStringLiteral("✓ 已复制"));
+    });
+    cred_row->addWidget(copy_both_btn);
     cred_row->addStretch(1);
     scp->addLayout(cred_row);
 
@@ -411,11 +908,34 @@ void MainWindow::BuildUi() {
     hp_lay->addStretch(1);
     pages_->addWidget(hero_page);
 
-    // ---------- Page 1: Remote Assist & Connection History ----------
+    // ========== Page 1: Remote Assist & Connection History ==========
     auto* assist_page = new QWidget(pages_);
     auto* assist_lay = new QVBoxLayout(assist_page);
-    assist_lay->setContentsMargins(28, 24, 28, 22);
-    assist_lay->setSpacing(16);
+    assist_lay->setContentsMargins(34, 24, 34, 22);
+    assist_lay->setSpacing(14);
+
+    // Compact self control code bar on Assist page too
+    auto* my_bar = new QFrame(assist_page);
+    my_bar->setProperty("class", "SubCard");
+    auto* mb_lay = new QHBoxLayout(my_bar);
+    mb_lay->setContentsMargins(16, 10, 16, 10);
+    mb_lay->setSpacing(10);
+    auto* mb_cap = new QLabel(QStringLiteral("本机控制码:"), my_bar);
+    mb_cap->setProperty("class", "Muted");
+    mb_lay->addWidget(mb_cap);
+    assist_my_id_lbl_ = new QLabel(QStringLiteral("000 000 000"), my_bar);
+    assist_my_id_lbl_->setObjectName("DeviceIdLabel");
+    assist_my_id_lbl_->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    assist_my_id_lbl_->setCursor(Qt::IBeamCursor);
+    mb_lay->addWidget(assist_my_id_lbl_);
+    auto* mb_copy = new QPushButton(QStringLiteral("复制控制码"), my_bar);
+    mb_copy->setProperty("class", "SecondaryBtn");
+    connect(mb_copy, &QPushButton::clicked, this, [this, mb_copy]() {
+        CopyWithFeedback(device_id_, mb_copy, QStringLiteral("✓ 已复制"));
+    });
+    mb_lay->addWidget(mb_copy);
+    mb_lay->addStretch(1);
+    assist_lay->addWidget(my_bar);
 
     auto* conn_card = new QFrame(assist_page);
     conn_card->setProperty("class", "Card");
@@ -423,18 +943,18 @@ void MainWindow::BuildUi() {
     cc_lay->setContentsMargins(20, 18, 20, 18);
     cc_lay->setSpacing(12);
 
-    auto* cc_title = new QLabel(QStringLiteral("开始远程协助"), conn_card);
+    auto* cc_title = new QLabel(QStringLiteral("发起远程协助"), conn_card);
     cc_title->setProperty("class", "CardTitle");
     cc_lay->addWidget(cc_title);
 
     auto* inp_row = new QHBoxLayout();
     inp_row->setSpacing(10);
     target_id_edit_ = new QLineEdit(conn_card);
-    target_id_edit_->setPlaceholderText(QStringLiteral("输入对方 9 位设备 ID"));
+    target_id_edit_->setPlaceholderText(QStringLiteral("输入或粘贴对方 9 位控制码（自动去除空格）"));
     inp_row->addWidget(target_id_edit_, 2);
 
     target_pwd_edit_ = new QLineEdit(conn_card);
-    target_pwd_edit_->setPlaceholderText(QStringLiteral("输入对方访问密码"));
+    target_pwd_edit_->setPlaceholderText(QStringLiteral("输入对方连接密码"));
     target_pwd_edit_->setEchoMode(QLineEdit::Password);
     inp_row->addWidget(target_pwd_edit_, 1);
 
@@ -461,7 +981,7 @@ void MainWindow::BuildUi() {
     init_fps_combo_->setCurrentIndex(1);
     opt_row->addWidget(init_fps_combo_);
 
-    fav_after_connect_chk_ = new QCheckBox(QStringLiteral("连接时顺便收藏"), conn_card);
+    fav_after_connect_chk_ = new QCheckBox(QStringLiteral("连接时加入收藏设备"), conn_card);
     opt_row->addWidget(fav_after_connect_chk_);
     opt_row->addStretch(1);
     cc_lay->addLayout(opt_row);
@@ -478,7 +998,7 @@ void MainWindow::BuildUi() {
     hist_title->setProperty("class", "CardTitle");
     hist_hdr->addWidget(hist_title);
     hist_hdr->addStretch(1);
-    auto* hist_hint = new QLabel(QStringLiteral("点击 ★ 加入收藏设备"), hist_card);
+    auto* hist_hint = new QLabel(QStringLiteral("点击 ★ 加入收藏"), hist_card);
     hist_hint->setProperty("class", "Muted");
     hist_hdr->addWidget(hist_hint);
     hist_lay->addLayout(hist_hdr);
@@ -496,10 +1016,10 @@ void MainWindow::BuildUi() {
     assist_lay->addWidget(hist_card, 1);
     pages_->addWidget(assist_page);
 
-    // ---------- Page 2: Favorite Devices ----------
+    // ========== Page 2: Favorite Devices ==========
     auto* fav_page = new QWidget(pages_);
     auto* fav_lay = new QVBoxLayout(fav_page);
-    fav_lay->setContentsMargins(28, 24, 28, 22);
+    fav_lay->setContentsMargins(34, 24, 34, 22);
     fav_lay->setSpacing(14);
 
     auto* fav_card = new QFrame(fav_page);
@@ -508,12 +1028,9 @@ void MainWindow::BuildUi() {
     fc_lay->setContentsMargins(20, 18, 20, 18);
     fc_lay->setSpacing(12);
 
-    auto* fav_hdr = new QHBoxLayout();
-    auto* fav_title = new QLabel(QStringLiteral("★ 收藏设备"), fav_card);
+    auto* fav_title = new QLabel(QStringLiteral("收藏设备"), fav_card);
     fav_title->setProperty("class", "CardTitle");
-    fav_hdr->addWidget(fav_title);
-    fav_hdr->addStretch(1);
-    fc_lay->addLayout(fav_hdr);
+    fc_lay->addWidget(fav_title);
 
     auto* fav_scroll = new QScrollArea(fav_card);
     fav_scroll->setWidgetResizable(true);
@@ -528,10 +1045,10 @@ void MainWindow::BuildUi() {
     fav_lay->addWidget(fav_card, 1);
     pages_->addWidget(fav_page);
 
-    // ---------- Page 3: Settings ----------
+    // ========== Page 3: Settings ==========
     auto* set_page = new QWidget(pages_);
     auto* set_lay = new QVBoxLayout(set_page);
-    set_lay->setContentsMargins(28, 24, 28, 22);
+    set_lay->setContentsMargins(34, 24, 34, 22);
     set_lay->setSpacing(16);
 
     auto* set_card = new QFrame(set_page);
@@ -590,11 +1107,17 @@ void MainWindow::BuildUi() {
         onProbeAndRegister();
     });
     apply_row->addWidget(apply_btn);
+
+    auto* open_log_btn = new QPushButton(QStringLiteral("查看链路日志"), set_card);
+    open_log_btn->setProperty("class", "SecondaryBtn");
+    connect(open_log_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(4); });
+    apply_row->addWidget(open_log_btn);
     apply_row->addStretch(1);
     sc_lay->addLayout(apply_row);
 
     endpoint_detail_lbl_ = new QLabel(QStringLiteral("等待 STUN 探测..."), set_card);
     endpoint_detail_lbl_->setWordWrap(true);
+    endpoint_detail_lbl_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     endpoint_detail_lbl_->setStyleSheet("background-color:#F8FAFD; border:1px solid #E2E8F0; border-radius:8px; padding:12px; color:#475569; font-family:Consolas,'SF Mono',monospace;");
     sc_lay->addWidget(endpoint_detail_lbl_);
 
@@ -602,10 +1125,10 @@ void MainWindow::BuildUi() {
     set_lay->addStretch(1);
     pages_->addWidget(set_page);
 
-    // ---------- Page 4: Logs ----------
+    // ========== Page 4: Logs ==========
     auto* log_page = new QWidget(pages_);
     auto* log_lay = new QVBoxLayout(log_page);
-    log_lay->setContentsMargins(28, 24, 28, 22);
+    log_lay->setContentsMargins(34, 24, 34, 22);
     log_lay->setSpacing(10);
 
     auto* log_hdr = new QHBoxLayout();
@@ -639,14 +1162,12 @@ void MainWindow::onSwitchPage(int index) {
     set_active(nav_assist_btn_, index == 1);
     set_active(nav_favorites_btn_, index == 2);
     set_active(nav_settings_btn_, index == 3);
-    set_active(nav_logs_btn_, index == 4);
 
-    // Refresh sidebar device highlights
     if (sidebar_devices_layout_) {
         for (int i = 0; i < sidebar_devices_layout_->count(); ++i) {
-            if (auto* b = qobject_cast<QPushButton*>(sidebar_devices_layout_->itemAt(i)->widget())) {
+            if (auto* b = dynamic_cast<SidebarDeviceButton*>(sidebar_devices_layout_->itemAt(i)->widget())) {
                 bool on = (index == 0 && b->property("dev_id").toString() == selected_device_id_);
-                set_active(b, on);
+                b->SetSelected(on);
             }
         }
     }
@@ -661,26 +1182,28 @@ void MainWindow::onSelectSidebarDevice(const QString& dev_id) {
 void MainWindow::RefreshSelectedDeviceHero() {
     bool is_self = (selected_device_id_ == kSelfDeviceKey);
     self_cred_panel_->setVisible(is_self);
-    hero_star_btn_->setVisible(!is_self);
-    hero_rename_btn_->setVisible(!is_self);
 
     if (is_self) {
         QString host_name = QSysInfo::machineHostName();
-        hero_device_name_->setText(QStringLiteral("%1 (本机)").arg(host_name));
-        hero_status_pill_->setText(signal_client_.IsConnected() ? QStringLiteral("● 在线") : QStringLiteral("○ 离线"));
+        hero_device_name_->setText(host_name);
+        hero_status_pill_->setText(signal_client_.IsConnected()
+            ? QStringLiteral("<span style='color:#22C55E;'>●</span>&nbsp;在线")
+            : QStringLiteral("<span style='color:#9CA3AF;'>●</span>&nbsp;离线"));
 
         if (remote_host_.IsRunning()) {
             auto st = remote_host_.GetStats();
-            hero_banner_lbl_->setText(QStringLiteral("📺  被控中   设备 %1 正在控制此电脑 (%2×%3 · %4 FPS)")
+            hero_banner_tag_->setText(QStringLiteral("被控中"));
+            hero_banner_lbl_->setText(QStringLiteral("设备 %1 正在控制此电脑 (%2×%3 · %4 FPS)")
                 .arg(active_host_peer_id_).arg(st.width).arg(st.height).arg(st.encode_fps, 0, 'f', 0));
-            hero_banner_disc_btn_->setVisible(true);
-            hero_center_status_lbl_->setText(QStringLiteral("正在被远程控制（隐私屏: %1）")
+            hero_banner_btn_->setText(QStringLiteral("断开所有远控"));
+            hero_center_status_lbl_->setText(QStringLiteral("已建立远程连接（隐私屏: %1）")
                 .arg(st.privacy_enabled ? QStringLiteral("已开启") : QStringLiteral("未开启")));
             hero_primary_btn_->setText(QStringLiteral("断开被控"));
         } else {
-            hero_banner_lbl_->setText(QStringLiteral("📡  待命中   允许远程控制已开启 · 可分享本机 ID 与密码给主控端"));
-            hero_banner_disc_btn_->setVisible(false);
-            hero_center_status_lbl_->setText(QStringLiteral("本机已准备就绪，也可点击下方发起远控"));
+            hero_banner_tag_->setText(QStringLiteral("已就绪"));
+            hero_banner_lbl_->setText(QStringLiteral("本机控制码 %1 · 允许远程控制已开启").arg(FormatDeviceId(device_id_)));
+            hero_banner_btn_->setText(QStringLiteral("复制控制码"));
+            hero_center_status_lbl_->setText(QStringLiteral("本机已准备就绪，可复制控制码或发起远程控制"));
             hero_primary_btn_->setText(QStringLiteral("控制其他设备"));
         }
         return;
@@ -692,23 +1215,21 @@ void MainWindow::RefreshSelectedDeviceHero() {
     }
     QString title = cur.alias.isEmpty() ? QStringLiteral("设备 %1").arg(cur.device_id) : cur.alias;
     hero_device_name_->setText(title);
-    hero_status_pill_->setText(QStringLiteral("● 在线"));
-    hero_star_btn_->setText(cur.favorite ? QStringLiteral("★") : QStringLiteral("☆"));
-    hero_star_btn_->setProperty("starred", cur.favorite);
-    hero_star_btn_->style()->unpolish(hero_star_btn_);
-    hero_star_btn_->style()->polish(hero_star_btn_);
+    hero_status_pill_->setText(QStringLiteral("<span style='color:#22C55E;'>●</span>&nbsp;在线"));
 
     bool viewing_this = (video_window_ && video_window_->TargetId() == cur.device_id);
     if (viewing_this) {
-        hero_banner_lbl_->setText(QStringLiteral("📺  控制中   本机正在控制此电脑 (设备 %1)").arg(cur.device_id));
-        hero_banner_disc_btn_->setVisible(true);
+        hero_banner_tag_->setText(QStringLiteral("被控中"));
+        hero_banner_lbl_->setText(QStringLiteral("本机正在控制此电脑"));
+        hero_banner_btn_->setText(QStringLiteral("断开所有远控"));
         hero_center_status_lbl_->setText(QStringLiteral("已建立远程连接"));
         hero_primary_btn_->setText(QStringLiteral("显示远控窗口"));
     } else {
-        hero_banner_lbl_->setText(QStringLiteral("🖥  设备 ID: %1   ·   最近连接: %2")
-            .arg(cur.device_id, cur.last_connected.isEmpty() ? QStringLiteral("从未") : cur.last_connected));
-        hero_banner_disc_btn_->setVisible(false);
-        hero_center_status_lbl_->setText(QStringLiteral("点击下方按钮一键建立超低延迟 P2P 远程连接"));
+        hero_banner_tag_->setText(QStringLiteral("待连接"));
+        hero_banner_lbl_->setText(QStringLiteral("设备 ID: %1  ·  最近连接: %2")
+            .arg(FormatDeviceId(cur.device_id), cur.last_connected.isEmpty() ? QStringLiteral("从未") : cur.last_connected));
+        hero_banner_btn_->setText(QStringLiteral("复制控制码"));
+        hero_center_status_lbl_->setText(QStringLiteral("点击下方按钮一键建立 P2P 远程连接"));
         hero_primary_btn_->setText(QStringLiteral("进入桌面"));
     }
 }
@@ -720,11 +1241,9 @@ void MainWindow::LoadSettings() {
         device_id_ = GenerateDeviceId();
         s.setValue("device_id", device_id_);
     }
-    QString formatted = device_id_;
-    if (formatted.size() == 9) {
-        formatted = formatted.mid(0, 3) + " " + formatted.mid(3, 3) + " " + formatted.mid(6, 3);
-    }
+    QString formatted = FormatDeviceId(device_id_);
     device_id_lbl_->setText(formatted);
+    if (assist_my_id_lbl_) assist_my_id_lbl_->setText(formatted);
 
     QString pwd = s.value("password").toString();
     if (pwd.isEmpty()) pwd = GeneratePassword();
@@ -880,23 +1399,25 @@ void MainWindow::RebuildDeviceViews() {
     clear_layout(fav_cards_layout_);
     clear_layout(history_cards_layout_);
 
-    // 1. Rebuild Sidebar "我的设备" list (Self + Saved Devices)
-    auto add_sidebar_item = [this](const QString& id, const QString& label, bool online_dot) {
-        auto* btn = new QPushButton((online_dot ? QStringLiteral("●  ") : QStringLiteral("○  ")) + label,
-                                    sidebar_devices_layout_->parentWidget());
-        btn->setProperty("class", "NavBtn");
-        btn->setProperty("dev_id", id);
-        bool act = (pages_->currentIndex() == 0 && selected_device_id_ == id);
-        btn->setProperty("active", act);
+    // 1. Rebuild Screenshot-Matched Sidebar "我的设备" list
+    auto add_sidebar_item = [this](const QString& id, const QString& label, bool online, bool active_sess, bool is_mac) {
+        auto* btn = new SidebarDeviceButton(id, label, online, active_sess, is_mac, sidebar_devices_layout_->parentWidget());
+        btn->SetSelected(pages_->currentIndex() == 0 && selected_device_id_ == id);
         connect(btn, &QPushButton::clicked, this, [this, id]() { onSelectSidebarDevice(id); });
         sidebar_devices_layout_->addWidget(btn);
     };
 
-    add_sidebar_item(kSelfDeviceKey, QSysInfo::machineHostName() + QStringLiteral(" (本机)"), true);
+#ifdef __APPLE__
+    bool self_is_mac = true;
+#else
+    bool self_is_mac = false;
+#endif
+    add_sidebar_item(kSelfDeviceKey, QSysInfo::machineHostName(), signal_client_.IsConnected(), remote_host_.IsRunning(), self_is_mac);
     for (const auto& d : saved_devices_) {
-        QString label = d.alias.isEmpty() ? d.device_id : d.alias;
-        if (d.favorite) label = QStringLiteral("★ ") + label;
-        add_sidebar_item(d.device_id, label, true);
+        QString label = d.alias.isEmpty() ? FormatDeviceId(d.device_id) : d.alias;
+        bool is_mac = label.contains("Mac", Qt::CaseInsensitive);
+        bool viewing = (video_window_ && video_window_->TargetId() == d.device_id);
+        add_sidebar_item(d.device_id, label, true, viewing, is_mac);
     }
     sidebar_devices_layout_->addStretch(1);
 
@@ -908,16 +1429,18 @@ void MainWindow::RebuildDeviceViews() {
         row->setContentsMargins(14, 10, 14, 10);
         row->setSpacing(10);
 
-        auto* icon = new QLabel(QStringLiteral("🖥"), card);
-        icon->setStyleSheet("font-size:20px; background:transparent;");
-        row->addWidget(icon);
+        auto* ico = new QLabel(card);
+        ico->setPixmap(MakeVectorIcon("monitor_outline", QColor(43, 117, 243), 22).pixmap(22, 22));
+        ico->setStyleSheet("background:transparent;");
+        row->addWidget(ico);
 
         auto* info = new QVBoxLayout();
         info->setSpacing(2);
         QString title = d.alias.isEmpty()
-            ? QStringLiteral("设备 %1").arg(d.device_id)
-            : QStringLiteral("%1   (%2)").arg(d.alias, d.device_id);
+            ? QStringLiteral("设备 %1").arg(FormatDeviceId(d.device_id))
+            : QStringLiteral("%1   (%2)").arg(d.alias, FormatDeviceId(d.device_id));
         auto* t_lbl = new QLabel(title, card);
+        t_lbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
         t_lbl->setStyleSheet("color:#181D26; font-size:14px; font-weight:700; background:transparent;");
         info->addWidget(t_lbl);
 
@@ -931,6 +1454,13 @@ void MainWindow::RebuildDeviceViews() {
         star_btn->setProperty("starred", d.favorite);
         connect(star_btn, &QPushButton::clicked, this, [this, id = d.device_id]() { ToggleFavoriteDevice(id); });
         row->addWidget(star_btn);
+
+        auto* copy_btn = new QPushButton(QStringLiteral("复制ID"), card);
+        copy_btn->setProperty("class", "SecondaryBtn");
+        connect(copy_btn, &QPushButton::clicked, this, [this, id = d.device_id, copy_btn]() {
+            CopyWithFeedback(id, copy_btn, QStringLiteral("✓ 已复制"));
+        });
+        row->addWidget(copy_btn);
 
         auto* edit_btn = new QPushButton(QStringLiteral("备注"), card);
         edit_btn->setProperty("class", "SecondaryBtn");
@@ -970,7 +1500,7 @@ void MainWindow::RebuildDeviceViews() {
     fav_cards_layout_->addStretch(1);
 
     if (saved_devices_.isEmpty()) {
-        auto* empty = new QLabel(QStringLiteral("暂无连接历史，输入目标设备 ID 发起首次 P2P 连接吧。"));
+        auto* empty = new QLabel(QStringLiteral("暂无连接历史，输入目标控制码发起首次 P2P 连接吧。"));
         empty->setAlignment(Qt::AlignCenter);
         empty->setStyleSheet("padding:28px; color:#8C95A4; background:transparent;");
         history_cards_layout_->addWidget(empty);
@@ -989,16 +1519,10 @@ void MainWindow::onProbeAndRegister() {
 
     QString nat_text = QString::fromStdString(nat_info_.nat_type);
     if (nat_info_.ok) {
-        nat_badge_lbl_->setText(QStringLiteral("NAT: %1").arg(nat_text));
-        nat_badge_lbl_->setStyleSheet(
-            nat_info_.nat_type == "cone"
-                ? "background-color:#DCFCE7; color:#15803D; border-radius:7px; padding:5px 9px; font-weight:700; font-size:11px;"
-                : "background-color:#FEF3C7; color:#B45309; border-radius:7px; padding:5px 9px; font-weight:700; font-size:11px;");
         onAppendLog(QStringLiteral("[STUN] 成功! 公网映射=%1:%2 (端口2=%3) NAT=%4")
             .arg(QString::fromStdString(nat_info_.public_ip))
             .arg(nat_info_.public_port1).arg(nat_info_.public_port2).arg(nat_text));
     } else {
-        nat_badge_lbl_->setText(QStringLiteral("NAT: 未响应"));
         onAppendLog(QStringLiteral("[STUN] 未收到回复（请检查服务端 UDP %1/%2）").arg(stun1).arg(stun2));
     }
 
@@ -1019,13 +1543,15 @@ void MainWindow::onProbeAndRegister() {
 }
 
 void MainWindow::onSignalStateChanged(bool connected) {
+    QString nat_text = nat_info_.ok ? QString::fromStdString(nat_info_.nat_type) : QStringLiteral("探测中");
     if (connected) {
-        signal_status_lbl_->setText(QStringLiteral("● 信令在线"));
-        signal_status_lbl_->setStyleSheet("color:#16A34A; font-weight:700; font-size:11px; padding:2px 6px 6px 6px; background:transparent;");
+        top_status_pill_->setText(QStringLiteral("● 在线 · NAT: %1").arg(nat_text));
+        top_status_pill_->setStyleSheet("background-color:#DCFCE7; color:#15803D; border-radius:11px; padding:4px 10px; font-size:11px; font-weight:700;");
     } else {
-        signal_status_lbl_->setText(QStringLiteral("○ 信令离线"));
-        signal_status_lbl_->setStyleSheet("color:#E11D48; font-size:11px; padding:2px 6px 6px 6px; background:transparent;");
+        top_status_pill_->setText(QStringLiteral("○ 信令离线"));
+        top_status_pill_->setStyleSheet("background-color:#FFE4E6; color:#BE123C; border-radius:11px; padding:4px 10px; font-size:11px; font-weight:600;");
     }
+    RebuildDeviceViews();
     RefreshSelectedDeviceHero();
 }
 
@@ -1046,10 +1572,10 @@ void MainWindow::onQuickConnectDevice(const QString& dev_id, const QString& pwd,
 }
 
 void MainWindow::onConnectClicked() {
-    QString tid = target_id_edit_->text().remove(' ').trimmed();
+    QString tid = target_id_edit_->text().remove(' ').remove('-').trimmed();
     QString tpwd = target_pwd_edit_->text().trimmed();
     if (tid.isEmpty()) {
-        QMessageBox::warning(this, QStringLiteral("提示"), QStringLiteral("请输入目标设备 ID"));
+        QMessageBox::warning(this, QStringLiteral("提示"), QStringLiteral("请输入目标控制码（设备 ID）"));
         return;
     }
     if (!signal_client_.IsConnected()) {
@@ -1115,11 +1641,13 @@ void MainWindow::onConnectAck(const ConnectAckInfo& info) {
     connect(video_window_, &VideoWindow::sessionClosed, this, [this](const QString& sid, const QString& tid) {
         signal_client_.SendDisconnect(sid, tid);
         video_window_ = nullptr;
+        RebuildDeviceViews();
         RefreshSelectedDeviceHero();
         onAppendLog(QStringLiteral("[主控] 会话已关闭: %1").arg(sid));
     });
     video_window_->show();
     selected_device_id_ = info.peer_id;
+    RebuildDeviceViews();
     RefreshSelectedDeviceHero();
     onSwitchPage(0);
 }
@@ -1175,6 +1703,7 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
 
     if (ok) {
         selected_device_id_ = kSelfDeviceKey;
+        RebuildDeviceViews();
         RefreshSelectedDeviceHero();
         onAppendLog(QStringLiteral("[被控] 推流引擎已启动（硬件光标同步 + 多屏 + 隐私屏 + 自动剪贴板）"));
     } else {
@@ -1187,6 +1716,7 @@ void MainWindow::onPeerDisconnected(const QString& session_id) {
         remote_host_.Stop();
         active_host_session_id_.clear();
         active_host_peer_id_.clear();
+        RebuildDeviceViews();
         RefreshSelectedDeviceHero();
         onAppendLog(QStringLiteral("[被控] 主控端已断开 session=%1").arg(session_id));
     }
@@ -1201,6 +1731,7 @@ void MainWindow::onKickHostSession() {
         remote_host_.Stop();
         active_host_session_id_.clear();
         active_host_peer_id_.clear();
+        RebuildDeviceViews();
         RefreshSelectedDeviceHero();
         onAppendLog(QStringLiteral("[被控] 已主动断开当前远程控制会话"));
     }
