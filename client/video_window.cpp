@@ -3,26 +3,41 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QCloseEvent>
+#include <QFormLayout>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QResizeEvent>
+#include <QSysInfo>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <cmath>
 
 namespace uuremote {
 
 namespace {
 
-uint32_t QtKeyToWinVk(const QKeyEvent* event) {
+uint32_t QtKeyToWinVk(const QKeyEvent* event, bool mac_key_map) {
 #ifdef _WIN32
+    (void)mac_key_map;
     if (event->nativeVirtualKey() != 0) return event->nativeVirtualKey();
 #endif
     int k = event->key();
+#ifdef __APPLE__
+    // On macOS Qt maps physical Command -> Qt::Key_Control, physical Control -> Qt::Key_Meta.
+    // When mac_key_map is ON (default): Command acts as Windows Ctrl (so Cmd+C/V works seamlessly!).
+    // When mac_key_map is OFF: Command acts as Windows Win key, Control acts as Windows Ctrl.
+    if (!mac_key_map) {
+        if (k == Qt::Key_Control) return 0x5B; // VK_LWIN
+        if (k == Qt::Key_Meta)    return 0x11; // VK_CONTROL
+    }
+#else
+    (void)mac_key_map;
+#endif
     if (k >= Qt::Key_A && k <= Qt::Key_Z) return static_cast<uint32_t>(k);
     if (k >= Qt::Key_0 && k <= Qt::Key_9) return static_cast<uint32_t>(k);
     if (k >= Qt::Key_F1 && k <= Qt::Key_F12) return static_cast<uint32_t>(0x70 + (k - Qt::Key_F1));
@@ -63,7 +78,75 @@ uint32_t QtKeyToWinVk(const QKeyEvent* event) {
     }
 }
 
+Qt::CursorShape MapStdCursor(uint8_t code) {
+    switch (code) {
+    case CURSOR_IBEAM:      return Qt::IBeamCursor;
+    case CURSOR_HAND:       return Qt::PointingHandCursor;
+    case CURSOR_WAIT:       return Qt::WaitCursor;
+    case CURSOR_BUSY:       return Qt::BusyCursor;
+    case CURSOR_CROSS:      return Qt::CrossCursor;
+    case CURSOR_SIZE_HOR:   return Qt::SizeHorCursor;
+    case CURSOR_SIZE_VER:   return Qt::SizeVerCursor;
+    case CURSOR_SIZE_FDIAG: return Qt::SizeFDiagCursor;
+    case CURSOR_SIZE_BDIAG: return Qt::SizeBDiagCursor;
+    case CURSOR_SIZE_ALL:   return Qt::SizeAllCursor;
+    case CURSOR_FORBIDDEN:  return Qt::ForbiddenCursor;
+    default:                return Qt::ArrowCursor;
+    }
+}
+
+QFrame* MakeDivider(QWidget* parent) {
+    auto* line = new QFrame(parent);
+    line->setFrameShape(QFrame::HLine);
+    line->setFixedHeight(1);
+    line->setStyleSheet("background-color:#EBEFF5; border:none;");
+    return line;
+}
+
 } // namespace
+
+// ======================= SignalBarsWidget =======================
+
+SignalBarsWidget::SignalBarsWidget(QWidget* parent) : QWidget(parent) {
+    setFixedSize(18, 16);
+    setStyleSheet("background:transparent;");
+}
+
+void SignalBarsWidget::SetRttMs(double rtt_ms, bool connected) {
+    if (!connected) {
+        bars_ = 0;
+        active_color_ = QColor(156, 163, 175);
+    } else if (rtt_ms < 30.0) {
+        bars_ = 4;
+        active_color_ = QColor(16, 185, 129); // Emerald green
+    } else if (rtt_ms < 70.0) {
+        bars_ = 3;
+        active_color_ = QColor(34, 197, 94);
+    } else if (rtt_ms < 140.0) {
+        bars_ = 2;
+        active_color_ = QColor(245, 158, 11); // Amber
+    } else {
+        bars_ = 1;
+        active_color_ = QColor(239, 68, 68);  // Red
+    }
+    update();
+}
+
+void SignalBarsWidget::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const int heights[4] = {4, 7, 10, 13};
+    const int w = 3;
+    const int gap = 2;
+    for (int i = 0; i < 4; ++i) {
+        int x = i * (w + gap);
+        int h = heights[i];
+        int y = height() - h - 1;
+        p.setPen(Qt::NoPen);
+        p.setBrush(i < bars_ ? active_color_ : QColor(209, 213, 219));
+        p.drawRoundedRect(x, y, w, h, 1.0, 1.0);
+    }
+}
 
 // ======================= VideoCanvasWidget =======================
 
@@ -73,6 +156,24 @@ VideoCanvasWidget::VideoCanvasWidget(RemoteViewer* viewer, QWidget* parent)
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_OpaquePaintEvent);
+    setCursor(Qt::ArrowCursor); // Default: 0ms native OS hardware cursor
+}
+
+void VideoCanvasWidget::SetLocalCursorEnabled(bool enabled) {
+    local_cursor_enabled_ = enabled;
+    setCursor(enabled ? Qt::ArrowCursor : Qt::BlankCursor);
+}
+
+void VideoCanvasWidget::ApplyRemoteCursorShape(const CursorShapePayload& cp) {
+    if (!local_cursor_enabled_) {
+        setCursor(Qt::BlankCursor);
+        return;
+    }
+    if (cp.visible == 0) {
+        setCursor(Qt::BlankCursor);
+    } else {
+        setCursor(MapStdCursor(cp.std_shape));
+    }
 }
 
 void VideoCanvasWidget::UpdateFrame(const QImage& img) {
@@ -103,7 +204,7 @@ QRectF VideoCanvasWidget::ComputeDrawRect() const {
 
 void VideoCanvasWidget::paintEvent(QPaintEvent*) {
     QPainter p(this);
-    p.fillRect(rect(), QColor(8, 11, 17));
+    p.fillRect(rect(), QColor(14, 18, 26));
 
     QImage local;
     {
@@ -112,11 +213,11 @@ void VideoCanvasWidget::paintEvent(QPaintEvent*) {
     }
 
     if (local.isNull()) {
-        p.setPen(QColor(132, 150, 176));
+        p.setPen(QColor(156, 168, 186));
         QFont f = p.font();
         f.setPointSize(13);
         p.setFont(f);
-        p.drawText(rect(), Qt::AlignCenter, QStringLiteral("正在进行 P2P 打洞并等待远端首帧画面 (H.264)..."));
+        p.drawText(rect(), Qt::AlignCenter, QStringLiteral("正在进行 P2P 打洞并等待远端首帧画面..."));
         return;
     }
 
@@ -194,7 +295,7 @@ void VideoCanvasWidget::keyPressEvent(QKeyEvent* event) {
     if (!input_enabled_ || !viewer_) return;
     InputEventPayload ev{};
     ev.event_type = INPUT_KEY_DOWN;
-    ev.vk_code = QtKeyToWinVk(event);
+    ev.vk_code = QtKeyToWinVk(event, mac_key_map_);
 #ifdef _WIN32
     ev.scan_code = event->nativeScanCode();
 #endif
@@ -207,7 +308,7 @@ void VideoCanvasWidget::keyReleaseEvent(QKeyEvent* event) {
     if (!input_enabled_ || !viewer_) return;
     InputEventPayload ev{};
     ev.event_type = INPUT_KEY_UP;
-    ev.vk_code = QtKeyToWinVk(event);
+    ev.vk_code = QtKeyToWinVk(event, mac_key_map_);
 #ifdef _WIN32
     ev.scan_code = event->nativeScanCode();
 #endif
@@ -220,40 +321,47 @@ void VideoCanvasWidget::keyReleaseEvent(QKeyEvent* event) {
 
 VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
                          const QString& target_alias,
+                         const QString& local_pub_ip,
                          UdpP2PTransport* transport, const PeerCandidates& peer,
                          int init_bitrate_kbps, int init_fps, bool auto_clipboard,
+                         bool view_only,
                          QWidget* parent)
     : QMainWindow(parent),
       session_id_(session_id),
       target_id_(target_id),
       target_alias_(target_alias),
+      local_pub_ip_(local_pub_ip),
+      remote_pub_ip_(QString::fromStdString(peer.pub_ip)),
       cur_bitrate_kbps_(init_bitrate_kbps),
       cur_fps_(init_fps),
-      auto_clipboard_(auto_clipboard)
+      auto_clipboard_(auto_clipboard),
+      view_only_(view_only)
 {
     QString title = target_alias_.isEmpty()
-        ? QStringLiteral("UU Remote - 设备 %1").arg(target_id_)
-        : QStringLiteral("UU Remote - %1 (%2)").arg(target_alias_, target_id_);
+        ? QStringLiteral("OpenRemote - 设备 %1").arg(target_id_)
+        : QStringLiteral("OpenRemote - %1 (%2)").arg(target_alias_, target_id_);
+    if (view_only_) title += QStringLiteral(" [观看模式]");
     setWindowTitle(title);
     resize(1340, 820);
+    session_clock_.start();
 
     canvas_ = new VideoCanvasWidget(&viewer_, this);
+    canvas_->SetInputEnabled(!view_only_);
     setCentralWidget(canvas_);
 
-    BuildFloatingControlCenter();
+    BuildFloatingTopBar();
+    BuildLatencyPopover();
+    BuildControlCenterPanel();
+    RepositionOverlays();
 
-    // Clicking the video canvas collapses the Control Center drawer automatically
+    // Clicking canvas dismisses both popovers automatically
     connect(canvas_, &VideoCanvasWidget::canvasClicked, this, [this]() {
-        if (cc_panel_ && cc_panel_->isVisible()) {
-            cc_panel_->hide();
-            hub_cc_btn_->setText(QStringLiteral("⚙ 控制中心 ▾"));
-        }
+        if (latency_popover_ && latency_popover_->isVisible()) latency_popover_->hide();
+        if (cc_panel_ && cc_panel_->isVisible()) cc_panel_->hide();
     });
 
-    // Auto clipboard sync: local -> remote
     connect(QApplication::clipboard(), &QClipboard::dataChanged, this, &VideoWindow::onLocalClipboardChanged);
 
-    // Start Viewer streaming engine with DisplayList & PrivacyState callbacks
     viewer_.Start(
         transport, peer,
         [this](const uint8_t* bgra, uint32_t w, uint32_t h) {
@@ -282,8 +390,19 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
                 if (tile_privacy_btn_) {
                     QSignalBlocker b(tile_privacy_btn_);
                     tile_privacy_btn_->setChecked(enabled);
-                    tile_privacy_btn_->setText(enabled ? QStringLiteral("🛡 隐私屏 (已开启)") : QStringLiteral("🛡 隐私屏"));
+                    tile_privacy_btn_->setText(enabled ? QStringLiteral("🛡 隐私屏 (开)") : QStringLiteral("🛡 隐私屏"));
                 }
+            }, Qt::QueuedConnection);
+        },
+        [this](const CursorShapePayload& cp) {
+            QMetaObject::invokeMethod(this, [this, cp]() {
+                if (canvas_) canvas_->ApplyRemoteCursorShape(cp);
+            }, Qt::QueuedConnection);
+        },
+        [this](const StreamMetaPayload& sm) {
+            QMetaObject::invokeMethod(this, [this, sm]() {
+                stream_meta_ = sm;
+                has_stream_meta_ = true;
             }, Qt::QueuedConnection);
         });
 
@@ -297,77 +416,167 @@ VideoWindow::~VideoWindow() {
     viewer_.Stop();
 }
 
-void VideoWindow::BuildFloatingControlCenter() {
-    // -------- 1. Top-Right Floating Capsule Bar (UU Remote style) --------
+void VideoWindow::BuildFloatingTopBar() {
     hub_bar_ = new QFrame(canvas_);
     hub_bar_->setObjectName("FloatingHubBar");
     auto* hb = new QHBoxLayout(hub_bar_);
-    hb->setContentsMargins(12, 5, 8, 5);
-    hb->setSpacing(8);
+    hb->setContentsMargins(8, 4, 8, 4);
+    hb->setSpacing(6);
 
-    hub_dot_lbl_ = new QLabel(QStringLiteral("●"), hub_bar_);
-    hub_dot_lbl_->setStyleSheet("color:#9FB0C7; font-size:11px; background:transparent;");
-    hb->addWidget(hub_dot_lbl_);
+    // Multi-screen tab pills (matches screenshot top bar screen icons)
+    top_display_tabs_ = new QWidget(hub_bar_);
+    top_display_tabs_->setStyleSheet("background:transparent;");
+    top_display_layout_ = new QHBoxLayout(top_display_tabs_);
+    top_display_layout_->setContentsMargins(0, 0, 0, 0);
+    top_display_layout_->setSpacing(4);
+    auto* scr1 = new QPushButton(QStringLiteral("🖥 屏1"), top_display_tabs_);
+    scr1->setProperty("class", "TabScrBtn");
+    scr1->setCheckable(true);
+    scr1->setChecked(true);
+    top_display_layout_->addWidget(scr1);
+    hb->addWidget(top_display_tabs_);
 
-    hub_status_lbl_ = new QLabel(QStringLiteral("打洞中..."), hub_bar_);
-    hub_status_lbl_->setStyleSheet("color:#DCE8F8; font-family:Consolas,'SF Mono',monospace; font-size:12px; font-weight:600; background:transparent;");
-    hb->addWidget(hub_status_lbl_);
+    // Signal strength + live session duration capsule (click to toggle Latency Popover!)
+    auto* sig_wrap = new QWidget(hub_bar_);
+    sig_wrap->setStyleSheet("background:transparent;");
+    auto* sig_lay = new QHBoxLayout(sig_wrap);
+    sig_lay->setContentsMargins(4, 0, 2, 0);
+    sig_lay->setSpacing(5);
+    top_signal_bars_ = new SignalBarsWidget(sig_wrap);
+    sig_lay->addWidget(top_signal_bars_);
+    signal_capsule_btn_ = new QPushButton(QStringLiteral("00:00:00"), sig_wrap);
+    signal_capsule_btn_->setProperty("class", "SignalCapsuleBtn");
+    signal_capsule_btn_->setToolTip(QStringLiteral("点击查看网络延时与编解码详情"));
+    connect(signal_capsule_btn_, &QPushButton::clicked, this, &VideoWindow::onToggleLatencyPopover);
+    sig_lay->addWidget(signal_capsule_btn_);
+    hb->addWidget(sig_wrap);
 
-    hub_cc_btn_ = new QPushButton(QStringLiteral("⚙ 控制中心 ▾"), hub_bar_);
-    hub_cc_btn_->setProperty("class", "HubAccentBtn");
+    // Control Center trigger button (right side of floating bar)
+    hub_cc_btn_ = new QPushButton(QStringLiteral("⚙ 控制中心"), hub_bar_);
+    hub_cc_btn_->setProperty("class", "HubBtn");
     connect(hub_cc_btn_, &QPushButton::clicked, this, &VideoWindow::onToggleControlCenter);
     hb->addWidget(hub_cc_btn_);
 
     auto* quick_fs = new QPushButton(QStringLiteral("⛶"), hub_bar_);
-    quick_fs->setToolTip(QStringLiteral("切换全屏"));
+    quick_fs->setToolTip(QStringLiteral("全屏切换"));
     quick_fs->setProperty("class", "HubBtn");
-    quick_fs->setFixedWidth(30);
+    quick_fs->setFixedWidth(28);
     connect(quick_fs, &QPushButton::clicked, this, &VideoWindow::onToggleFullscreen);
     hb->addWidget(quick_fs);
 
     auto* quick_close = new QPushButton(QStringLiteral("✕"), hub_bar_);
-    quick_close->setToolTip(QStringLiteral("断开远程连接"));
-    quick_close->setStyleSheet("background-color:rgba(244,63,94,0.22); color:#FB7185; border:1px solid rgba(244,63,94,0.45); border-radius:13px; padding:4px 8px; font-weight:700;");
-    quick_close->setFixedWidth(30);
+    quick_close->setToolTip(QStringLiteral("断开连接"));
+    quick_close->setStyleSheet("background-color:rgba(244,63,94,0.14); color:#E11D48; border:none; border-radius:11px; padding:4px 7px; font-weight:700;");
+    quick_close->setFixedWidth(28);
     connect(quick_close, &QPushButton::clicked, this, &VideoWindow::close);
     hb->addWidget(quick_close);
 
     hub_bar_->adjustSize();
     hub_bar_->show();
+}
 
-    // -------- 2. Top-Right Expandable Control Center Drawer --------
+void VideoWindow::BuildLatencyPopover() {
+    // 1:1 Screenshot-matched Latency Detail Popover Card
+    latency_popover_ = new QFrame(canvas_);
+    latency_popover_->setObjectName("LatencyPopover");
+    latency_popover_->setFixedWidth(316);
+
+    auto* root = new QVBoxLayout(latency_popover_);
+    root->setContentsMargins(20, 16, 20, 18);
+    root->setSpacing(10);
+
+    // Header: [SignalBars] 网络延时: 1 ms
+    auto* hdr = new QHBoxLayout();
+    hdr->setSpacing(10);
+    pop_signal_bars_ = new SignalBarsWidget(latency_popover_);
+    hdr->addWidget(pop_signal_bars_);
+    pop_net_delay_lbl_ = new QLabel(QStringLiteral("网络延时: -- ms"), latency_popover_);
+    pop_net_delay_lbl_->setStyleSheet("color:#111827; font-size:16px; font-weight:700; background:transparent;");
+    hdr->addWidget(pop_net_delay_lbl_);
+    hdr->addStretch(1);
+    root->addLayout(hdr);
+
+    root->addWidget(MakeDivider(latency_popover_));
+
+    auto add_kv_group = [&](const QList<QPair<QString, QLabel**>>& rows) {
+        auto* grid = new QGridLayout();
+        grid->setHorizontalSpacing(14);
+        grid->setVerticalSpacing(7);
+        grid->setColumnStretch(0, 0);
+        grid->setColumnStretch(1, 1);
+        for (int i = 0; i < rows.size(); ++i) {
+            auto* k = new QLabel(rows[i].first, latency_popover_);
+            k->setFixedWidth(92);
+            k->setStyleSheet("color:#8C95A4; font-size:13px; background:transparent;");
+            auto* v = new QLabel(QStringLiteral("--"), latency_popover_);
+            v->setStyleSheet("color:#1F2329; font-size:13px; font-weight:500; background:transparent;");
+            *(rows[i].second) = v;
+            grid->addWidget(k, i, 0);
+            grid->addWidget(v, i, 1);
+        }
+        root->addLayout(grid);
+    };
+
+    // Group 1: Realtime stream telemetry
+    add_kv_group({
+        {QStringLiteral("帧延时:"),   &pop_frame_delay_val_},
+        {QStringLiteral("帧率:"),     &pop_fps_val_},
+        {QStringLiteral("带宽占用:"), &pop_bandwidth_val_},
+        {QStringLiteral("丢包率:"),   &pop_loss_val_},
+    });
+
+    root->addWidget(MakeDivider(latency_popover_));
+
+    // Group 2: Channel & client info
+    add_kv_group({
+        {QStringLiteral("加密通道:"),   &pop_channel_val_},
+        {QStringLiteral("被控端IP:"),   &pop_host_ip_val_},
+        {QStringLiteral("控制端IP:"),   &pop_ctrl_ip_val_},
+        {QStringLiteral("客户端版本:"), &pop_version_val_},
+        {QStringLiteral("客户端系统:"), &pop_os_val_},
+    });
+
+    root->addWidget(MakeDivider(latency_popover_));
+
+    // Group 3: Codec & Capture pipeline
+    add_kv_group({
+        {QStringLiteral("编解码器:"), &pop_codec_hw_val_},
+        {QStringLiteral("编码模式:"), &pop_codec_mode_val_},
+        {QStringLiteral("采集方式:"), &pop_capture_val_},
+    });
+
+    pop_version_val_->setText(QStringLiteral("1.1.0"));
+    pop_os_val_->setText(QSysInfo::prettyProductName());
+    pop_ctrl_ip_val_->setText(local_pub_ip_.isEmpty() ? QStringLiteral("127.0.0.1") : local_pub_ip_);
+    pop_host_ip_val_->setText(remote_pub_ip_.isEmpty() ? QStringLiteral("--") : remote_pub_ip_);
+
+    latency_popover_->adjustSize();
+    latency_popover_->hide();
+}
+
+void VideoWindow::BuildControlCenterPanel() {
     cc_panel_ = new QFrame(canvas_);
     cc_panel_->setObjectName("ControlCenterPanel");
-    cc_panel_->setFixedWidth(372);
+    cc_panel_->setFixedWidth(366);
     auto* lay = new QVBoxLayout(cc_panel_);
     lay->setContentsMargins(16, 14, 16, 16);
-    lay->setSpacing(12);
+    lay->setSpacing(11);
 
-    // Header: Device + Link Badge
     auto* hdr = new QHBoxLayout();
     QString head_title = target_alias_.isEmpty()
-        ? QStringLiteral("设备 %1").arg(target_id_)
-        : QStringLiteral("%1 (%2)").arg(target_alias_, target_id_);
+        ? QStringLiteral("控制中心 · 设备 %1").arg(target_id_)
+        : QStringLiteral("控制中心 · %1").arg(target_alias_);
     auto* dev_lbl = new QLabel(head_title, cc_panel_);
-    dev_lbl->setStyleSheet("color:#FFFFFF; font-size:14px; font-weight:700; background:transparent;");
+    dev_lbl->setStyleSheet("color:#111827; font-size:14px; font-weight:700; background:transparent;");
     hdr->addWidget(dev_lbl);
     hdr->addStretch(1);
-
-    cc_link_badge_ = new QLabel(QStringLiteral("打洞中"), cc_panel_);
-    cc_link_badge_->setStyleSheet("background-color:#263449; color:#9FB0C7; border-radius:9px; padding:3px 9px; font-size:11px; font-weight:700;");
-    hdr->addWidget(cc_link_badge_);
     lay->addLayout(hdr);
 
-    // Realtime Telemetry Strip
-    cc_metrics_lbl_ = new QLabel(QStringLiteral("等待画面..."), cc_panel_);
-    cc_metrics_lbl_->setWordWrap(true);
-    cc_metrics_lbl_->setStyleSheet("background-color:#0D131E; border:1px solid #1E2C42; border-radius:8px; padding:8px 10px; color:#9AB0C9; font-family:Consolas,'SF Mono',monospace; font-size:11px;");
-    lay->addWidget(cc_metrics_lbl_);
+    lay->addWidget(MakeDivider(cc_panel_));
 
     // Multi-Screen Switcher
     auto* disp_lbl = new QLabel(QStringLiteral("多屏幕切换"), cc_panel_);
     disp_lbl->setProperty("class", "SectionTitle");
-    disp_lbl->setStyleSheet("background:transparent;");
     lay->addWidget(disp_lbl);
 
     display_btn_container_ = new QWidget(cc_panel_);
@@ -382,10 +591,9 @@ void VideoWindow::BuildFloatingControlCenter() {
     display_btn_layout_->addWidget(placeholder_scr);
     lay->addWidget(display_btn_container_);
 
-    // Video Quality (Bitrate) Segmented Buttons
+    // Bitrate selector
     auto* q_lbl = new QLabel(QStringLiteral("画质码率"), cc_panel_);
     q_lbl->setProperty("class", "SectionTitle");
-    q_lbl->setStyleSheet("background:transparent;");
     lay->addWidget(q_lbl);
 
     auto* br_row = new QHBoxLayout();
@@ -407,10 +615,9 @@ void VideoWindow::BuildFloatingControlCenter() {
     }
     lay->addLayout(br_row);
 
-    // Frame Rate Segmented Buttons
+    // FPS selector
     auto* fps_lbl = new QLabel(QStringLiteral("帧率上限"), cc_panel_);
     fps_lbl->setProperty("class", "SectionTitle");
-    fps_lbl->setStyleSheet("background:transparent;");
     lay->addWidget(fps_lbl);
 
     auto* fps_row = new QHBoxLayout();
@@ -431,10 +638,9 @@ void VideoWindow::BuildFloatingControlCenter() {
     }
     lay->addLayout(fps_row);
 
-    // Quick Action Tiles (3x2 UU Remote Control Center Grid)
-    auto* fn_lbl = new QLabel(QStringLiteral("快捷功能"), cc_panel_);
+    // Quick Action & Peripheral Grid (4x2)
+    auto* fn_lbl = new QLabel(QStringLiteral("外设与快捷控制"), cc_panel_);
     fn_lbl->setProperty("class", "SectionTitle");
-    fn_lbl->setStyleSheet("background:transparent;");
     lay->addWidget(fn_lbl);
 
     auto* grid = new QGridLayout();
@@ -453,75 +659,121 @@ void VideoWindow::BuildFloatingControlCenter() {
     connect(tile_clipboard_btn_, &QPushButton::toggled, this, &VideoWindow::onToggleAutoClipboard);
     grid->addWidget(tile_clipboard_btn_, 0, 1);
 
-    auto* tile_cad = new QPushButton(QStringLiteral("⌨ 任务管理器"), cc_panel_);
+    tile_cursor_btn_ = new QPushButton(QStringLiteral("🖱 主控端鼠标"), cc_panel_);
+    tile_cursor_btn_->setToolTip(QStringLiteral("使用本地 0ms 硬件鼠标指针并同步远端光标形状"));
+    tile_cursor_btn_->setProperty("class", "TileBtn");
+    tile_cursor_btn_->setCheckable(true);
+    tile_cursor_btn_->setChecked(true);
+    connect(tile_cursor_btn_, &QPushButton::toggled, this, [this](bool on) {
+        if (canvas_) canvas_->SetLocalCursorEnabled(on);
+    });
+    grid->addWidget(tile_cursor_btn_, 0, 2);
+
+    tile_keymap_btn_ = new QPushButton(QStringLiteral("⌨ Cmd↔Ctrl"), cc_panel_);
+    tile_keymap_btn_->setToolTip(QStringLiteral("macOS 与 Windows 跨平台快捷键映射（Command 映射为 Ctrl）"));
+    tile_keymap_btn_->setProperty("class", "TileBtn");
+    tile_keymap_btn_->setCheckable(true);
+    tile_keymap_btn_->setChecked(true);
+    connect(tile_keymap_btn_, &QPushButton::toggled, this, [this](bool on) {
+        if (canvas_) canvas_->SetMacKeyMapEnabled(on);
+    });
+    grid->addWidget(tile_keymap_btn_, 1, 0);
+
+    auto* tile_cad = new QPushButton(QStringLiteral("⚡ 任务管理器"), cc_panel_);
     tile_cad->setProperty("class", "TileBtn");
     connect(tile_cad, &QPushButton::clicked, this, [this]() {
         InputEventPayload ev{};
         ev.event_type = INPUT_SPECIAL_CAD;
         viewer_.SendInputEvent(ev, true);
     });
-    grid->addWidget(tile_cad, 0, 2);
+    grid->addWidget(tile_cad, 1, 1);
 
     auto* tile_idr = new QPushButton(QStringLiteral("🔄 刷新画面"), cc_panel_);
     tile_idr->setProperty("class", "TileBtn");
     connect(tile_idr, &QPushButton::clicked, this, [this]() { viewer_.RequestKeyFrame(); });
-    grid->addWidget(tile_idr, 1, 0);
+    grid->addWidget(tile_idr, 1, 2);
 
     tile_fullscreen_btn_ = new QPushButton(QStringLiteral("⛶ 全屏显示"), cc_panel_);
     tile_fullscreen_btn_->setProperty("class", "TileBtn");
     connect(tile_fullscreen_btn_, &QPushButton::clicked, this, &VideoWindow::onToggleFullscreen);
-    grid->addWidget(tile_fullscreen_btn_, 1, 1);
+    grid->addWidget(tile_fullscreen_btn_, 2, 0);
+
+    auto* tile_viewonly = new QPushButton(view_only_ ? QStringLiteral("👁 观看中") : QStringLiteral("🖱 控制中"), cc_panel_);
+    tile_viewonly->setProperty("class", "TileBtn");
+    tile_viewonly->setCheckable(true);
+    tile_viewonly->setChecked(!view_only_);
+    connect(tile_viewonly, &QPushButton::toggled, this, [this, tile_viewonly](bool ctrl) {
+        view_only_ = !ctrl;
+        if (canvas_) canvas_->SetInputEnabled(ctrl);
+        tile_viewonly->setText(ctrl ? QStringLiteral("🖱 控制中") : QStringLiteral("👁 观看中"));
+    });
+    grid->addWidget(tile_viewonly, 2, 1);
 
     auto* tile_disc = new QPushButton(QStringLiteral("🔌 断开连接"), cc_panel_);
     tile_disc->setProperty("class", "TileDangerBtn");
     connect(tile_disc, &QPushButton::clicked, this, &VideoWindow::close);
-    grid->addWidget(tile_disc, 1, 2);
+    grid->addWidget(tile_disc, 2, 2);
 
     lay->addLayout(grid);
 
     cc_panel_->adjustSize();
     cc_panel_->hide();
-    RepositionOverlays();
 }
 
 void VideoWindow::RepositionOverlays() {
-    if (!canvas_ || !hub_bar_ || !cc_panel_) return;
+    if (!canvas_ || !hub_bar_) return;
     hub_bar_->adjustSize();
     int margin_r = 16;
-    int margin_t = 12;
+    int margin_t = 10;
     int hx = std::max(8, canvas_->width() - hub_bar_->width() - margin_r);
     hub_bar_->move(hx, margin_t);
     hub_bar_->raise();
 
-    cc_panel_->adjustSize();
-    int cx = std::max(8, canvas_->width() - cc_panel_->width() - margin_r);
-    int cy = margin_t + hub_bar_->height() + 8;
-    cc_panel_->move(cx, cy);
-    cc_panel_->raise();
+    int pop_y = margin_t + hub_bar_->height() + 8;
+
+    if (latency_popover_) {
+        latency_popover_->adjustSize();
+        int lx = std::max(8, std::min(hx, canvas_->width() - latency_popover_->width() - margin_r));
+        latency_popover_->move(lx, pop_y);
+        latency_popover_->raise();
+    }
+    if (cc_panel_) {
+        cc_panel_->adjustSize();
+        int cx = std::max(8, canvas_->width() - cc_panel_->width() - margin_r);
+        cc_panel_->move(cx, pop_y);
+        cc_panel_->raise();
+    }
 }
 
 void VideoWindow::RebuildDisplayButtons(const DisplayListPayload& list) {
-    if (!display_btn_layout_ || list.count == 0) return;
+    if (list.count == 0) return;
 
-    while (QLayoutItem* item = display_btn_layout_->takeAt(0)) {
-        if (QWidget* w = item->widget()) w->deleteLater();
-        delete item;
-    }
+    auto rebuild_into = [&](QHBoxLayout* lay, QWidget* parent, const char* css_class, bool compact) {
+        if (!lay) return;
+        while (QLayoutItem* item = lay->takeAt(0)) {
+            if (QWidget* w = item->widget()) w->deleteLater();
+            delete item;
+        }
+        for (uint8_t i = 0; i < list.count; ++i) {
+            const auto& d = list.displays[i];
+            QString label = compact
+                ? QStringLiteral("🖥 %1").arg(i + 1)
+                : (d.is_primary
+                    ? QStringLiteral("屏 %1 (主) %2×%3").arg(i + 1).arg(d.width).arg(d.height)
+                    : QStringLiteral("屏 %1 %2×%3").arg(i + 1).arg(d.width).arg(d.height));
+            auto* btn = new QPushButton(label, parent);
+            btn->setProperty("class", css_class);
+            btn->setCheckable(true);
+            btn->setChecked(i == list.active_index);
+            connect(btn, &QPushButton::clicked, this, [this, idx = i]() {
+                viewer_.SwitchDisplay(idx);
+            });
+            lay->addWidget(btn);
+        }
+    };
 
-    for (uint8_t i = 0; i < list.count; ++i) {
-        const auto& d = list.displays[i];
-        QString label = d.is_primary
-            ? QStringLiteral("屏 %1 (主) %2×%3").arg(i + 1).arg(d.width).arg(d.height)
-            : QStringLiteral("屏 %1 %2×%3").arg(i + 1).arg(d.width).arg(d.height);
-        auto* btn = new QPushButton(label, display_btn_container_);
-        btn->setProperty("class", "SegBtn");
-        btn->setCheckable(true);
-        btn->setChecked(i == list.active_index);
-        connect(btn, &QPushButton::clicked, this, [this, idx = i]() {
-            viewer_.SwitchDisplay(idx);
-        });
-        display_btn_layout_->addWidget(btn);
-    }
+    rebuild_into(top_display_layout_, top_display_tabs_, "TabScrBtn", true);
+    rebuild_into(display_btn_layout_, display_btn_container_, "SegBtn", false);
     RepositionOverlays();
 }
 
@@ -537,24 +789,30 @@ void VideoWindow::closeEvent(QCloseEvent* event) {
     QMainWindow::closeEvent(event);
 }
 
+void VideoWindow::onToggleLatencyPopover() {
+    if (!latency_popover_) return;
+    bool show = !latency_popover_->isVisible();
+    if (show && cc_panel_) cc_panel_->hide();
+    latency_popover_->setVisible(show);
+    RepositionOverlays();
+}
+
 void VideoWindow::onToggleControlCenter() {
     if (!cc_panel_) return;
     bool show = !cc_panel_->isVisible();
+    if (show && latency_popover_) latency_popover_->hide();
     cc_panel_->setVisible(show);
-    hub_cc_btn_->setText(show ? QStringLiteral("⚙ 控制中心 ▴") : QStringLiteral("⚙ 控制中心 ▾"));
     RepositionOverlays();
 }
 
 void VideoWindow::onTogglePrivacyScreen(bool checked) {
     viewer_.SetPrivacyScreen(checked);
-    tile_privacy_btn_->setText(checked ? QStringLiteral("🛡 隐私屏 (已开启)") : QStringLiteral("🛡 隐私屏"));
+    tile_privacy_btn_->setText(checked ? QStringLiteral("🛡 隐私屏 (开)") : QStringLiteral("🛡 隐私屏"));
 }
 
 void VideoWindow::onToggleAutoClipboard(bool checked) {
     auto_clipboard_ = checked;
-    if (checked) {
-        onLocalClipboardChanged();
-    }
+    if (checked) onLocalClipboardChanged();
 }
 
 void VideoWindow::onLocalClipboardChanged() {
@@ -591,49 +849,59 @@ void VideoWindow::onToggleFullscreen() {
 
 void VideoWindow::onStatsTick() {
     auto st = viewer_.GetStats();
-    QString short_mode = QStringLiteral("打洞中");
-    QString dot_color = "#9FB0C7";
+    bool connected = (st.transport.mode == LinkMode::P2P_LAN ||
+                      st.transport.mode == LinkMode::P2P_WAN ||
+                      st.transport.mode == LinkMode::RELAY);
 
-    switch (st.transport.mode) {
-    case LinkMode::P2P_LAN:
-        short_mode = QStringLiteral("P2P局域网");
-        dot_color = "#00DFA2";
-        cc_link_badge_->setText(QStringLiteral("● P2P 局域网直连"));
-        cc_link_badge_->setStyleSheet("background-color:rgba(0,223,162,0.18); color:#00DFA2; border-radius:9px; padding:3px 9px; font-size:11px; font-weight:700;");
-        break;
-    case LinkMode::P2P_WAN:
-        short_mode = QStringLiteral("P2P公网");
-        dot_color = "#60A5FA";
-        cc_link_badge_->setText(QStringLiteral("● P2P 公网打洞直连"));
-        cc_link_badge_->setStyleSheet("background-color:rgba(43,127,255,0.22); color:#60A5FA; border-radius:9px; padding:3px 9px; font-size:11px; font-weight:700;");
-        break;
-    case LinkMode::RELAY:
-        short_mode = QStringLiteral("中继");
-        dot_color = "#FBBF24";
-        cc_link_badge_->setText(QStringLiteral("● 服务器中继转发"));
-        cc_link_badge_->setStyleSheet("background-color:rgba(245,158,11,0.22); color:#FBBF24; border-radius:9px; padding:3px 9px; font-size:11px; font-weight:700;");
-        break;
-    default:
-        cc_link_badge_->setText(QStringLiteral("○ 正在打洞..."));
-        cc_link_badge_->setStyleSheet("background-color:#263449; color:#9FB0C7; border-radius:9px; padding:3px 9px; font-size:11px; font-weight:700;");
-        break;
+    // Format HH:MM:SS session elapsed timer (matches screenshot 00:09:23)
+    qint64 secs = session_clock_.elapsed() / 1000;
+    int hh = static_cast<int>(secs / 3600);
+    int mm = static_cast<int>((secs % 3600) / 60);
+    int ss = static_cast<int>(secs % 60);
+    signal_capsule_btn_->setText(QStringLiteral("%1:%2:%3")
+        .arg(hh, 2, 10, QLatin1Char('0'))
+        .arg(mm, 2, 10, QLatin1Char('0'))
+        .arg(ss, 2, 10, QLatin1Char('0')));
+
+    top_signal_bars_->SetRttMs(st.transport.rtt_ms, connected);
+    pop_signal_bars_->SetRttMs(st.transport.rtt_ms, connected);
+
+    int rtt_i = static_cast<int>(std::round(st.transport.rtt_ms));
+    pop_net_delay_lbl_->setText(connected
+        ? QStringLiteral("网络延时: %1 ms").arg(rtt_i)
+        : QStringLiteral("网络延时: 连接中..."));
+
+    pop_frame_delay_val_->setText(QStringLiteral("%1 ms").arg(static_cast<int>(std::round(st.frame_delay_ms))));
+    pop_fps_val_->setText(QStringLiteral("%1 fps").arg(static_cast<int>(std::round(st.render_fps))));
+    pop_bandwidth_val_->setText(QStringLiteral("%1 Mbps").arg(st.bitrate_mbps, 0, 'f', 1));
+    pop_loss_val_->setText(QStringLiteral("%1%").arg(st.loss_rate_pct, 0, 'f', 1));
+
+    QString chan = QStringLiteral("UDP 打洞中");
+    if (st.transport.mode == LinkMode::P2P_LAN) chan = QStringLiteral("UDP P2P (局域网)");
+    else if (st.transport.mode == LinkMode::P2P_WAN) chan = QStringLiteral("UDP P2P");
+    else if (st.transport.mode == LinkMode::RELAY) chan = QStringLiteral("UDP 中继");
+    pop_channel_val_->setText(chan);
+
+    // Strip port from active_remote_addr for clean IP display
+    QString active_ip = QString::fromStdString(st.transport.active_remote_addr);
+    int colon = active_ip.indexOf(':');
+    if (colon > 0) active_ip = active_ip.left(colon);
+    if (!active_ip.isEmpty()) pop_host_ip_val_->setText(active_ip);
+    else if (!remote_pub_ip_.isEmpty()) pop_host_ip_val_->setText(remote_pub_ip_);
+
+    if (has_stream_meta_) {
+        QString enc_hw = stream_meta_.is_hw_encoder ? QStringLiteral("硬编/硬解") : QStringLiteral("软编/硬解");
+        pop_codec_hw_val_->setText(enc_hw);
+        pop_codec_mode_val_->setText(stream_meta_.codec_type == 2 ? QStringLiteral("H265") : QStringLiteral("H264"));
+        QString cap = QStringLiteral("DXGI");
+        if (stream_meta_.capture_type == CAPTURE_GDI) cap = QStringLiteral("GDI");
+        else if (stream_meta_.capture_type == CAPTURE_SCK) cap = QStringLiteral("SCK");
+        pop_capture_val_->setText(cap);
+    } else {
+        pop_codec_hw_val_->setText(QStringLiteral("硬编/硬解"));
+        pop_codec_mode_val_->setText(QStringLiteral("H264"));
+        pop_capture_val_->setText(QStringLiteral("DXGI / SCK"));
     }
-
-    hub_dot_lbl_->setStyleSheet(QStringLiteral("color:%1; font-size:11px; background:transparent;").arg(dot_color));
-    hub_status_lbl_->setText(QStringLiteral("%1  %2ms · %3FPS")
-        .arg(short_mode)
-        .arg(st.transport.rtt_ms, 0, 'f', 1)
-        .arg(st.render_fps, 0, 'f', 0));
-
-    cc_metrics_lbl_->setText(
-        QStringLiteral("分辨率: %1×%2   帧率: %3 FPS   码率: %4 Mbps\n延迟 RTT: %5 ms   编码: %6 ms   解码: %7 ms   FEC修复: %8")
-            .arg(st.width).arg(st.height)
-            .arg(st.render_fps, 0, 'f', 0)
-            .arg(st.bitrate_mbps, 0, 'f', 1)
-            .arg(st.transport.rtt_ms, 0, 'f', 1)
-            .arg(st.encode_ms, 0, 'f', 0)
-            .arg(st.decode_ms, 0, 'f', 0)
-            .arg(st.fec_recovered_frags));
 
     RepositionOverlays();
 }

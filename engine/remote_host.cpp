@@ -3,6 +3,13 @@
 #include "fec_xor.h"
 #include "input_injector.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -163,6 +170,73 @@ void RemoteHost::SendPrivacyState() {
     transport_->SendAppPacket(PKT_PRIVACY_STATE, FLAG_NONE, &pay, sizeof(pay), pkt_seq_.fetch_add(1));
 }
 
+void RemoteHost::SendStreamMeta() {
+    if (!transport_) return;
+    StreamMetaPayload meta{};
+    meta.is_hw_encoder = encoder_.IsHardware() ? 1 : 0;
+    meta.codec_type = 1; // H264
+#ifdef _WIN32
+    meta.capture_type = capturer_.UsingDxgi() ? CAPTURE_DXGI : CAPTURE_GDI;
+    std::strncpy(meta.host_os, "Windows 64-bit", sizeof(meta.host_os) - 1);
+#elif defined(__APPLE__)
+    meta.capture_type = CAPTURE_SCK;
+    std::strncpy(meta.host_os, "macOS Universal", sizeof(meta.host_os) - 1);
+#else
+    meta.capture_type = CAPTURE_GDI;
+    std::strncpy(meta.host_os, "Linux 64-bit", sizeof(meta.host_os) - 1);
+#endif
+    std::strncpy(meta.host_version, "1.1.0", sizeof(meta.host_version) - 1);
+    transport_->SendAppPacket(PKT_STREAM_META, FLAG_NONE, &meta, sizeof(meta), pkt_seq_.fetch_add(1));
+}
+
+void RemoteHost::PollAndSendCursorShape(bool force) {
+    if (!transport_) return;
+    static thread_local uint8_t last_visible = 255;
+    static thread_local uint8_t last_shape = 255;
+
+    uint8_t visible = 1;
+    uint8_t shape = CURSOR_ARROW;
+
+#ifdef _WIN32
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (GetCursorInfo(&ci)) {
+        visible = (ci.flags & CURSOR_SHOWING) ? 1 : 0;
+        if (visible && ci.hCursor) {
+            static const struct { LPCWSTR id; uint8_t code; } kMap[] = {
+                {IDC_ARROW,    CURSOR_ARROW},
+                {IDC_IBEAM,    CURSOR_IBEAM},
+                {IDC_HAND,     CURSOR_HAND},
+                {IDC_WAIT,     CURSOR_WAIT},
+                {IDC_APPSTARTING, CURSOR_BUSY},
+                {IDC_CROSS,    CURSOR_CROSS},
+                {IDC_SIZEWE,   CURSOR_SIZE_HOR},
+                {IDC_SIZENS,   CURSOR_SIZE_VER},
+                {IDC_SIZENWSE, CURSOR_SIZE_FDIAG},
+                {IDC_SIZENESW, CURSOR_SIZE_BDIAG},
+                {IDC_SIZEALL,  CURSOR_SIZE_ALL},
+                {IDC_NO,       CURSOR_FORBIDDEN},
+            };
+            for (const auto& entry : kMap) {
+                if (ci.hCursor == LoadCursorW(nullptr, entry.id)) {
+                    shape = entry.code;
+                    break;
+                }
+            }
+        }
+    }
+#endif
+
+    if (force || visible != last_visible || shape != last_shape) {
+        last_visible = visible;
+        last_shape = shape;
+        CursorShapePayload cp{};
+        cp.visible = visible;
+        cp.std_shape = shape;
+        transport_->SendAppPacket(PKT_CURSOR_SHAPE, FLAG_NONE, &cp, sizeof(cp), pkt_seq_.fetch_add(1));
+    }
+}
+
 void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len) {
     switch (hdr.type) {
     case PKT_INPUT_EVENT: {
@@ -185,6 +259,8 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
             force_idr_.store(true);
             SendDisplayList();
             SendPrivacyState();
+            SendStreamMeta();
+            PollAndSendCursorShape(true);
         }
         break;
     }
@@ -401,7 +477,9 @@ void RemoteHost::StreamLoop() {
             last_meta_sync_ms = loop_start;
             SendDisplayList();
             SendPrivacyState();
+            SendStreamMeta();
         }
+        PollAndSendCursorShape(false);
 
         uint32_t fps = target_fps_.load();
         int64_t frame_interval_ms = std::max<int64_t>(8, 1000 / std::max<uint32_t>(1, fps));

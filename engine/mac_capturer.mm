@@ -158,7 +158,7 @@ bool MacScreenCapturer::Initialize(int output_index) {
     cfg.height = height_;
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     cfg.minimumFrameInterval = CMTimeMake(1, 60);
-    cfg.showsCursor = YES;
+    cfg.showsCursor = NO; // Use 0ms local hardware cursor on controller to eliminate cursor lag/ghosting
     cfg.queueDepth = 3;
 
     impl_->queue = dispatch_queue_create("com.uuremote.screencapture", DISPATCH_QUEUE_SERIAL);

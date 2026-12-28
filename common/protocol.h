@@ -35,6 +35,29 @@ enum PacketType : uint8_t {
     PKT_SWITCH_DISPLAY = 24, // Viewer -> Host: request switching capture monitor
     PKT_PRIVACY_SCREEN = 25, // Viewer -> Host: enable/disable privacy screen
     PKT_PRIVACY_STATE  = 26, // Host -> Viewer: actual privacy screen state ack
+    PKT_CURSOR_SHAPE   = 27, // Host -> Viewer: standard cursor shape / visibility for 0ms local hardware cursor
+    PKT_STREAM_META    = 28, // Host -> Viewer: codec/capture/OS/version telemetry for network status popover
+};
+
+enum StdCursorShape : uint8_t {
+    CURSOR_ARROW      = 0,
+    CURSOR_IBEAM      = 1,
+    CURSOR_HAND       = 2,
+    CURSOR_WAIT       = 3,
+    CURSOR_BUSY       = 4,
+    CURSOR_CROSS      = 5,
+    CURSOR_SIZE_HOR   = 6,
+    CURSOR_SIZE_VER   = 7,
+    CURSOR_SIZE_FDIAG = 8,
+    CURSOR_SIZE_BDIAG = 9,
+    CURSOR_SIZE_ALL   = 10,
+    CURSOR_FORBIDDEN  = 11,
+};
+
+enum CaptureMethodId : uint8_t {
+    CAPTURE_DXGI = 1,
+    CAPTURE_GDI  = 2,
+    CAPTURE_SCK  = 3, // macOS ScreenCaptureKit
 };
 
 enum PacketFlags : uint8_t {
@@ -176,6 +199,21 @@ struct PrivacyScreenPayload {
     uint8_t enable;    // 1 = enable blackout overlay, 0 = disable
     uint8_t supported; // used in PKT_PRIVACY_STATE reply
     uint8_t reserved[2];
+};
+
+struct CursorShapePayload {
+    uint8_t  visible;   // 1 = visible, 0 = hidden (e.g. 3D game lock)
+    uint8_t  std_shape; // StdCursorShape
+    uint16_t reserved;
+};
+
+struct StreamMetaPayload {
+    uint8_t is_hw_encoder; // 1 = hardware, 0 = software
+    uint8_t codec_type;    // 1 = H264, 2 = H265
+    uint8_t capture_type;  // CaptureMethodId
+    uint8_t reserved;
+    char    host_os[40];
+    char    host_version[20];
 };
 
 #pragma pack(pop)

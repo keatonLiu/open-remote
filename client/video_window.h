@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QButtonGroup>
+#include <QElapsedTimer>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QImage>
@@ -15,6 +16,21 @@
 
 namespace uuremote {
 
+// 4-bar signal strength icon matching screenshot (green/amber/red by RTT)
+class SignalBarsWidget : public QWidget {
+    Q_OBJECT
+public:
+    explicit SignalBarsWidget(QWidget* parent = nullptr);
+    void SetRttMs(double rtt_ms, bool connected);
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+
+private:
+    int bars_ = 4;
+    QColor active_color_{16, 185, 129}; // emerald green
+};
+
 class VideoCanvasWidget : public QWidget {
     Q_OBJECT
 public:
@@ -22,6 +38,9 @@ public:
 
     void UpdateFrame(const QImage& img);
     void SetInputEnabled(bool enabled) { input_enabled_ = enabled; }
+    void SetMacKeyMapEnabled(bool enabled) { mac_key_map_ = enabled; }
+    void SetLocalCursorEnabled(bool enabled);
+    void ApplyRemoteCursorShape(const CursorShapePayload& cp);
 
 signals:
     void canvasClicked();
@@ -43,6 +62,8 @@ private:
     mutable QMutex frame_mtx_;
     QImage frame_;
     bool input_enabled_ = true;
+    bool mac_key_map_ = true;
+    bool local_cursor_enabled_ = true;
 };
 
 class VideoWindow : public QMainWindow {
@@ -50,9 +71,11 @@ class VideoWindow : public QMainWindow {
 public:
     VideoWindow(const QString& session_id, const QString& target_id,
                 const QString& target_alias,
+                const QString& local_pub_ip,
                 UdpP2PTransport* transport, const PeerCandidates& peer,
                 int init_bitrate_kbps = 8000, int init_fps = 60,
                 bool auto_clipboard = true,
+                bool view_only = false,
                 QWidget* parent = nullptr);
     ~VideoWindow() override;
 
@@ -69,6 +92,7 @@ protected:
 private slots:
     void onStatsTick();
     void onLocalClipboardChanged();
+    void onToggleLatencyPopover();
     void onToggleControlCenter();
     void onTogglePrivacyScreen(bool checked);
     void onToggleAutoClipboard(bool checked);
@@ -76,38 +100,67 @@ private slots:
     void onToggleFullscreen();
 
 private:
-    void BuildFloatingControlCenter();
+    void BuildFloatingTopBar();
+    void BuildLatencyPopover();
+    void BuildControlCenterPanel();
     void RepositionOverlays();
     void RebuildDisplayButtons(const DisplayListPayload& list);
 
     QString session_id_;
     QString target_id_;
     QString target_alias_;
+    QString local_pub_ip_;
+    QString remote_pub_ip_;
     RemoteViewer viewer_;
+
+    StreamMetaPayload stream_meta_{};
+    bool has_stream_meta_ = false;
+    QElapsedTimer session_clock_;
 
     int cur_bitrate_kbps_ = 8000;
     int cur_fps_ = 60;
     bool auto_clipboard_ = true;
+    bool view_only_ = false;
     bool ignore_next_clip_ = false;
     QString last_remote_clip_;
 
     VideoCanvasWidget* canvas_ = nullptr;
 
-    // Top-right UU-style Floating Hub Capsule + Expandable Control Center Drawer
+    // 1. Top Floating Bar (Screen Tabs + Signal Bars + Duration + Control Center)
     QFrame* hub_bar_ = nullptr;
-    QLabel* hub_dot_lbl_ = nullptr;
-    QLabel* hub_status_lbl_ = nullptr;
+    QWidget* top_display_tabs_ = nullptr;
+    QHBoxLayout* top_display_layout_ = nullptr;
+    SignalBarsWidget* top_signal_bars_ = nullptr;
+    QPushButton* signal_capsule_btn_ = nullptr;
     QPushButton* hub_cc_btn_ = nullptr;
 
+    // 2. Screenshot-Matched Latency Detail Popover
+    QFrame* latency_popover_ = nullptr;
+    SignalBarsWidget* pop_signal_bars_ = nullptr;
+    QLabel* pop_net_delay_lbl_ = nullptr;
+    QLabel* pop_frame_delay_val_ = nullptr;
+    QLabel* pop_fps_val_ = nullptr;
+    QLabel* pop_bandwidth_val_ = nullptr;
+    QLabel* pop_loss_val_ = nullptr;
+    QLabel* pop_channel_val_ = nullptr;
+    QLabel* pop_host_ip_val_ = nullptr;
+    QLabel* pop_ctrl_ip_val_ = nullptr;
+    QLabel* pop_version_val_ = nullptr;
+    QLabel* pop_os_val_ = nullptr;
+    QLabel* pop_codec_hw_val_ = nullptr;
+    QLabel* pop_codec_mode_val_ = nullptr;
+    QLabel* pop_capture_val_ = nullptr;
+
+    // 3. Top-Right Expandable Control Center Drawer
     QFrame* cc_panel_ = nullptr;
-    QLabel* cc_link_badge_ = nullptr;
-    QLabel* cc_metrics_lbl_ = nullptr;
     QWidget* display_btn_container_ = nullptr;
     QHBoxLayout* display_btn_layout_ = nullptr;
     QButtonGroup* bitrate_group_ = nullptr;
     QButtonGroup* fps_group_ = nullptr;
     QPushButton* tile_privacy_btn_ = nullptr;
     QPushButton* tile_clipboard_btn_ = nullptr;
+    QPushButton* tile_cursor_btn_ = nullptr;
+    QPushButton* tile_keymap_btn_ = nullptr;
     QPushButton* tile_fullscreen_btn_ = nullptr;
 
     QTimer stats_timer_;

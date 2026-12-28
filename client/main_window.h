@@ -2,6 +2,7 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QFrame>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
@@ -37,9 +38,10 @@ public:
 
 private slots:
     void onSwitchPage(int index);
+    void onSelectSidebarDevice(const QString& dev_id);
     void onProbeAndRegister();
     void onConnectClicked();
-    void onQuickConnectDevice(const QString& dev_id, const QString& pwd, const QString& alias);
+    void onQuickConnectDevice(const QString& dev_id, const QString& pwd, const QString& alias, bool view_only = false);
     void onKickHostSession();
     void onLocalClipboardChanged();
     void onSignalStateChanged(bool connected);
@@ -60,12 +62,14 @@ private:
     void RenameDevice(const QString& dev_id);
     void DeleteDevice(const QString& dev_id);
     void RebuildDeviceViews();
+    void RefreshSelectedDeviceHero();
     QString LookupAlias(const QString& dev_id) const;
     QString GenerateDeviceId() const;
     QString GeneratePassword() const;
 
     QString profile_name_;
     QString device_id_;
+    QString selected_device_id_; // "__SELF__" for local machine, or saved device_id
     QStringList lan_ips_;
     NatProbeResult nat_info_;
     QVector<SavedDevice> saved_devices_;
@@ -81,15 +85,17 @@ private:
     QString pending_viewer_alias_;
     int pending_viewer_bitrate_ = 8000;
     int pending_viewer_fps_ = 60;
+    bool pending_viewer_view_only_ = false;
     VideoWindow* video_window_ = nullptr;
 
-    // Auto clipboard state for Host side
     bool ignore_next_host_clip_ = false;
     QString last_host_clip_;
 
-    // Navigation
-    QPushButton* nav_devices_btn_ = nullptr;
+    // Left Sidebar (Screenshot-matched)
+    QVBoxLayout* sidebar_devices_layout_ = nullptr;
+    QPushButton* nav_all_devices_btn_ = nullptr;
     QPushButton* nav_assist_btn_ = nullptr;
+    QPushButton* nav_favorites_btn_ = nullptr;
     QPushButton* nav_settings_btn_ = nullptr;
     QPushButton* nav_logs_btn_ = nullptr;
     QStackedWidget* pages_ = nullptr;
@@ -97,19 +103,28 @@ private:
     QLabel* signal_status_lbl_ = nullptr;
     QLabel* nat_badge_lbl_ = nullptr;
 
-    // Page 0: My Devices (Local Host Card + Favorite Devices)
+    // Page 0: Device Detail Hero View (Screenshot-matched!)
+    QLabel* hero_status_pill_ = nullptr;
+    QLabel* hero_device_name_ = nullptr;
+    QPushButton* hero_star_btn_ = nullptr;
+    QPushButton* hero_rename_btn_ = nullptr;
+    QFrame* hero_banner_ = nullptr;
+    QLabel* hero_banner_lbl_ = nullptr;
+    QPushButton* hero_banner_disc_btn_ = nullptr;
+    QLabel* hero_center_status_lbl_ = nullptr;
+    QPushButton* hero_primary_btn_ = nullptr;
+    QPushButton* hero_viewonly_btn_ = nullptr;
+    QPushButton* hero_privacy_btn_ = nullptr;
+    QPushButton* hero_copy_btn_ = nullptr;
+    QWidget* self_cred_panel_ = nullptr;
     QLabel* device_id_lbl_ = nullptr;
     QLineEdit* password_edit_ = nullptr;
     QCheckBox* allow_control_chk_ = nullptr;
     QCheckBox* allow_input_chk_ = nullptr;
     QCheckBox* auto_clip_chk_ = nullptr;
     QCheckBox* default_privacy_chk_ = nullptr;
-    QLabel* host_state_lbl_ = nullptr;
-    QPushButton* host_privacy_btn_ = nullptr;
-    QPushButton* kick_btn_ = nullptr;
-    QVBoxLayout* fav_cards_layout_ = nullptr;
 
-    // Page 1: Remote Assist & Connection History
+    // Page 1: Remote Assist & History
     QLineEdit* target_id_edit_ = nullptr;
     QLineEdit* target_pwd_edit_ = nullptr;
     QComboBox* init_quality_combo_ = nullptr;
@@ -117,7 +132,10 @@ private:
     QCheckBox* fav_after_connect_chk_ = nullptr;
     QVBoxLayout* history_cards_layout_ = nullptr;
 
-    // Page 2: Settings
+    // Page 2: Favorite Devices
+    QVBoxLayout* fav_cards_layout_ = nullptr;
+
+    // Page 3: Settings
     QLineEdit* server_host_edit_ = nullptr;
     QSpinBox* signal_port_spin_ = nullptr;
     QSpinBox* stun1_port_spin_ = nullptr;
@@ -127,7 +145,7 @@ private:
     QCheckBox* fec_chk_ = nullptr;
     QLabel* endpoint_detail_lbl_ = nullptr;
 
-    // Page 3: Logs
+    // Page 4: Logs
     QPlainTextEdit* log_edit_ = nullptr;
     QTimer host_stats_timer_;
 };

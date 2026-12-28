@@ -24,6 +24,8 @@ struct ViewerRuntimeStats {
     double bitrate_mbps = 0.0;
     double encode_ms = 0.0;
     double decode_ms = 0.0;
+    double frame_delay_ms = 0.0;
+    double loss_rate_pct = 0.0;
     uint64_t fec_recovered_frags = 0;
     uint64_t nack_sent = 0;
     uint64_t dropped_frames = 0;
@@ -35,6 +37,8 @@ public:
     using ClipboardCallback = std::function<void(const std::string& utf8_text)>;
     using DisplayListCallback = std::function<void(const DisplayListPayload& list)>;
     using PrivacyStateCallback = std::function<void(bool enabled, bool supported)>;
+    using CursorShapeCallback = std::function<void(const CursorShapePayload& cursor)>;
+    using StreamMetaCallback = std::function<void(const StreamMetaPayload& meta)>;
 
     RemoteViewer();
     ~RemoteViewer();
@@ -43,7 +47,9 @@ public:
                FrameCallback on_frame,
                ClipboardCallback on_clipboard = nullptr,
                DisplayListCallback on_displays = nullptr,
-               PrivacyStateCallback on_privacy = nullptr);
+               PrivacyStateCallback on_privacy = nullptr,
+               CursorShapeCallback on_cursor = nullptr,
+               StreamMetaCallback on_meta = nullptr);
     void Stop();
     bool IsRunning() const { return running_.load(); }
 
@@ -83,6 +89,8 @@ private:
     ClipboardCallback on_clipboard_;
     DisplayListCallback on_displays_;
     PrivacyStateCallback on_privacy_;
+    CursorShapeCallback on_cursor_;
+    StreamMetaCallback on_meta_;
 
     std::atomic<bool> running_{false};
     std::atomic<uint32_t> pkt_seq_{1};
@@ -102,6 +110,8 @@ private:
     int64_t stat_window_start_ms_ = 0;
     uint32_t stat_frames_ = 0;
     uint64_t stat_bytes_ = 0;
+    uint64_t stat_rx_frags_ = 0;
+    uint64_t stat_lost_frags_ = 0;
     uint64_t fec_recovered_ = 0;
     uint64_t nack_sent_ = 0;
     uint64_t dropped_frames_ = 0;

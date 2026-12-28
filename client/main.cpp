@@ -6,12 +6,12 @@
 
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
-    app.setApplicationName("UURemote");
-    app.setOrganizationName("UURemote");
-    app.setStyleSheet(uuremote::GetUURemoteDarkStyleSheet());
+    app.setApplicationName("OpenRemote");
+    app.setOrganizationName("OpenRemote");
+    app.setStyleSheet(uuremote::GetUURemoteLightStyleSheet());
 
     QCommandLineParser parser;
-    parser.setApplicationDescription("UURemote - Low-Latency P2P Remote Desktop (Qt 6)");
+    parser.setApplicationDescription("OpenRemote - Low-Latency P2P Remote Desktop (Qt 6)");
     parser.addHelpOption();
     QCommandLineOption profileOpt(QStringList() << "p" << "profile",
                                   "Profile name for running multiple instances on one PC (e.g. host / viewer).",

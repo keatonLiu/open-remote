@@ -63,6 +63,8 @@ private:
     bool ReinitEncoderForCurrentDisplay();
     void SendDisplayList();
     void SendPrivacyState();
+    void SendStreamMeta();
+    void PollAndSendCursorShape(bool force = false);
     void SendEncodedFrame(uint32_t frame_id, const std::vector<uint8_t>& annexb,
                           bool is_keyframe, uint32_t width, uint32_t height,
                           uint64_t capture_ts_us, uint16_t encode_ms);

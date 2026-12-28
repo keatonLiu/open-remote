@@ -25,7 +25,9 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
                          FrameCallback on_frame,
                          ClipboardCallback on_clipboard,
                          DisplayListCallback on_displays,
-                         PrivacyStateCallback on_privacy) {
+                         PrivacyStateCallback on_privacy,
+                         CursorShapeCallback on_cursor,
+                         StreamMetaCallback on_meta) {
     Stop();
     if (!transport) return false;
 
@@ -34,6 +36,8 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
     on_clipboard_ = std::move(on_clipboard);
     on_displays_ = std::move(on_displays);
     on_privacy_ = std::move(on_privacy);
+    on_cursor_ = std::move(on_cursor);
+    on_meta_ = std::move(on_meta);
 
     if (!decoder_.Initialize(1920, 1080)) {
         return false;
@@ -52,6 +56,8 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
         stat_window_start_ms_ = NowMs();
         stat_frames_ = 0;
         stat_bytes_ = 0;
+        stat_rx_frags_ = 0;
+        stat_lost_frags_ = 0;
         fec_recovered_ = 0;
         nack_sent_ = 0;
         dropped_frames_ = 0;
@@ -185,6 +191,8 @@ void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
         stats_.height = out_h;
         stats_.encode_ms = fa.encode_ms;
         stats_.decode_ms = dec_ms;
+        double half_rtt = transport_ ? (transport_->GetStats().rtt_ms * 0.5) : 0.0;
+        stats_.frame_delay_ms = fa.encode_ms + half_rtt + dec_ms;
     }
 }
 
@@ -208,6 +216,22 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
             PrivacyScreenPayload ps{};
             std::memcpy(&ps, payload, sizeof(ps));
             on_privacy_(ps.enable != 0, ps.supported != 0);
+        }
+        return;
+    }
+    if (hdr.type == PKT_CURSOR_SHAPE && len >= sizeof(CursorShapePayload)) {
+        if (on_cursor_) {
+            CursorShapePayload cp{};
+            std::memcpy(&cp, payload, sizeof(cp));
+            on_cursor_(cp);
+        }
+        return;
+    }
+    if (hdr.type == PKT_STREAM_META && len >= sizeof(StreamMetaPayload)) {
+        if (on_meta_) {
+            StreamMetaPayload sm{};
+            std::memcpy(&sm, payload, sizeof(sm));
+            on_meta_(sm);
         }
         return;
     }
@@ -242,6 +266,8 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
                 fa.frags[fh.frag_idx].assign(chunk, chunk + clen);
                 fa.received_mask[fh.frag_idx] = true;
                 fa.received_count++;
+                std::lock_guard<std::mutex> slk(stats_mtx_);
+                stat_rx_frags_++;
             }
 
             if (fa.received_count < fa.frag_count && !fa.fec_packets.empty()) {
@@ -346,11 +372,12 @@ void RemoteViewer::WatchdogLoop() {
                     if (fa.frame_id > last_delivered_frame_id_) {
                         last_delivered_frame_id_ = fa.frame_id;
                     }
-                    it = assemblies_.erase(it);
-                    need_idr = true;
-                    std::lock_guard<std::mutex> slk(stats_mtx_);
-                    dropped_frames_++;
-                    continue;
+                        it = assemblies_.erase(it);
+                        need_idr = true;
+                        std::lock_guard<std::mutex> slk(stats_mtx_);
+                        dropped_frames_++;
+                        stat_lost_frags_ += (fa.frag_count > fa.received_count) ? (fa.frag_count - fa.received_count) : 1;
+                        continue;
                 }
                 if (age >= 20 && (now - fa.last_nack_ms >= 35)) {
                     std::vector<uint16_t> missing;
@@ -393,12 +420,16 @@ void RemoteViewer::WatchdogLoop() {
                 double dt = static_cast<double>(now - stat_window_start_ms_) / 1000.0;
                 stats_.render_fps = stat_frames_ / dt;
                 stats_.bitrate_mbps = (stat_bytes_ * 8.0) / (dt * 1000000.0);
+                uint64_t denom = stat_rx_frags_ + stat_lost_frags_;
+                stats_.loss_rate_pct = (denom > 0) ? (100.0 * static_cast<double>(stat_lost_frags_) / static_cast<double>(denom)) : 0.0;
                 stats_.fec_recovered_frags = fec_recovered_;
                 stats_.nack_sent = nack_sent_;
                 stats_.dropped_frames = dropped_frames_;
                 stat_window_start_ms_ = now;
                 stat_frames_ = 0;
                 stat_bytes_ = 0;
+                stat_rx_frags_ = 0;
+                stat_lost_frags_ = 0;
             }
         }
     }
