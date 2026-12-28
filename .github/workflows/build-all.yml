@@ -7,21 +7,21 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build-windows:
-    name: Windows x64 (Qt6 + MSVC)
+    name: Windows x64 (Qt 6.8.3 + MSVC)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Qt 6.5.3 MSVC qtbase via aqt
+      - name: Install Qt 6.8.3 MSVC qtbase via aqt
         shell: pwsh
         run: |
           pip install -q aqtinstall
-          python -m aqt install-qt windows desktop 6.5.3 win64_msvc2019_64 -O C:\Qt --archives qtbase
+          python -m aqt install-qt windows desktop 6.8.3 win64_msvc2022_64 -O C:\Qt --archives qtbase
 
       - name: Configure, Build & Package Windows Release
         shell: pwsh
@@ -30,7 +30,7 @@ jobs:
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
-          $qtDir = "C:\Qt\6.5.3\msvc2019_64"
+          $qtDir = "C:\Qt\6.8.3\msvc2022_64"
 
           $bat = @"
           @echo off
@@ -61,7 +61,7 @@ jobs:
           path: dist_win/UURemote-Windows-x64.zip
 
   build-macos:
-    name: macOS ${{ matrix.arch }} (Qt6 + VideoToolbox)
+    name: macOS ${{ matrix.arch }} (Qt 6.8.3 + VideoToolbox)
     strategy:
       fail-fast: false
       matrix:
@@ -75,9 +75,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Qt 6, CMake & Ninja via Homebrew
+      - name: Install Qt 6.8.3 qtbase via aqt (fast prebuilt)
         run: |
-          brew install qt@6 ninja cmake
+          python3 -m pip install --break-system-packages -q aqtinstall
+          python3 -m aqt install-qt mac desktop 6.8.3 clang_64 -O "$HOME/Qt" --archives qtbase
+          QT_PREFIX="$(dirname "$(dirname "$(find "$HOME/Qt/6.8.3" -maxdepth 3 -name qmake -type f | head -n 1)")")"
+          echo "QT_PREFIX=$QT_PREFIX" >> "$GITHUB_ENV"
+          echo "Detected QT_PREFIX=$QT_PREFIX"
 
       - name: Build UURemote.app and package DMG
         run: |
