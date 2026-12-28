@@ -61,21 +61,13 @@ jobs:
           path: dist_win/UURemote-Windows-x64.zip
 
   build-macos:
-    name: macOS ${{ matrix.arch }} (Qt 6.8.3 + VideoToolbox)
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            arch: arm64
-          - os: macos-15-intel
-            arch: x86_64
-    runs-on: ${{ matrix.os }}
+    name: macOS Universal arm64+x86_64 (Qt 6.8.3 + VideoToolbox)
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Qt 6.8.3 qtbase via aqt (fast prebuilt)
+      - name: Install Qt 6.8.3 Universal qtbase via aqt
         run: |
           python3 -m pip install --break-system-packages -q aqtinstall
           python3 -m aqt install-qt mac desktop 6.8.3 clang_64 -O "$HOME/Qt" --archives qtbase
@@ -83,15 +75,17 @@ jobs:
           echo "QT_PREFIX=$QT_PREFIX" >> "$GITHUB_ENV"
           echo "Detected QT_PREFIX=$QT_PREFIX"
 
-      - name: Build UURemote.app and package DMG
+      - name: Build Universal UURemote.app (arm64 + x86_64) and package DMG
+        env:
+          OSX_ARCHS: "arm64;x86_64"
         run: |
           chmod +x build_macos.sh
           ./build_macos.sh
 
-      - name: Upload macOS DMG artifact
+      - name: Upload macOS Universal DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: UURemote-macOS-${{ matrix.arch }}
+          name: UURemote-macOS-universal
           path: dist_macos/*.dmg
 
   build-linux-server:

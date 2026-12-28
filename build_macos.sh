@@ -7,9 +7,14 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$ROOT_DIR/build_macos"
 DIST_DIR="$ROOT_DIR/dist_macos"
-ARCH="$(uname -m)"
+OSX_ARCHS="${OSX_ARCHS:-$(uname -m)}"
+if [[ "$OSX_ARCHS" == *";"* ]]; then
+    PKG_ARCH="universal"
+else
+    PKG_ARCH="$OSX_ARCHS"
+fi
 
-echo "=== [1/4] Checking macOS toolchain (arch: $ARCH) ==="
+echo "=== [1/4] Checking macOS toolchain (target archs: $OSX_ARCHS) ==="
 if ! command -v cmake >/dev/null 2>&1; then
     echo "Installing cmake & ninja via Homebrew..."
     brew install cmake ninja
@@ -40,7 +45,8 @@ fi
 cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -G "$GEN" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_PREFIX_PATH="$QT_PREFIX" \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+    -DCMAKE_OSX_ARCHITECTURES="$OSX_ARCHS"
 
 cmake --build "$BUILD_DIR" --parallel
 
@@ -51,14 +57,15 @@ cp -R "$BUILD_DIR/UURemote.app" "$DIST_DIR/UURemote.app"
 
 "$QT_PREFIX/bin/macdeployqt" "$DIST_DIR/UURemote.app" -verbose=1
 codesign --force --deep --sign - "$DIST_DIR/UURemote.app"
+lipo -info "$DIST_DIR/UURemote.app/Contents/MacOS/UURemote"
 
-echo "=== [4/4] Creating UURemote-macOS-${ARCH}.dmg ==="
+echo "=== [4/4] Creating UURemote-macOS-${PKG_ARCH}.dmg ==="
 DMG_STAGE="$DIST_DIR/dmg_stage"
 mkdir -p "$DMG_STAGE"
 cp -R "$DIST_DIR/UURemote.app" "$DMG_STAGE/"
 ln -s /Applications "$DMG_STAGE/Applications"
 
-DMG_OUT="$DIST_DIR/UURemote-macOS-${ARCH}.dmg"
+DMG_OUT="$DIST_DIR/UURemote-macOS-${PKG_ARCH}.dmg"
 hdiutil create -volname "UURemote" \
     -srcfolder "$DMG_STAGE" \
     -ov -format UDZO \
