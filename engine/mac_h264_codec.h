@@ -28,6 +28,7 @@ public:
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     uint8_t CodecType() const { return codec_type_; }
+    bool IsFullRange() const { return true; }
     std::string EncoderName() const {
         return codec_type_ == 2 ? "Apple VideoToolbox H.265 HW" : "Apple VideoToolbox H.264 HW";
     }
@@ -60,7 +61,8 @@ public:
         const uint8_t* data, size_t len,
         std::vector<uint8_t>& out_bgra,
         uint32_t& out_width, uint32_t& out_height,
-        bool is_keyframe = false);
+        bool is_keyframe = false,
+        bool is_full_range = true);
 
     uint8_t CodecType() const { return codec_type_; }
     bool IsHardware() const { return true; }

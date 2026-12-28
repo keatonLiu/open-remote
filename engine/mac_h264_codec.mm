@@ -4,6 +4,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <VideoToolbox/VideoToolbox.h>
+#import <dispatch/dispatch.h>
 
 #include <algorithm>
 #include <cstring>
@@ -15,47 +16,97 @@ namespace {
 
 constexpr uint8_t kStartCode[4] = {0x00, 0x00, 0x00, 0x01};
 
-void ScaleBgraBilinear(
+inline uint8_t ClampU8(int v) {
+    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+// Zero-gamma-shift ITU-R BT.709 Full-Range (0..255) BGRA -> NV12 (420f) converter.
+// Eliminates Apple VideoToolbox's hidden BGRA->YUV 1.96-gamma washout and preserves full 0..255 black/white levels!
+void BgraToNv12FullRangeBT709(
     const uint8_t* src, uint32_t sw, uint32_t sh, uint32_t sstride,
-    uint8_t* dst, uint32_t dw, uint32_t dh, uint32_t dstride)
+    uint8_t* y_plane, uint32_t y_stride,
+    uint8_t* uv_plane, uint32_t uv_stride,
+    uint32_t dw, uint32_t dh)
 {
-    if (sw == dw && sh == dh) {
-        size_t row = static_cast<size_t>(dw) * 4;
-        for (uint32_t y = 0; y < dh; ++y) {
-            std::memcpy(dst + y * dstride, src + y * sstride, row);
-        }
-        return;
-    }
-    const uint64_t x_step = (static_cast<uint64_t>(sw) << 16) / dw;
-    const uint64_t y_step = (static_cast<uint64_t>(sh) << 16) / dh;
-    for (uint32_t y = 0; y < dh; ++y) {
-        uint64_t fy = y * y_step;
-        uint32_t y0 = static_cast<uint32_t>(fy >> 16);
-        uint32_t y1 = std::min(y0 + 1, sh - 1);
-        uint32_t wy = static_cast<uint32_t>((fy >> 8) & 0xFF);
-        uint32_t iwy = 256 - wy;
-        const uint8_t* r0 = src + y0 * sstride;
-        const uint8_t* r1 = src + y1 * sstride;
-        uint8_t* drow = dst + y * dstride;
-        for (uint32_t x = 0; x < dw; ++x) {
-            uint64_t fx = x * x_step;
-            uint32_t x0 = static_cast<uint32_t>(fx >> 16);
-            uint32_t x1 = std::min(x0 + 1, sw - 1);
-            uint32_t wx = static_cast<uint32_t>((fx >> 8) & 0xFF);
-            uint32_t iwx = 256 - wx;
-            const uint8_t* p00 = r0 + x0 * 4;
-            const uint8_t* p01 = r0 + x1 * 4;
-            const uint8_t* p10 = r1 + x0 * 4;
-            const uint8_t* p11 = r1 + x1 * 4;
-            uint8_t* out = drow + x * 4;
-            for (int c = 0; c < 3; ++c) {
-                uint32_t top = (p00[c] * iwx + p01[c] * wx) >> 8;
-                uint32_t bot = (p10[c] * iwx + p11[c] * wx) >> 8;
-                out[c] = static_cast<uint8_t>((top * iwy + bot * wy + 128) >> 8);
+    const bool same_size = (sw == dw && sh == dh);
+    const uint32_t pairs = dh >> 1;
+    const uint32_t strips = (pairs >= 128) ? 4u : 1u;
+    const uint32_t strip_pairs = (pairs + strips - 1) / strips;
+
+    dispatch_apply(strips, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t sidx) {
+        uint32_t p_begin = static_cast<uint32_t>(sidx) * strip_pairs;
+        uint32_t p_end = std::min(pairs, p_begin + strip_pairs);
+        if (same_size) {
+            for (uint32_t p = p_begin; p < p_end; ++p) {
+                uint32_t y = p << 1;
+                const uint8_t* row0 = src + static_cast<size_t>(y) * sstride;
+                const uint8_t* row1 = src + static_cast<size_t>(y + 1) * sstride;
+                uint8_t* yd0 = y_plane + static_cast<size_t>(y) * y_stride;
+                uint8_t* yd1 = y_plane + static_cast<size_t>(y + 1) * y_stride;
+                uint8_t* uvd = uv_plane + static_cast<size_t>(p) * uv_stride;
+
+                for (uint32_t x = 0; x < dw; x += 2) {
+                    const uint8_t* a0 = row0 + x * 4;
+                    const uint8_t* a1 = a0 + 4;
+                    const uint8_t* b0 = row1 + x * 4;
+                    const uint8_t* b1 = b0 + 4;
+
+                    int r0 = a0[2], g0 = a0[1], bl0 = a0[0];
+                    int r1 = a1[2], g1 = a1[1], bl1 = a1[0];
+                    int r2 = b0[2], g2 = b0[1], bl2 = b0[0];
+                    int r3 = b1[2], g3 = b1[1], bl3 = b1[0];
+
+                    yd0[x]     = ClampU8((54 * r0 + 183 * g0 + 19 * bl0 + 128) >> 8);
+                    yd0[x + 1] = ClampU8((54 * r1 + 183 * g1 + 19 * bl1 + 128) >> 8);
+                    yd1[x]     = ClampU8((54 * r2 + 183 * g2 + 19 * bl2 + 128) >> 8);
+                    yd1[x + 1] = ClampU8((54 * r3 + 183 * g3 + 19 * bl3 + 128) >> 8);
+
+                    int r = (r0 + r1 + r2 + r3 + 2) >> 2;
+                    int g = (g0 + g1 + g2 + g3 + 2) >> 2;
+                    int b = (bl0 + bl1 + bl2 + bl3 + 2) >> 2;
+                    uvd[x]     = ClampU8(((-29 * r - 99 * g + 128 * b + 128) >> 8) + 128);
+                    uvd[x + 1] = ClampU8(((128 * r - 116 * g - 12 * b + 128) >> 8) + 128);
+                }
             }
-            out[3] = 255;
+        } else {
+            for (uint32_t p = p_begin; p < p_end; ++p) {
+                uint32_t y0 = p << 1;
+                uint32_t y1 = y0 + 1;
+                uint32_t sy0 = static_cast<uint32_t>((static_cast<uint64_t>(y0) * sh) / dh);
+                uint32_t sy1 = static_cast<uint32_t>((static_cast<uint64_t>(y1) * sh) / dh);
+                const uint8_t* row0 = src + static_cast<size_t>(sy0) * sstride;
+                const uint8_t* row1 = src + static_cast<size_t>(sy1) * sstride;
+                uint8_t* yd0 = y_plane + static_cast<size_t>(y0) * y_stride;
+                uint8_t* yd1 = y_plane + static_cast<size_t>(y1) * y_stride;
+                uint8_t* uvd = uv_plane + static_cast<size_t>(p) * uv_stride;
+
+                for (uint32_t x = 0; x < dw; x += 2) {
+                    uint32_t sx0 = static_cast<uint32_t>((static_cast<uint64_t>(x) * sw) / dw);
+                    uint32_t sx1 = static_cast<uint32_t>((static_cast<uint64_t>(x + 1) * sw) / dw);
+                    const uint8_t* a0 = row0 + sx0 * 4;
+                    const uint8_t* a1 = row0 + sx1 * 4;
+                    const uint8_t* b0 = row1 + sx0 * 4;
+                    const uint8_t* b1 = row1 + sx1 * 4;
+
+                    int r0 = a0[2], g0 = a0[1], bl0 = a0[0];
+                    int r1 = a1[2], g1 = a1[1], bl1 = a1[0];
+                    int r2 = b0[2], g2 = b0[1], bl2 = b0[0];
+                    int r3 = b1[2], g3 = b1[1], bl3 = b1[0];
+
+                    yd0[x]     = ClampU8((54 * r0 + 183 * g0 + 19 * bl0 + 128) >> 8);
+                    yd0[x + 1] = ClampU8((54 * r1 + 183 * g1 + 19 * bl1 + 128) >> 8);
+                    yd1[x]     = ClampU8((54 * r2 + 183 * g2 + 19 * bl2 + 128) >> 8);
+                    yd1[x + 1] = ClampU8((54 * r3 + 183 * g3 + 19 * bl3 + 128) >> 8);
+
+                    int r = (r0 + r1 + r2 + r3 + 2) >> 2;
+                    int g = (g0 + g1 + g2 + g3 + 2) >> 2;
+                    int b = (bl0 + bl1 + bl2 + bl3 + 2) >> 2;
+                    uvd[x]     = ClampU8(((-29 * r - 99 * g + 128 * b + 128) >> 8) + 128);
+                    uvd[x + 1] = ClampU8(((128 * r - 116 * g - 12 * b + 128) >> 8) + 128);
+                }
+            }
         }
-    }
+    });
 }
 
 struct NalUnit {
@@ -252,9 +303,9 @@ bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, u
         VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
     }
 
-    // Explicitly lock BT.709 color pipeline so vivid desktop sRGB colors match Windows BT.709 decoder 1:1
+    // Tag BT.709 primaries + sRGB transfer (NEVER Apple's 1.96 ITU_R_709_2 gamma which lifts blacks/washes out!)
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
-    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
+    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_sRGB);
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
 
     int32_t max_delay = 0;
@@ -272,8 +323,9 @@ bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, u
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsRef);
     CFRelease(fpsRef);
 
-    // Pre-allocate reusable CVPixelBufferPool to eliminate per-frame GPU/CPU surface allocations
-    uint32_t pix_fmt = kCVPixelFormatType_32BGRA;
+    // Pre-allocate native NV12 Full-Range (420f, 0..255) CVPixelBufferPool so VideoToolbox encodes our exact
+    // Y/Cb/Cr planes directly with ZERO hidden RGB->YUV gamma/range washout!
+    uint32_t pix_fmt = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
     int32_t pw = static_cast<int32_t>(width_);
     int32_t ph = static_cast<int32_t>(height_);
     CFNumberRef fmtNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pix_fmt);
@@ -341,19 +393,21 @@ bool MacH264Encoder::EncodeBgra(
         if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, impl_->pixel_pool, &pb) != kCVReturnSuccess || !pb) {
             return false;
         }
-    } else if (CVPixelBufferCreate(kCFAllocatorDefault, width_, height_, kCVPixelFormatType_32BGRA, nullptr, &pb) != kCVReturnSuccess || !pb) {
+    } else if (CVPixelBufferCreate(kCFAllocatorDefault, width_, height_, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, nullptr, &pb) != kCVReturnSuccess || !pb) {
         return false;
     }
 
-    // Tag input pixel buffer explicitly as BT.709 / sRGB so VideoToolbox BGRA->NV12 conversion is exact
+    // Tag 420f Full-Range BT.709 / sRGB explicitly so HEVC/H.264 VUI writes video_full_range_flag=1
     CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 
     CVPixelBufferLockBaseAddress(pb, 0);
-    uint8_t* dst = reinterpret_cast<uint8_t*>(CVPixelBufferGetBaseAddress(pb));
-    uint32_t dstride = static_cast<uint32_t>(CVPixelBufferGetBytesPerRow(pb));
-    ScaleBgraBilinear(bgra, src_w, src_h, src_stride, dst, width_, height_, dstride);
+    uint8_t* y_dst = reinterpret_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
+    uint32_t y_stride = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(pb, 0));
+    uint8_t* uv_dst = reinterpret_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
+    uint32_t uv_stride = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(pb, 1));
+    BgraToNv12FullRangeBT709(bgra, src_w, src_h, src_stride, y_dst, y_stride, uv_dst, uv_stride, width_, height_);
     CVPixelBufferUnlockBaseAddress(pb, 0);
 
     CFDictionaryRef props = nullptr;
@@ -508,7 +562,8 @@ bool MacH264Decoder::DecodeAnnexB(
     const uint8_t* data, size_t len,
     std::vector<uint8_t>& out_bgra,
     uint32_t& out_width, uint32_t& out_height,
-    bool /*is_keyframe*/)
+    bool /*is_keyframe*/,
+    bool /*is_full_range*/)
 {
     if (!impl_ || !data || len == 0) return false;
 

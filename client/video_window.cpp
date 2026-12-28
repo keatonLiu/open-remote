@@ -872,7 +872,7 @@ QRectF VideoCanvasWidget::ComputeDrawRect() const {
 
 void VideoCanvasWidget::paintEvent(QPaintEvent*) {
     QPainter p(this);
-    p.fillRect(rect(), QColor(14, 18, 26));
+    p.fillRect(rect(), Qt::black);
 
     QImage local;
     {

@@ -154,8 +154,10 @@ private:
 
 void ConvertBgraToNv12(
     const uint8_t* bgra, uint32_t src_w, uint32_t src_h, uint32_t src_stride,
-    uint8_t* nv12_out, uint32_t dst_w, uint32_t dst_h)
+    uint8_t* nv12_out, uint32_t dst_w, uint32_t dst_h,
+    bool full_range)
 {
+    (void)full_range;
     uint8_t* y_plane = nv12_out;
     uint8_t* uv_plane = nv12_out + static_cast<size_t>(dst_w) * dst_h;
     const bool same_size = (src_w == dst_w && src_h == dst_h);
@@ -231,38 +233,68 @@ void ConvertBgraToNv12(
 void ConvertNv12PlanesToBgra(
     const uint8_t* y_plane, const uint8_t* uv_plane,
     uint32_t width, uint32_t height, uint32_t y_stride, uint32_t uv_stride,
-    uint8_t* bgra_out)
+    uint8_t* bgra_out,
+    bool full_range)
 {
     uint32_t even_h = height & ~1u;
     StripPool::Instance().Run(even_h, [&](uint32_t y_begin, uint32_t y_end) {
-        for (uint32_t y = y_begin; y < y_end; ++y) {
-            const uint8_t* y_row = y_plane + static_cast<size_t>(y) * y_stride;
-            const uint8_t* uv_row = uv_plane + static_cast<size_t>(y >> 1) * uv_stride;
-            uint8_t* dst = bgra_out + static_cast<size_t>(y) * width * 4;
+        if (full_range) {
+            // ITU-R BT.709 Full Range (0..255) -> BGRA (matches macOS 420f sRGB 1:1, zero black lift!)
+            for (uint32_t y = y_begin; y < y_end; ++y) {
+                const uint8_t* y_row = y_plane + static_cast<size_t>(y) * y_stride;
+                const uint8_t* uv_row = uv_plane + static_cast<size_t>(y >> 1) * uv_stride;
+                uint8_t* dst = bgra_out + static_cast<size_t>(y) * width * 4;
 
-            for (uint32_t x = 0; x + 1 < width; x += 2) {
-                // ITU-R BT.709 Limited Range -> BGRA (matches macOS VideoToolbox & Windows HD BT.709 1:1!)
-                int d = static_cast<int>(uv_row[x]) - 128;
-                int e = static_cast<int>(uv_row[x + 1]) - 128;
-                int r_off = 459 * e + 128;
-                int g_off = -55 * d - 136 * e + 128;
-                int b_off = 541 * d + 128;
+                for (uint32_t x = 0; x + 1 < width; x += 2) {
+                    int d = static_cast<int>(uv_row[x]) - 128;
+                    int e = static_cast<int>(uv_row[x + 1]) - 128;
+                    int r_off = 403 * e + 128;
+                    int g_off = -48 * d - 120 * e + 128;
+                    int b_off = 475 * d + 128;
 
-                int c0 = static_cast<int>(y_row[x]) - 16;
-                if (c0 < 0) c0 = 0;
-                int c0_298 = 298 * c0;
-                dst[x * 4 + 0] = ClampU8((c0_298 + b_off) >> 8);
-                dst[x * 4 + 1] = ClampU8((c0_298 + g_off) >> 8);
-                dst[x * 4 + 2] = ClampU8((c0_298 + r_off) >> 8);
-                dst[x * 4 + 3] = 255;
+                    int y0 = static_cast<int>(y_row[x]) << 8;
+                    dst[x * 4 + 0] = ClampU8((y0 + b_off) >> 8);
+                    dst[x * 4 + 1] = ClampU8((y0 + g_off) >> 8);
+                    dst[x * 4 + 2] = ClampU8((y0 + r_off) >> 8);
+                    dst[x * 4 + 3] = 255;
 
-                int c1 = static_cast<int>(y_row[x + 1]) - 16;
-                if (c1 < 0) c1 = 0;
-                int c1_298 = 298 * c1;
-                dst[(x + 1) * 4 + 0] = ClampU8((c1_298 + b_off) >> 8);
-                dst[(x + 1) * 4 + 1] = ClampU8((c1_298 + g_off) >> 8);
-                dst[(x + 1) * 4 + 2] = ClampU8((c1_298 + r_off) >> 8);
-                dst[(x + 1) * 4 + 3] = 255;
+                    int y1 = static_cast<int>(y_row[x + 1]) << 8;
+                    dst[(x + 1) * 4 + 0] = ClampU8((y1 + b_off) >> 8);
+                    dst[(x + 1) * 4 + 1] = ClampU8((y1 + g_off) >> 8);
+                    dst[(x + 1) * 4 + 2] = ClampU8((y1 + r_off) >> 8);
+                    dst[(x + 1) * 4 + 3] = 255;
+                }
+            }
+        } else {
+            // ITU-R BT.709 Limited Range (16..235 / 16..240) -> BGRA
+            for (uint32_t y = y_begin; y < y_end; ++y) {
+                const uint8_t* y_row = y_plane + static_cast<size_t>(y) * y_stride;
+                const uint8_t* uv_row = uv_plane + static_cast<size_t>(y >> 1) * uv_stride;
+                uint8_t* dst = bgra_out + static_cast<size_t>(y) * width * 4;
+
+                for (uint32_t x = 0; x + 1 < width; x += 2) {
+                    int d = static_cast<int>(uv_row[x]) - 128;
+                    int e = static_cast<int>(uv_row[x + 1]) - 128;
+                    int r_off = 459 * e + 128;
+                    int g_off = -55 * d - 136 * e + 128;
+                    int b_off = 541 * d + 128;
+
+                    int c0 = static_cast<int>(y_row[x]) - 16;
+                    if (c0 < 0) c0 = 0;
+                    int c0_298 = 298 * c0;
+                    dst[x * 4 + 0] = ClampU8((c0_298 + b_off) >> 8);
+                    dst[x * 4 + 1] = ClampU8((c0_298 + g_off) >> 8);
+                    dst[x * 4 + 2] = ClampU8((c0_298 + r_off) >> 8);
+                    dst[x * 4 + 3] = 255;
+
+                    int c1 = static_cast<int>(y_row[x + 1]) - 16;
+                    if (c1 < 0) c1 = 0;
+                    int c1_298 = 298 * c1;
+                    dst[(x + 1) * 4 + 0] = ClampU8((c1_298 + b_off) >> 8);
+                    dst[(x + 1) * 4 + 1] = ClampU8((c1_298 + g_off) >> 8);
+                    dst[(x + 1) * 4 + 2] = ClampU8((c1_298 + r_off) >> 8);
+                    dst[(x + 1) * 4 + 3] = 255;
+                }
             }
         }
     });
@@ -270,11 +302,12 @@ void ConvertNv12PlanesToBgra(
 
 void ConvertNv12ToBgra(
     const uint8_t* nv12, uint32_t width, uint32_t height, uint32_t y_stride,
-    uint8_t* bgra_out)
+    uint8_t* bgra_out,
+    bool full_range)
 {
     const uint8_t* y_plane = nv12;
     const uint8_t* uv_plane = nv12 + static_cast<size_t>(y_stride) * height;
-    ConvertNv12PlanesToBgra(y_plane, uv_plane, width, height, y_stride, y_stride, bgra_out);
+    ConvertNv12PlanesToBgra(y_plane, uv_plane, width, height, y_stride, y_stride, bgra_out, full_range);
 }
 
 // ======================= MfH264Encoder =======================
@@ -787,6 +820,10 @@ bool MfH264Decoder::ConfigureOutputType() {
                     vis_width_ = std::min<uint32_t>(width_, static_cast<uint32_t>(area.Area.cx));
                     vis_height_ = std::min<uint32_t>(height_, static_cast<uint32_t>(area.Area.cy));
                 }
+                UINT32 nom_range = 0;
+                if (SUCCEEDED(mt->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &nom_range))) {
+                    mf_reports_full_range_ = (nom_range == MFNominalRange_0_255);
+                }
                 UINT32 st = 0;
                 if (SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &st)) && st >= width_) {
                     stride_ = st;
@@ -940,7 +977,7 @@ void MfH264Decoder::ResetForStreamChange() {
 // Rewrites an H.264 SPS NAL unit (without start code) when vui_parameters_present_flag == 0
 // (e.g. Apple VideoToolbox) to inject bitstream_restriction (max_num_reorder_frames=0, max_dec_frame_buffering=1)
 // so Windows CLSID_CMSH264DecoderMFT outputs EVERY keyframe & P-frame with 0-frame lag!
-std::vector<uint8_t> RewriteSpsNalZeroReorder(const uint8_t* nal, size_t len) {
+std::vector<uint8_t> RewriteSpsNalZeroReorder(const uint8_t* nal, size_t len, bool full_range) {
     if (!nal || len < 5 || (nal[0] & 0x1F) != 7) {
         return std::vector<uint8_t>(nal, nal + len);
     }
@@ -1073,7 +1110,9 @@ std::vector<uint8_t> RewriteSpsNalZeroReorder(const uint8_t* nal, size_t len) {
     // primaries=1 BT709, transfer=1 BT709, matrix=1 BT709), chroma_loc=0, timing=0, nal_hrd=0, vcl_hrd=0,
     // pic_struct=0, bitstream_restriction=1 (mv_over_pic=1, max_bytes=ue(0), max_bits=ue(0),
     // log2_mv_h=ue(11), log2_mv_v=ue(11), max_num_reorder_frames=ue(0), max_dec_frame_buffering=ue(1))
-    push_str("1001" "101" "0" "1" "00000001" "00000001" "00000001" "00000" "1" "111" "0001100" "0001100" "1" "010");
+    push_str(full_range
+        ? ("1001" "101" "1" "1" "00000001" "00000001" "00000001" "00000" "1" "111" "0001100" "0001100" "1" "010")
+        : ("1001" "101" "0" "1" "00000001" "00000001" "00000001" "00000" "1" "111" "0001100" "0001100" "1" "010"));
     push_bit(1); // rbsp_stop_one_bit
     while (bit_in_byte != 0) push_bit(0);
 
@@ -1093,7 +1132,7 @@ std::vector<uint8_t> RewriteSpsNalZeroReorder(const uint8_t* nal, size_t len) {
     return out;
 }
 
-bool MaybeRewriteAnnexBSps(const uint8_t* data, size_t len, std::vector<uint8_t>& out) {
+bool MaybeRewriteAnnexBSps(const uint8_t* data, size_t len, bool full_range, std::vector<uint8_t>& out) {
     // Fast scan: only rewrite buffers that contain an SPS NAL (type 7)
     bool has_sps = false;
     for (size_t i = 0; i + 4 < len; ++i) {
@@ -1134,7 +1173,7 @@ bool MaybeRewriteAnnexBSps(const uint8_t* data, size_t len, std::vector<uint8_t>
         }
         out.insert(out.end(), data + sc, data + nal_start);
         if (nal_start < nal_end && (data[nal_start] & 0x1F) == 7) {
-            auto rw = RewriteSpsNalZeroReorder(data + nal_start, nal_end - nal_start);
+            auto rw = RewriteSpsNalZeroReorder(data + nal_start, nal_end - nal_start, full_range);
             out.insert(out.end(), rw.begin(), rw.end());
         } else {
             out.insert(out.end(), data + nal_start, data + nal_end);
@@ -1145,7 +1184,7 @@ bool MaybeRewriteAnnexBSps(const uint8_t* data, size_t len, std::vector<uint8_t>
 }
 
 bool MfH264Decoder::ExtractSampleToBgra(IMFSample* out_sample, std::vector<uint8_t>& out_bgra,
-                                        uint32_t& out_width, uint32_t& out_height) {
+                                        uint32_t& out_width, uint32_t& out_height, bool use_full_range) {
     if (!out_sample || width_ == 0 || height_ == 0) return false;
     const uint32_t vw = (vis_width_ > 0 && vis_width_ <= width_) ? vis_width_ : width_;
     const uint32_t vh = (vis_height_ > 0 && vis_height_ <= height_) ? vis_height_ : height_;
@@ -1186,7 +1225,7 @@ bool MfH264Decoder::ExtractSampleToBgra(IMFSample* out_sample, std::vector<uint8
                         uint32_t out_w = std::min<uint32_t>(vw, td.Width);
                         uint32_t out_h = std::min<uint32_t>(vh, td.Height);
                         out_bgra.resize(static_cast<size_t>(out_w) * out_h * 4);
-                        ConvertNv12PlanesToBgra(y_ptr, uv_ptr, out_w, out_h, mapped.RowPitch, mapped.RowPitch, out_bgra.data());
+                        ConvertNv12PlanesToBgra(y_ptr, uv_ptr, out_w, out_h, mapped.RowPitch, mapped.RowPitch, out_bgra.data(), use_full_range);
                         d3d_ctx_->Unmap(staging_tex_.Get(), 0);
                         out_width = out_w;
                         out_height = out_h;
@@ -1208,7 +1247,7 @@ bool MfH264Decoder::ExtractSampleToBgra(IMFSample* out_sample, std::vector<uint8
                 uint32_t p = static_cast<uint32_t>(pitch);
                 const uint8_t* uv_ptr = scan0 + static_cast<size_t>(p) * height_;
                 out_bgra.resize(static_cast<size_t>(vw) * vh * 4);
-                ConvertNv12PlanesToBgra(scan0, uv_ptr, vw, vh, p, p, out_bgra.data());
+                ConvertNv12PlanesToBgra(scan0, uv_ptr, vw, vh, p, p, out_bgra.data(), use_full_range);
                 buf2d->Unlock2D();
                 out_width = vw;
                 out_height = vh;
@@ -1223,7 +1262,7 @@ bool MfH264Decoder::ExtractSampleToBgra(IMFSample* out_sample, std::vector<uint8
             if (cur_len >= expected) {
                 const uint8_t* uv_ptr = ptr + static_cast<size_t>(stride_) * height_;
                 out_bgra.resize(static_cast<size_t>(vw) * vh * 4);
-                ConvertNv12PlanesToBgra(ptr, uv_ptr, vw, vh, stride_, stride_, out_bgra.data());
+                ConvertNv12PlanesToBgra(ptr, uv_ptr, vw, vh, stride_, stride_, out_bgra.data(), use_full_range);
                 out_width = vw;
                 out_height = vh;
                 ok = true;
@@ -1239,7 +1278,8 @@ bool MfH264Decoder::DecodeAnnexB(
     const uint8_t* data, size_t len,
     std::vector<uint8_t>& out_bgra,
     uint32_t& out_width, uint32_t& out_height,
-    bool is_keyframe)
+    bool is_keyframe,
+    bool is_full_range)
 {
     if (!mft_ || !data || len == 0) return false;
 
@@ -1247,7 +1287,7 @@ bool MfH264Decoder::DecodeAnnexB(
     const uint8_t* feed_ptr = data;
     size_t feed_len = len;
     // Only apply H.264 SPS VUI zero-reorder rewrite on H.264 bitstreams (NEVER on H.265!)
-    if (codec_type_ == 1 && is_keyframe && MaybeRewriteAnnexBSps(data, len, rewritten)) {
+    if (codec_type_ == 1 && is_keyframe && MaybeRewriteAnnexBSps(data, len, is_full_range, rewritten)) {
         feed_ptr = rewritten.data();
         feed_len = rewritten.size();
     }
@@ -1272,6 +1312,7 @@ bool MfH264Decoder::DecodeAnnexB(
     HRESULT hr = mft_->ProcessInput(0, in_sample.Get(), 0);
     if (FAILED(hr) && hr != MF_E_NOTACCEPTING) return false;
 
+    const bool use_full_range = is_full_range || mf_reports_full_range_;
     auto drain_once = [&](bool& got_any) {
         for (int iter = 0; iter < 6; ++iter) {
             MFT_OUTPUT_DATA_BUFFER odb{};
@@ -1301,7 +1342,7 @@ bool MfH264Decoder::DecodeAnnexB(
 
             IMFSample* out_sample = odb.pSample;
             if (out_sample) {
-                if (ExtractSampleToBgra(out_sample, out_bgra, out_width, out_height)) {
+                if (ExtractSampleToBgra(out_sample, out_bgra, out_width, out_height, use_full_range)) {
                     got_any = true;
                 }
                 if (output_provides_samples_) out_sample->Release();

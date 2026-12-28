@@ -14,19 +14,22 @@
 
 namespace openremote {
 
-// Color space helpers (BT.709 fast integer conversion, supports optional downscale)
+// Color space helpers (BT.709 fast integer conversion, supports Full Range 0..255 and Limited Range 16..235)
 void ConvertBgraToNv12(
     const uint8_t* bgra, uint32_t src_w, uint32_t src_h, uint32_t src_stride,
-    uint8_t* nv12_out, uint32_t dst_w, uint32_t dst_h);
+    uint8_t* nv12_out, uint32_t dst_w, uint32_t dst_h,
+    bool full_range = false);
 
 void ConvertNv12PlanesToBgra(
     const uint8_t* y_plane, const uint8_t* uv_plane,
     uint32_t width, uint32_t height, uint32_t y_stride, uint32_t uv_stride,
-    uint8_t* bgra_out);
+    uint8_t* bgra_out,
+    bool full_range = false);
 
 void ConvertNv12ToBgra(
     const uint8_t* nv12, uint32_t width, uint32_t height, uint32_t y_stride,
-    uint8_t* bgra_out);
+    uint8_t* bgra_out,
+    bool full_range = false);
 
 // Windows Media Foundation Low-Latency H.264 / H.265 (HEVC) Encoder
 // Automatically prefers Hardware MFT (NVENC / AMF / Intel QSV), falls back to Software MFT / H.264.
@@ -50,6 +53,7 @@ public:
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     uint8_t CodecType() const { return codec_type_; }
+    bool IsFullRange() const { return false; }
     std::string EncoderName() const { return encoder_name_; }
     bool IsHardware() const { return is_hardware_; }
     static bool IsHevcEncoderAvailable();
@@ -93,7 +97,8 @@ public:
         const uint8_t* data, size_t len,
         std::vector<uint8_t>& out_bgra,
         uint32_t& out_width, uint32_t& out_height,
-        bool is_keyframe = false);
+        bool is_keyframe = false,
+        bool is_full_range = false);
 
     uint8_t CodecType() const { return codec_type_; }
     bool IsHardware() const { return is_hardware_; }
@@ -102,7 +107,7 @@ public:
 private:
     bool ConfigureOutputType();
     bool ExtractSampleToBgra(IMFSample* out_sample, std::vector<uint8_t>& out_bgra,
-                             uint32_t& out_width, uint32_t& out_height);
+                             uint32_t& out_width, uint32_t& out_height, bool use_full_range);
 
     Microsoft::WRL::ComPtr<ID3D11Device> d3d_dev_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d_ctx_;
@@ -118,6 +123,7 @@ private:
     uint32_t stride_ = 0;
     uint8_t codec_type_ = 1;
     bool is_hardware_ = false;
+    bool mf_reports_full_range_ = false;
     bool output_provides_samples_ = false;
     DWORD output_buf_size_ = 0;
     uint64_t sample_index_ = 0;

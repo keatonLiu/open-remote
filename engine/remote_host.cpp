@@ -476,7 +476,7 @@ void RemoteHost::SendEncodedFrame(
         fh.frame_size = static_cast<uint32_t>(annexb.size());
         fh.capture_ts_us = capture_ts_us;
         fh.encode_ms = encode_ms;
-        fh.codec_id = encoder_.CodecType();
+        fh.codec_id = static_cast<uint16_t>(encoder_.CodecType() | (encoder_.IsFullRange() ? 0x0100u : 0u));
 
         std::vector<uint8_t> pkt(sizeof(VideoFragHeader) + clen);
         std::memcpy(pkt.data(), &fh, sizeof(VideoFragHeader));
@@ -514,7 +514,7 @@ void RemoteHost::SendEncodedFrame(
                 fech.frame_size = static_cast<uint32_t>(annexb.size());
                 fech.capture_ts_us = capture_ts_us;
                 fech.encode_ms = encode_ms;
-                fech.codec_id = encoder_.CodecType();
+                fech.codec_id = static_cast<uint16_t>(encoder_.CodecType() | (encoder_.IsFullRange() ? 0x0100u : 0u));
 
                 std::vector<uint8_t> fpkt(sizeof(VideoFecHeader) + sizeof(uint16_t) + parity.parity_data.size());
                 std::memcpy(fpkt.data(), &fech, sizeof(VideoFecHeader));

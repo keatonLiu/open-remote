@@ -77,6 +77,7 @@ private:
         uint16_t height = 0;
         uint16_t encode_ms = 0;
         uint8_t codec_id = CODEC_H264;
+        bool is_full_range = false;
         bool is_keyframe = false;
         int64_t first_rx_ms = 0;
         int64_t last_nack_ms = 0;

@@ -523,7 +523,7 @@ QCheckBox {
 
 /* ==================== Video Top Docked Bar + Latency Popover + Control Center ==================== */
 #VideoShell {
-    background-color: #0E121A;
+    background-color: #000000;
 }
 
 #VideoChromeBar {

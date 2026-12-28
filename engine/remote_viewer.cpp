@@ -230,7 +230,8 @@ void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
             last_in_w_ = fa.width;
             last_in_h_ = fa.height;
         }
-        decoded = decoder_.DecodeAnnexB(annexb.data(), annexb.size(), decode_bgra_, out_w, out_h, fa.is_keyframe);
+        decoded = decoder_.DecodeAnnexB(annexb.data(), annexb.size(), decode_bgra_, out_w, out_h,
+                                        fa.is_keyframe, fa.is_full_range);
         active_codec = decoder_.CodecType();
         hw_dec = decoder_.IsHardware();
     }
@@ -367,7 +368,9 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
                 fa.width = fh.width;
                 fa.height = fh.height;
                 fa.encode_ms = fh.encode_ms;
-                fa.codec_id = static_cast<uint8_t>(fh.codec_id ? fh.codec_id : CODEC_H264);
+                uint8_t cid = static_cast<uint8_t>(fh.codec_id & 0xFFu);
+                fa.codec_id = cid ? cid : CODEC_H264;
+                fa.is_full_range = (fh.codec_id & 0x0100u) != 0;
                 fa.is_keyframe = (hdr.flags & FLAG_KEYFRAME) != 0;
                 fa.first_rx_ms = NowMs();
                 fa.frags.resize(fh.frag_count);
@@ -436,7 +439,9 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
                 fa.width = fech.width;
                 fa.height = fech.height;
                 fa.encode_ms = fech.encode_ms;
-                fa.codec_id = static_cast<uint8_t>(fech.codec_id ? fech.codec_id : CODEC_H264);
+                uint8_t cid = static_cast<uint8_t>(fech.codec_id & 0xFFu);
+                fa.codec_id = cid ? cid : CODEC_H264;
+                fa.is_full_range = (fech.codec_id & 0x0100u) != 0;
                 fa.is_keyframe = (hdr.flags & FLAG_KEYFRAME) != 0;
                 fa.first_rx_ms = NowMs();
                 fa.frags.resize(fech.frag_count);
