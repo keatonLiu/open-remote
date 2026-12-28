@@ -1,6 +1,7 @@
 #include "mac_capturer.h"
 #include "logger.h"
 
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -69,6 +70,23 @@ void QueryPhysicalPixelSize(CGDirectDisplayID did, uint32_t fallback_w, uint32_t
             out_ph = static_cast<uint32_t>(ph);
         }
     }
+}
+
+std::string QueryMacDisplayName(CGDirectDisplayID did) {
+    @autoreleasepool {
+        for (NSScreen* scr in [NSScreen screens]) {
+            NSNumber* num = [scr.deviceDescription objectForKey:@"NSScreenNumber"];
+            if (num && static_cast<CGDirectDisplayID>([num unsignedIntValue]) == did) {
+                if (@available(macOS 10.15, *)) {
+                    NSString* ln = [scr localizedName];
+                    if (ln && ln.length > 0) {
+                        return std::string([ln UTF8String]);
+                    }
+                }
+            }
+        }
+    }
+    return CGDisplayIsBuiltin(did) ? "Built-in Display" : ("Display " + std::to_string(did));
 }
 
 SCStreamConfiguration* MakeStreamConfig(uint32_t cap_w, uint32_t cap_h, int fps) {
@@ -308,6 +326,7 @@ struct MacScreenCapturer::Impl {
             r.height = static_cast<uint32_t>(b.size.height);
             r.is_primary = (did == main_id);
             r.display_id = static_cast<uint32_t>(did);
+            r.name = QueryMacDisplayName(did);
 
             bool dup = false;
             for (const auto& ex : built) {
@@ -350,6 +369,7 @@ struct MacScreenCapturer::Impl {
             info.rect.height = static_cast<uint32_t>(b.size.height);
             info.rect.is_primary = (d.displayID == main_id);
             info.rect.display_id = static_cast<uint32_t>(d.displayID);
+            info.rect.name = QueryMacDisplayName(d.displayID);
             QueryPhysicalPixelSize(d.displayID, static_cast<uint32_t>(d.width), static_cast<uint32_t>(d.height),
                                    info.phys_w, info.phys_h);
             uint32_t mw = 1920, mh = 1080;
@@ -459,6 +479,7 @@ struct MacScreenCapturer::Impl {
         fresh_rect.height = static_cast<uint32_t>(b.size.height);
         fresh_rect.is_primary = (chosen.display_id == CGMainDisplayID());
         fresh_rect.display_id = static_cast<uint32_t>(chosen.display_id);
+        fresh_rect.name = chosen.rect.name.empty() ? QueryMacDisplayName(chosen.display_id) : chosen.rect.name;
 
         {
             std::lock_guard<std::mutex> lk(mtx);

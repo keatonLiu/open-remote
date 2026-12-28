@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <string>
 
 namespace openremote {
 
@@ -12,6 +13,7 @@ struct DisplayRect {
     uint32_t height = 0;
     bool is_primary = false;
     uint32_t display_id = 0; // Hardware display ID (CGDirectDisplayID on macOS, stable monitor ID on Windows)
+    std::string name;        // Hardware display model name (UTF-8)
 };
 
 // Privacy Screen controller:

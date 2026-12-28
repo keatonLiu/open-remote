@@ -17,6 +17,53 @@
 
 namespace openremote {
 
+// Chrome-style browser tab strip matching top floating bar:
+// White active tab with rounded top corners & concave bottom flares, vector monitor icon,
+// display index + hardware model name, hairline dividers, and optional "+" virtual screen button.
+class ScreenTabBarWidget : public QWidget {
+    Q_OBJECT
+public:
+    struct TabItem {
+        uint8_t index = 0;
+        uint32_t display_id = 0;
+        bool is_primary = false;
+        uint16_t width = 0;
+        uint16_t height = 0;
+        int16_t left = 0;
+        int16_t top = 0;
+        QString model_name;
+    };
+
+    explicit ScreenTabBarWidget(QWidget* parent = nullptr);
+
+    void SetDisplays(const QList<TabItem>& tabs, int active_index, bool show_plus, bool virtual_active);
+    void SetActiveIndex(int active_index);
+    QSize sizeHint() const override;
+
+signals:
+    void tabSelected(uint8_t index, uint32_t display_id);
+    void virtualDisplayToggled(bool want_enable);
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void leaveEvent(QEvent* event) override;
+
+private:
+    QRect TabRectAt(int i) const;
+    QRect PlusRect() const;
+    int HitTest(const QPoint& pos) const; // >=0 tab idx, -2 plus button, -1 none
+    void RecomputeLayout();
+
+    QList<TabItem> tabs_;
+    QList<int> tab_widths_;
+    int active_index_ = 0;
+    int hover_hit_ = -1;
+    bool show_plus_ = false;
+    bool virtual_active_ = false;
+};
+
 // 4-bar signal strength icon matching screenshot (green/amber/red by RTT)
 class SignalBarsWidget : public QWidget {
     Q_OBJECT
@@ -151,10 +198,9 @@ private:
 
     VideoCanvasWidget* canvas_ = nullptr;
 
-    // 1. Top Floating Bar (Screen Tabs + Signal Bars + Duration + Control Center)
+    // 1. Top Floating Bar (Chrome-style Screen Tabs + Signal Bars + Duration + Control Center)
     QFrame* hub_bar_ = nullptr;
-    QWidget* top_display_tabs_ = nullptr;
-    QHBoxLayout* top_display_layout_ = nullptr;
+    ScreenTabBarWidget* screen_tab_bar_ = nullptr;
     SignalBarsWidget* top_signal_bars_ = nullptr;
     QPushButton* signal_capsule_btn_ = nullptr;
     QPushButton* hub_cc_btn_ = nullptr;

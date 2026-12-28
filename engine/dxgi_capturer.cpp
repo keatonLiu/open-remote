@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <map>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -15,6 +16,50 @@ namespace {
 uint64_t NowUs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+std::string WideToUtf8(const wchar_t* wstr) {
+    if (!wstr || !wstr[0]) return {};
+    int need = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+    if (need <= 1) return {};
+    std::string out(static_cast<size_t>(need - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), need, nullptr, nullptr);
+    return out;
+}
+
+// Queries friendly EDID monitor model names (e.g. "DELL U2723QE") keyed by GDI device name (e.g. "\\.\DISPLAY1").
+std::map<std::wstring, std::string> QueryWinMonitorFriendlyNames() {
+    std::map<std::wstring, std::string> names;
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0) {
+        return names;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) {
+        return names;
+    }
+    for (UINT32 i = 0; i < pathCount; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName{};
+        srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        srcName.header.size = sizeof(srcName);
+        srcName.header.adapterId = paths[i].sourceInfo.adapterId;
+        srcName.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&srcName.header) != ERROR_SUCCESS) continue;
+
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tgtName{};
+        tgtName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tgtName.header.size = sizeof(tgtName);
+        tgtName.header.adapterId = paths[i].targetInfo.adapterId;
+        tgtName.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&tgtName.header) != ERROR_SUCCESS) continue;
+
+        std::string friendly = WideToUtf8(tgtName.monitorFriendlyDeviceName);
+        if (!friendly.empty()) {
+            names[srcName.viewGdiDeviceName] = friendly;
+        }
+    }
+    return names;
 }
 } // namespace
 
@@ -41,6 +86,7 @@ void DxgiScreenCapturer::Shutdown() {
 
 std::vector<DisplayRect> DxgiScreenCapturer::EnumerateDisplays() const {
     std::vector<DisplayRect> list;
+    auto friendly_names = QueryWinMonitorFriendlyNames();
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()))) && factory) {
         for (UINT ai = 0; ; ++ai) {
@@ -64,6 +110,12 @@ std::vector<DisplayRect> DxgiScreenCapturer::EnumerateDisplays() const {
                         h *= 16777619u;
                     }
                     r.display_id = (h == 0) ? 1u : h;
+                    auto it = friendly_names.find(desc.DeviceName);
+                    if (it != friendly_names.end() && !it->second.empty()) {
+                        r.name = it->second;
+                    } else {
+                        r.name = WideToUtf8(desc.DeviceName);
+                    }
                     if (r.width > 0 && r.height > 0) {
                         bool dup = false;
                         for (const auto& ex : list) {

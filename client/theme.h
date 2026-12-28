@@ -523,11 +523,11 @@ QCheckBox {
 
 /* ==================== Video Top Docked Bar + Latency Popover + Control Center ==================== */
 #FloatingHubBar {
-    background-color: rgba(235, 239, 246, 246);
-    border: 1px solid #CFD8E6;
+    background-color: #E6EAF1;
+    border: 1px solid #D1D8E4;
     border-top: none;
-    border-bottom-left-radius: 14px;
-    border-bottom-right-radius: 14px;
+    border-bottom-left-radius: 12px;
+    border-bottom-right-radius: 12px;
 }
 
 #LatencyPopover, #ControlCenterPanel {

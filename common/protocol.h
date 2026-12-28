@@ -183,6 +183,7 @@ struct DisplayInfoWire {
     int16_t  left;
     int16_t  top;
     uint32_t display_id; // Hardware display ID (macOS CGDirectDisplayID / Windows monitor id)
+    char     name[32];   // UTF-8 monitor model name (e.g. "Built-in Retina", "DELL U2723QE")
 };
 
 struct DisplayListPayload {

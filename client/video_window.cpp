@@ -11,8 +11,10 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QResizeEvent>
 #include <QSysInfo>
+#include <QToolTip>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
@@ -197,6 +199,245 @@ QFrame* MakeDivider(QWidget* parent) {
 }
 
 } // namespace
+
+// ======================= ScreenTabBarWidget =======================
+
+ScreenTabBarWidget::ScreenTabBarWidget(QWidget* parent) : QWidget(parent) {
+    setMouseTracking(true);
+    setCursor(Qt::PointingHandCursor);
+    setFixedHeight(34);
+    setStyleSheet("background:transparent;");
+
+    TabItem def{};
+    def.index = 0;
+    def.is_primary = true;
+    def.model_name = QStringLiteral("主屏");
+    tabs_.append(def);
+    RecomputeLayout();
+}
+
+void ScreenTabBarWidget::SetDisplays(const QList<TabItem>& tabs, int active_index, bool show_plus, bool virtual_active) {
+    tabs_ = tabs;
+    if (tabs_.isEmpty()) {
+        TabItem def{};
+        def.index = 0;
+        def.is_primary = true;
+        def.model_name = QStringLiteral("主屏");
+        tabs_.append(def);
+    }
+    active_index_ = std::clamp(active_index, 0, static_cast<int>(tabs_.size()) - 1);
+    show_plus_ = show_plus;
+    virtual_active_ = virtual_active;
+    RecomputeLayout();
+    updateGeometry();
+    update();
+}
+
+void ScreenTabBarWidget::SetActiveIndex(int active_index) {
+    if (tabs_.isEmpty()) return;
+    active_index_ = std::clamp(active_index, 0, static_cast<int>(tabs_.size()) - 1);
+    update();
+}
+
+void ScreenTabBarWidget::RecomputeLayout() {
+    tab_widths_.clear();
+    QFont f = font();
+    f.setPointSize(9);
+    f.setWeight(QFont::DemiBold);
+    QFontMetrics fm(f);
+
+    for (int i = 0; i < tabs_.size(); ++i) {
+        const auto& t = tabs_[i];
+        QString label = t.model_name.isEmpty()
+            ? (t.is_primary ? QStringLiteral("%1 主屏").arg(i + 1) : QStringLiteral("%1 屏幕").arg(i + 1))
+            : QStringLiteral("%1 %2").arg(i + 1).arg(t.model_name);
+        int text_w = std::min(118, fm.horizontalAdvance(label));
+        int w = std::clamp(14 + 18 + 6 + text_w + 14, 72, 166);
+        tab_widths_.append(w);
+    }
+    setFixedWidth(sizeHint().width());
+}
+
+QSize ScreenTabBarWidget::sizeHint() const {
+    int total = 10; // left + right flare margin
+    for (int w : tab_widths_) total += w;
+    if (show_plus_) total += 34;
+    return QSize(std::max(80, total), 34);
+}
+
+QRect ScreenTabBarWidget::TabRectAt(int idx) const {
+    int x = 5;
+    for (int i = 0; i < idx && i < tab_widths_.size(); ++i) {
+        x += tab_widths_[i];
+    }
+    int w = (idx >= 0 && idx < tab_widths_.size()) ? tab_widths_[idx] : 0;
+    return QRect(x, 0, w, height());
+}
+
+QRect ScreenTabBarWidget::PlusRect() const {
+    if (!show_plus_) return QRect();
+    int x = 5;
+    for (int w : tab_widths_) x += w;
+    return QRect(x + 2, 4, 28, height() - 8);
+}
+
+int ScreenTabBarWidget::HitTest(const QPoint& pos) const {
+    for (int i = 0; i < tabs_.size(); ++i) {
+        if (TabRectAt(i).contains(pos)) return i;
+    }
+    if (show_plus_ && PlusRect().contains(pos)) return -2;
+    return -1;
+}
+
+void ScreenTabBarWidget::mouseMoveEvent(QMouseEvent* event) {
+    int hit = HitTest(event->pos());
+    if (hit != hover_hit_) {
+        hover_hit_ = hit;
+        if (hit >= 0 && hit < tabs_.size()) {
+            const auto& t = tabs_[hit];
+            QString name = t.model_name.isEmpty() ? QStringLiteral("显示器") : t.model_name;
+            QString tip = (t.width > 0 && t.height > 0)
+                ? QStringLiteral("屏幕 %1%2 · %3 · %4×%5 @ (%6, %7)")
+                      .arg(hit + 1).arg(t.is_primary ? QStringLiteral(" (主屏)") : QString())
+                      .arg(name).arg(t.width).arg(t.height).arg(t.left).arg(t.top)
+                : QStringLiteral("屏幕 %1 · %2").arg(hit + 1).arg(name);
+            setToolTip(tip);
+        } else if (hit == -2) {
+            setToolTip(virtual_active_
+                ? QStringLiteral("点击关闭 macOS 虚拟扩展屏")
+                : QStringLiteral("在 macOS 被控端新增一块 1920×1080 虚拟扩展屏"));
+        } else {
+            setToolTip(QString());
+        }
+        update();
+    }
+    QWidget::mouseMoveEvent(event);
+}
+
+void ScreenTabBarWidget::leaveEvent(QEvent* event) {
+    if (hover_hit_ != -1) {
+        hover_hit_ = -1;
+        update();
+    }
+    QWidget::leaveEvent(event);
+}
+
+void ScreenTabBarWidget::mousePressEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton) {
+        int hit = HitTest(event->pos());
+        if (hit >= 0 && hit < tabs_.size()) {
+            active_index_ = hit;
+            update();
+            emit tabSelected(tabs_[hit].index, tabs_[hit].display_id);
+        } else if (hit == -2) {
+            emit virtualDisplayToggled(!virtual_active_);
+        }
+    }
+    QWidget::mousePressEvent(event);
+}
+
+void ScreenTabBarWidget::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const int h = height();
+    const qreal topR = 9.0;
+    const qreal flareR = 8.0;
+
+    // 1. Hairline vertical dividers between inactive adjacent tabs (Chrome / screenshot style)
+    p.setPen(QPen(QColor(200, 208, 220), 1.0));
+    for (int i = 0; i < tabs_.size() - 1; ++i) {
+        if (i == active_index_ || (i + 1) == active_index_) continue;
+        if (i == hover_hit_ || (i + 1) == hover_hit_) continue;
+        QRect r = TabRectAt(i);
+        p.drawLine(r.right(), 9, r.right(), h - 9);
+    }
+    if (show_plus_ && !tabs_.isEmpty() && active_index_ != tabs_.size() - 1 && hover_hit_ != tabs_.size() - 1) {
+        QRect lastR = TabRectAt(tabs_.size() - 1);
+        p.drawLine(lastR.right(), 9, lastR.right(), h - 9);
+    }
+
+    // 2. Draw each screen tab
+    QFont tf = font();
+    tf.setPointSize(9);
+    for (int i = 0; i < tabs_.size(); ++i) {
+        const auto& t = tabs_[i];
+        QRect r = TabRectAt(i);
+        bool active = (i == active_index_);
+        bool hovered = (i == hover_hit_);
+
+        if (active) {
+            // Chrome-style white browser tab with rounded top corners & concave bottom flares
+            qreal x1 = r.left() + 2.0;
+            qreal x2 = r.right() - 2.0;
+            qreal y1 = 2.0;
+            qreal y2 = static_cast<qreal>(h);
+
+            QPainterPath path;
+            path.moveTo(x1 - flareR, y2);
+            path.quadTo(x1, y2, x1, y2 - flareR);
+            path.lineTo(x1, y1 + topR);
+            path.quadTo(x1, y1, x1 + topR, y1);
+            path.lineTo(x2 - topR, y1);
+            path.quadTo(x2, y1, x2, y1 + topR);
+            path.lineTo(x2, y2 - flareR);
+            path.quadTo(x2, y2, x2 + flareR, y2);
+            path.closeSubpath();
+
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(255, 255, 255));
+            p.drawPath(path);
+        } else if (hovered) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(255, 255, 255, 130));
+            p.drawRoundedRect(r.adjusted(3, 4, -3, -4), 7.0, 7.0);
+        }
+
+        // Crisp vector monitor icon (portrait shape for vertical displays, landscape for horizontal!)
+        QColor fg = active ? QColor(24, 29, 38) : QColor(78, 89, 105);
+        bool portrait = (t.height > t.width && t.width > 0);
+        qreal iconW = portrait ? 11.0 : 16.0;
+        qreal iconH = portrait ? 15.0 : 12.0;
+        qreal ix = r.left() + 12.0 + (16.0 - iconW) * 0.5;
+        qreal iy = (h - iconH) * 0.5 - (portrait ? 0.0 : 0.5);
+
+        p.setPen(QPen(fg, 1.55, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(QRectF(ix, iy, iconW, iconH), 2.2, 2.2);
+        // Subtle bottom chin/stand line matching screenshot icon
+        p.drawLine(QPointF(ix + iconW * 0.28, iy + iconH + 2.2),
+                   QPointF(ix + iconW * 0.72, iy + iconH + 2.2));
+
+        // Display index number + model name (elided cleanly)
+        tf.setWeight(active ? QFont::DemiBold : QFont::Medium);
+        p.setFont(tf);
+        p.setPen(fg);
+        QFontMetrics fm(tf);
+        QString raw = t.model_name.isEmpty()
+            ? (t.is_primary ? QStringLiteral("%1 主屏").arg(i + 1) : QStringLiteral("%1 屏幕").arg(i + 1))
+            : QStringLiteral("%1 %2").arg(i + 1).arg(t.model_name);
+        QRect textRect(r.left() + 33, 2, r.width() - 43, h - 2);
+        QString elided = fm.elidedText(raw, Qt::ElideRight, textRect.width());
+        p.drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft, elided);
+    }
+
+    // 3. Draw "+" (or "−") virtual screen button matching screenshot
+    if (show_plus_) {
+        QRect pr = PlusRect();
+        if (hover_hit_ == -2) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(255, 255, 255, 165));
+            p.drawRoundedRect(pr, 7.0, 7.0);
+        }
+        QColor pc = (hover_hit_ == -2) ? QColor(29, 99, 219) : QColor(65, 75, 92);
+        p.setPen(QPen(pc, 1.7, Qt::SolidLine, Qt::RoundCap));
+        QPointF c = pr.center();
+        p.drawLine(QPointF(c.x() - 5.0, c.y()), QPointF(c.x() + 5.0, c.y()));
+        if (!virtual_active_) {
+            p.drawLine(QPointF(c.x(), c.y() - 5.0), QPointF(c.x(), c.y() + 5.0));
+        }
+    }
+}
 
 // ======================= SignalBarsWidget =======================
 
@@ -585,24 +826,40 @@ void VideoWindow::BuildFloatingTopBar() {
     hub_bar_->setObjectName("FloatingHubBar");
     hub_bar_->setAutoFillBackground(false);
     auto* hb = new QHBoxLayout(hub_bar_);
-    hb->setContentsMargins(8, 4, 8, 4);
+    // Bottom margin = 0 so Chrome-style active tab flares seamlessly into the bar bottom edge!
+    hb->setContentsMargins(10, 4, 10, 0);
     hb->setSpacing(6);
 
-    // Multi-screen tab pills (matches screenshot top bar screen icons)
-    top_display_tabs_ = new QWidget(hub_bar_);
-    top_display_tabs_->setStyleSheet("background:transparent;");
-    top_display_layout_ = new QHBoxLayout(top_display_tabs_);
-    top_display_layout_->setContentsMargins(0, 0, 0, 0);
-    top_display_layout_->setSpacing(4);
-    auto* scr1 = new QPushButton(QStringLiteral("🖥 屏1"), top_display_tabs_);
-    scr1->setProperty("class", "TabScrBtn");
-    scr1->setCheckable(true);
-    scr1->setChecked(true);
-    top_display_layout_->addWidget(scr1);
-    hb->addWidget(top_display_tabs_);
+    // Chrome-style browser screen tab bar (monitor icon + index + hardware model name + "+" button)
+    screen_tab_bar_ = new ScreenTabBarWidget(hub_bar_);
+    connect(screen_tab_bar_, &ScreenTabBarWidget::tabSelected, this, [this](uint8_t idx, uint32_t did) {
+        pending_switch_idx_ = static_cast<int>(idx);
+        pending_switch_id_ = did;
+        pending_switch_ms_ = session_clock_.elapsed();
+        if (display_btn_layout_) {
+            for (int j = 0; j < display_btn_layout_->count(); ++j) {
+                if (auto* b = qobject_cast<QPushButton*>(display_btn_layout_->itemAt(j)->widget())) {
+                    if (b->isCheckable()) b->setChecked(j == static_cast<int>(idx));
+                }
+            }
+        }
+        Logf("UI", "User clicked browser display tab %u (idx=%u id=%u)", idx + 1, idx, did);
+        viewer_.SwitchDisplay(idx, did);
+    });
+    connect(screen_tab_bar_, &ScreenTabBarWidget::virtualDisplayToggled, this, [this](bool want) {
+        viewer_.SetVirtualDisplay(want, 1920, 1080);
+    });
+    hb->addWidget(screen_tab_bar_, 0, Qt::AlignBottom);
+
+    // Right-side controls wrapper (vertically centered inside the bar)
+    auto* right_wrap = new QWidget(hub_bar_);
+    right_wrap->setStyleSheet("background:transparent;");
+    auto* rb = new QHBoxLayout(right_wrap);
+    rb->setContentsMargins(2, 0, 0, 4);
+    rb->setSpacing(6);
 
     // Signal strength + live session duration capsule (click anywhere on bars or time to toggle Latency Popover!)
-    auto* sig_pill = new QFrame(hub_bar_);
+    auto* sig_pill = new QFrame(right_wrap);
     sig_pill->setObjectName("SignalTimerPill");
     auto* sig_lay = new QHBoxLayout(sig_pill);
     sig_lay->setContentsMargins(8, 3, 8, 3);
@@ -616,27 +873,29 @@ void VideoWindow::BuildFloatingTopBar() {
     signal_capsule_btn_->setToolTip(QStringLiteral("点击查看网络延时与编解码详情"));
     connect(signal_capsule_btn_, &QPushButton::clicked, this, &VideoWindow::onToggleLatencyPopover);
     sig_lay->addWidget(signal_capsule_btn_);
-    hb->addWidget(sig_pill);
+    rb->addWidget(sig_pill);
 
-    // Control Center trigger button (right side of floating bar)
-    hub_cc_btn_ = new QPushButton(QStringLiteral("⚙ 控制中心"), hub_bar_);
+    // Control Center trigger button (matching screenshot "控制")
+    hub_cc_btn_ = new QPushButton(QStringLiteral("⚙ 控制"), right_wrap);
     hub_cc_btn_->setProperty("class", "HubBtn");
     connect(hub_cc_btn_, &QPushButton::clicked, this, &VideoWindow::onToggleControlCenter);
-    hb->addWidget(hub_cc_btn_);
+    rb->addWidget(hub_cc_btn_);
 
-    auto* quick_fs = new QPushButton(QStringLiteral("⛶"), hub_bar_);
+    auto* quick_fs = new QPushButton(QStringLiteral("⛶"), right_wrap);
     quick_fs->setToolTip(QStringLiteral("全屏切换"));
     quick_fs->setProperty("class", "HubBtn");
     quick_fs->setFixedWidth(28);
     connect(quick_fs, &QPushButton::clicked, this, &VideoWindow::onToggleFullscreen);
-    hb->addWidget(quick_fs);
+    rb->addWidget(quick_fs);
 
-    auto* quick_close = new QPushButton(QStringLiteral("✕"), hub_bar_);
+    auto* quick_close = new QPushButton(QStringLiteral("✕"), right_wrap);
     quick_close->setToolTip(QStringLiteral("断开连接"));
     quick_close->setStyleSheet("background-color:rgba(244,63,94,0.14); color:#E11D48; border:none; border-radius:11px; padding:4px 7px; font-weight:700;");
     quick_close->setFixedWidth(28);
     connect(quick_close, &QPushButton::clicked, this, &VideoWindow::close);
-    hb->addWidget(quick_close);
+    rb->addWidget(quick_close);
+
+    hb->addWidget(right_wrap, 0, Qt::AlignVCenter);
 
     hub_bar_->adjustSize();
     hub_bar_->show();
@@ -973,79 +1232,78 @@ void VideoWindow::RebuildDisplayButtons(const DisplayListPayload& list) {
 
     Logf("UI", "RebuildDisplayButtons count=%u active_idx=%u active_id=%u flags=0x%x",
          list.count, resolved_active, list.active_display_id, list.flags);
+    QList<ScreenTabBarWidget::TabItem> tab_items;
     for (uint8_t i = 0; i < list.count; ++i) {
         const auto& d = list.displays[i];
-        Logf("UI", "  tab[%u] id=%u primary=%u rect=(%d,%d,%ux%u)",
-             i + 1, d.display_id, d.is_primary, d.left, d.top, d.width, d.height);
+        QString model = QString::fromUtf8(d.name, static_cast<qsizetype>(strnlen(d.name, sizeof(d.name)))).trimmed();
+        Logf("UI", "  tab[%u] id=%u primary=%u name=\"%s\" rect=(%d,%d,%ux%u)",
+             i + 1, d.display_id, d.is_primary, model.toUtf8().constData(), d.left, d.top, d.width, d.height);
+        ScreenTabBarWidget::TabItem ti{};
+        ti.index = i;
+        ti.display_id = d.display_id;
+        ti.is_primary = (d.is_primary != 0);
+        ti.width = d.width;
+        ti.height = d.height;
+        ti.left = d.left;
+        ti.top = d.top;
+        ti.model_name = model;
+        tab_items.append(ti);
     }
-
-    auto sync_checked = [this](uint8_t active_idx) {
-        for (QHBoxLayout* target_lay : {top_display_layout_, display_btn_layout_}) {
-            if (!target_lay) continue;
-            for (int j = 0; j < target_lay->count(); ++j) {
-                if (auto* b = qobject_cast<QPushButton*>(target_lay->itemAt(j)->widget())) {
-                    if (b->isCheckable()) {
-                        b->setChecked(j == static_cast<int>(active_idx));
-                    }
-                }
-            }
-        }
-    };
 
     const bool supports_vdisp = (list.flags & 0x01) != 0;
     const bool vdisp_active = (list.flags & 0x02) != 0;
 
-    auto rebuild_into = [&](QHBoxLayout* lay, QWidget* parent, const char* css_class, bool compact) {
-        if (!lay) return;
-        while (QLayoutItem* item = lay->takeAt(0)) {
+    if (screen_tab_bar_) {
+        screen_tab_bar_->SetDisplays(tab_items, static_cast<int>(resolved_active), supports_vdisp, vdisp_active);
+    }
+
+    // Also update Control Center multi-screen selector buttons with index + model name
+    if (display_btn_layout_) {
+        while (QLayoutItem* item = display_btn_layout_->takeAt(0)) {
             if (QWidget* w = item->widget()) w->deleteLater();
             delete item;
         }
-        for (uint8_t i = 0; i < list.count; ++i) {
-            const auto& d = list.displays[i];
-            QString label = compact
-                ? (d.is_primary ? QStringLiteral("🖥 %1(主)").arg(i + 1) : QStringLiteral("🖥 %1").arg(i + 1))
-                : (d.is_primary
-                    ? QStringLiteral("屏 %1 (主) %2×%3").arg(i + 1).arg(d.width).arg(d.height)
-                    : QStringLiteral("屏 %1 %2×%3").arg(i + 1).arg(d.width).arg(d.height));
-            auto* btn = new QPushButton(label, parent);
-            btn->setToolTip(QStringLiteral("屏幕 %1%2 · ID:%3 · %4×%5 @ (%6, %7)")
+        for (int i = 0; i < tab_items.size(); ++i) {
+            const auto& d = tab_items[i];
+            QString short_model = d.model_name.isEmpty() ? QStringLiteral("%1×%2").arg(d.width).arg(d.height) : d.model_name;
+            QString cc_model = (short_model.size() > 12) ? (short_model.left(11) + QStringLiteral("…")) : short_model;
+            QString label = d.is_primary
+                ? QStringLiteral("%1(主) %2").arg(i + 1).arg(cc_model)
+                : QStringLiteral("%1 %2").arg(i + 1).arg(cc_model);
+            auto* btn = new QPushButton(label, display_btn_container_);
+            btn->setToolTip(QStringLiteral("屏幕 %1%2 · %3 · %4×%5 @ (%6, %7)")
                 .arg(i + 1).arg(d.is_primary ? QStringLiteral(" (主屏)") : QString())
-                .arg(d.display_id).arg(d.width).arg(d.height).arg(d.left).arg(d.top));
-            btn->setProperty("class", css_class);
+                .arg(short_model).arg(d.width).arg(d.height).arg(d.left).arg(d.top));
+            btn->setProperty("class", "SegBtn");
             btn->setCheckable(true);
-            btn->setChecked(i == resolved_active);
-            connect(btn, &QPushButton::clicked, this, [this, idx = i, did = d.display_id, sync_checked]() {
+            btn->setChecked(i == static_cast<int>(resolved_active));
+            connect(btn, &QPushButton::clicked, this, [this, idx = static_cast<uint8_t>(i), did = d.display_id]() {
                 pending_switch_idx_ = static_cast<int>(idx);
                 pending_switch_id_ = did;
                 pending_switch_ms_ = session_clock_.elapsed();
-                sync_checked(idx);
-                Logf("UI", "User clicked display tab %u (idx=%u id=%u)", idx + 1, idx, did);
+                if (screen_tab_bar_) screen_tab_bar_->SetActiveIndex(static_cast<int>(idx));
+                if (display_btn_layout_) {
+                    for (int j = 0; j < display_btn_layout_->count(); ++j) {
+                        if (auto* b = qobject_cast<QPushButton*>(display_btn_layout_->itemAt(j)->widget())) {
+                            if (b->isCheckable()) b->setChecked(j == static_cast<int>(idx));
+                        }
+                    }
+                }
+                Logf("UI", "User clicked CC display button %u (idx=%u id=%u)", idx + 1, idx, did);
                 viewer_.SwitchDisplay(idx, did);
             });
-            lay->addWidget(btn);
+            display_btn_layout_->addWidget(btn);
         }
-        // Matching the "+" screen extension button in the top floating bar when connected to macOS host
         if (supports_vdisp) {
-            auto* vbtn = new QPushButton(
-                compact ? (vdisp_active ? QStringLiteral("−") : QStringLiteral("+"))
-                        : (vdisp_active ? QStringLiteral("移除虚拟屏") : QStringLiteral("+ 扩展虚拟屏")),
-                parent);
-            vbtn->setProperty("class", css_class);
+            auto* vbtn = new QPushButton(vdisp_active ? QStringLiteral("移除虚拟屏") : QStringLiteral("+ 虚拟屏"), display_btn_container_);
+            vbtn->setProperty("class", "SegBtn");
             vbtn->setCheckable(false);
-            if (compact) vbtn->setFixedWidth(28);
-            vbtn->setToolTip(vdisp_active
-                ? QStringLiteral("点击关闭 macOS 虚拟扩展屏")
-                : QStringLiteral("在 macOS 被控端新增一块 1920×1080 虚拟扩展屏"));
             connect(vbtn, &QPushButton::clicked, this, [this, want = !vdisp_active]() {
                 viewer_.SetVirtualDisplay(want, 1920, 1080);
             });
-            lay->addWidget(vbtn);
+            display_btn_layout_->addWidget(vbtn);
         }
-    };
-
-    rebuild_into(top_display_layout_, top_display_tabs_, "TabScrBtn", true);
-    rebuild_into(display_btn_layout_, display_btn_container_, "SegBtn", false);
+    }
     RepositionOverlays();
 }
 

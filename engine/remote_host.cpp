@@ -184,6 +184,10 @@ void RemoteHost::SendDisplayList() {
         pay.displays[i].left = static_cast<int16_t>(std::clamp<int32_t>(list[i].left, -32768, 32767));
         pay.displays[i].top = static_cast<int16_t>(std::clamp<int32_t>(list[i].top, -32768, 32767));
         pay.displays[i].display_id = list[i].display_id;
+        if (!list[i].name.empty()) {
+            std::strncpy(pay.displays[i].name, list[i].name.c_str(), sizeof(pay.displays[i].name) - 1);
+            pay.displays[i].name[sizeof(pay.displays[i].name) - 1] = '\0';
+        }
     }
     transport_->SendAppPacket(PKT_DISPLAY_LIST, FLAG_NONE, &pay, sizeof(pay), pkt_seq_.fetch_add(1));
 }
