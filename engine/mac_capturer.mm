@@ -44,13 +44,19 @@ void ComputeCappedCaptureSize(uint32_t raw_w, uint32_t raw_h, uint32_t max_w, ui
                               uint32_t& out_w, uint32_t& out_h) {
     uint32_t w = raw_w;
     uint32_t h = raw_h;
-    if (max_w > 0 && w > max_w) {
-        h = static_cast<uint32_t>((static_cast<uint64_t>(h) * max_w) / w);
-        w = max_w;
+    // Orientation-aware cap: never crush a portrait display (e.g. 1080x1920) against a landscape max_h!
+    uint32_t eff_mw = max_w;
+    uint32_t eff_mh = max_h;
+    if (eff_mw > 0 && eff_mh > 0 && ((raw_h > raw_w) != (eff_mh > eff_mw))) {
+        std::swap(eff_mw, eff_mh);
     }
-    if (max_h > 0 && h > max_h) {
-        w = static_cast<uint32_t>((static_cast<uint64_t>(w) * max_h) / h);
-        h = max_h;
+    if (eff_mw > 0 && w > eff_mw) {
+        h = static_cast<uint32_t>((static_cast<uint64_t>(h) * eff_mw) / w);
+        w = eff_mw;
+    }
+    if (eff_mh > 0 && h > eff_mh) {
+        w = static_cast<uint32_t>((static_cast<uint64_t>(w) * eff_mh) / h);
+        h = eff_mh;
     }
     out_w = std::max<uint32_t>(64, w & ~1u);
     out_h = std::max<uint32_t>(64, h & ~1u);
@@ -99,6 +105,8 @@ SCStreamConfiguration* MakeStreamConfig(uint32_t cap_w, uint32_t cap_h, int fps)
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     cfg.minimumFrameInterval = CMTimeMake(1, fps > 0 ? fps : 60);
     cfg.showsCursor = NO;
+    // Map Display P3 desktop cleanly into sRGB for accurate, vivid BT.709 encoding on all receivers
+    cfg.colorSpaceName = kCGColorSpaceSRGB;
     // IMPORTANT: queueDepth >= 4 prevents macOS ScreenCaptureKit IOSurface starvation/stalls!
     cfg.queueDepth = 5;
     return cfg;

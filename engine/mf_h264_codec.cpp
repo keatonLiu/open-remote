@@ -174,16 +174,17 @@ void ConvertBgraToNv12(
                     int b2 = q0[0], g2 = q0[1], r2 = q0[2];
                     int b3 = q1[0], g3 = q1[1], r3 = q1[2];
 
-                    y_dst0[x]     = static_cast<uint8_t>(((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16);
-                    y_dst0[x + 1] = static_cast<uint8_t>(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16);
-                    y_dst1[x]     = static_cast<uint8_t>(((66 * r2 + 129 * g2 + 25 * b2 + 128) >> 8) + 16);
-                    y_dst1[x + 1] = static_cast<uint8_t>(((66 * r3 + 129 * g3 + 25 * b3 + 128) >> 8) + 16);
+                    // ITU-R BT.709 Limited Range (16..235 / 16..240) for vivid, accurate HD/Retina colors
+                    y_dst0[x]     = static_cast<uint8_t>(((47 * r0 + 157 * g0 + 16 * b0 + 128) >> 8) + 16);
+                    y_dst0[x + 1] = static_cast<uint8_t>(((47 * r1 + 157 * g1 + 16 * b1 + 128) >> 8) + 16);
+                    y_dst1[x]     = static_cast<uint8_t>(((47 * r2 + 157 * g2 + 16 * b2 + 128) >> 8) + 16);
+                    y_dst1[x + 1] = static_cast<uint8_t>(((47 * r3 + 157 * g3 + 16 * b3 + 128) >> 8) + 16);
 
                     int r = (r0 + r1 + r2 + r3 + 2) >> 2;
                     int g = (g0 + g1 + g2 + g3 + 2) >> 2;
                     int b = (b0 + b1 + b2 + b3 + 2) >> 2;
-                    uv_dst[x]     = static_cast<uint8_t>(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-                    uv_dst[x + 1] = static_cast<uint8_t>(((112 * r - 94 * g -  18 * b + 128) >> 8) + 128);
+                    uv_dst[x]     = static_cast<uint8_t>(((-25 * r - 87 * g + 112 * b + 128) >> 8) + 128);
+                    uv_dst[x + 1] = static_cast<uint8_t>(((112 * r - 102 * g -  10 * b + 128) >> 8) + 128);
                 }
             }
         } else {
@@ -201,19 +202,19 @@ void ConvertBgraToNv12(
                         const uint8_t* p1 = row + sx1 * 4;
                         int b0 = p0[0], g0 = p0[1], r0 = p0[2];
                         int b1 = p1[0], g1 = p1[1], r1 = p1[2];
-                        y_dst[x]     = static_cast<uint8_t>(((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16);
-                        y_dst[x + 1] = static_cast<uint8_t>(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16);
+                        y_dst[x]     = static_cast<uint8_t>(((47 * r0 + 157 * g0 + 16 * b0 + 128) >> 8) + 16);
+                        y_dst[x + 1] = static_cast<uint8_t>(((47 * r1 + 157 * g1 + 16 * b1 + 128) >> 8) + 16);
                         int r = (r0 + r1) >> 1;
                         int g = (g0 + g1) >> 1;
                         int b = (b0 + b1) >> 1;
-                        uv_dst[x]     = static_cast<uint8_t>(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-                        uv_dst[x + 1] = static_cast<uint8_t>(((112 * r - 94 * g -  18 * b + 128) >> 8) + 128);
+                        uv_dst[x]     = static_cast<uint8_t>(((-25 * r - 87 * g + 112 * b + 128) >> 8) + 128);
+                        uv_dst[x + 1] = static_cast<uint8_t>(((112 * r - 102 * g -  10 * b + 128) >> 8) + 128);
                     }
                 } else {
                     for (uint32_t x = 0; x < dst_w; ++x) {
                         uint32_t sx = static_cast<uint32_t>((static_cast<uint64_t>(x) * src_w) / dst_w);
                         const uint8_t* p = row + sx * 4;
-                        y_dst[x] = static_cast<uint8_t>(((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16);
+                        y_dst[x] = static_cast<uint8_t>(((47 * p[2] + 157 * p[1] + 16 * p[0] + 128) >> 8) + 16);
                     }
                 }
             }
@@ -235,11 +236,12 @@ void ConvertNv12ToBgra(
             uint8_t* dst = bgra_out + static_cast<size_t>(y) * width * 4;
 
             for (uint32_t x = 0; x < width; x += 2) {
+                // ITU-R BT.709 Limited Range -> BGRA (matches macOS VideoToolbox & Windows HD BT.709 1:1!)
                 int d = static_cast<int>(uv_row[x]) - 128;
                 int e = static_cast<int>(uv_row[x + 1]) - 128;
-                int r_off = 409 * e + 128;
-                int g_off = -100 * d - 208 * e + 128;
-                int b_off = 516 * d + 128;
+                int r_off = 459 * e + 128;
+                int g_off = -55 * d - 136 * e + 128;
+                int b_off = 541 * d + 128;
 
                 int c0 = static_cast<int>(y_row[x]) - 16;
                 if (c0 < 0) c0 = 0;
@@ -408,8 +410,8 @@ bool MfH264Encoder::ConfigureTypes(uint32_t width, uint32_t height, uint32_t fps
         v.ulVal = bitrate_kbps * 1000u;
         codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
 
-        // Tight 0.25s VBV buffer prevents huge scrolling frame spikes
-        v.ulVal = std::max<ULONG>(64000u, (bitrate_kbps * 1000u) / 32u);
+        // Generous 0.5s VBV buffer gives Blu-ray IDR & text-sharpening frames full headroom
+        v.ulVal = std::max<ULONG>(128000u, (bitrate_kbps * 1000u) / 16u);
         codec_api_->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
         v.ulVal = 0; // Zero B-frames -> minimal encoding delay
@@ -418,29 +420,40 @@ bool MfH264Encoder::ConfigureTypes(uint32_t width, uint32_t height, uint32_t fps
         v.ulVal = fps * 4; // 4-second GOP to avoid frequent heavy IDR bursts
         codec_api_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
 
-        v.ulVal = 25; // Favor ultra-low-latency encoding speed
+        v.ulVal = 55; // Balanced quality & speed for crisp desktop text
         codec_api_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
     }
 
-    // 1. Set Output Type (H.264 Annex-B)
+    // 1. Set Output Type (H.264 High Profile for CABAC + 8x8 DCT sharpness, fallback to Base)
     Microsoft::WRL::ComPtr<IMFMediaType> out_type;
     if (FAILED(MFCreateMediaType(&out_type))) return false;
     out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
     out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_kbps * 1000u);
     out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
+    out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+    out_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+    out_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    out_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+    out_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
     MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, width, height);
     MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps, 1);
     MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-    if (FAILED(mft_->SetOutputType(0, out_type.Get(), 0))) return false;
+    if (FAILED(mft_->SetOutputType(0, out_type.Get(), 0))) {
+        out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
+        if (FAILED(mft_->SetOutputType(0, out_type.Get(), 0))) return false;
+    }
 
-    // 2. Set Input Type (NV12)
+    // 2. Set Input Type (NV12 BT.709)
     Microsoft::WRL::ComPtr<IMFMediaType> in_type;
     if (FAILED(MFCreateMediaType(&in_type))) return false;
     in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
     in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    in_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+    in_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    in_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+    in_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
     MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, width, height);
     MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, fps, 1);
     MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
@@ -845,15 +858,17 @@ std::vector<uint8_t> RewriteSpsNalZeroReorder(const uint8_t* nal, size_t len) {
     }
 
     size_t vui_bit_pos = br.bit_pos;
-    uint32_t vui_present = br.readBits(1);
-    if (!br.ok || vui_present != 0) {
+    br.readBits(1); // vui_parameters_present_flag (rewrite for BOTH 0 and 1!)
+    if (!br.ok) {
         return std::vector<uint8_t>(nal, nal + len);
     }
 
     // Set constraint_set1_flag for Baseline (66) so decoder knows stream is Constrained Baseline
     if (profile_idc == 66) rbsp[1] |= 0x40;
 
-    // Rebuild RBSP bits: copy [0..vui_bit_pos), append VUI with max_num_reorder_frames=0 & max_dec_frame_buffering=1, then stop bit
+    // Rebuild RBSP bits: copy [0..vui_bit_pos), then append clean VUI with BT.709 color tags AND
+    // bitstream_restriction (max_num_reorder_frames=0, max_dec_frame_buffering=1) so High Profile
+    // + BT.709 streams from Apple VideoToolbox decode with true 0-frame lag on Windows MFT!
     std::vector<uint8_t> new_rbsp;
     uint8_t cur_byte = 0;
     int bit_in_byte = 0;
@@ -872,9 +887,12 @@ std::vector<uint8_t> RewriteSpsNalZeroReorder(const uint8_t* nal, size_t len) {
     for (size_t i = 0; i < vui_bit_pos; ++i) {
         push_bit((rbsp[i >> 3] >> (7 - (i & 7))) & 1u);
     }
-    // vui=1, 8 optional flags=0, bitstream_restriction=1, mv_over_pic=1, max_bytes=ue(0)='1', max_bits=ue(0)='1',
-    // log2_mv_h=ue(11)='0001100', log2_mv_v=ue(11)='0001100', max_num_reorder_frames=ue(0)='1', max_dec_frame_buffering=ue(1)='010'
-    push_str("1000000001111000110000011001010");
+    // H.264 Table E-1 VUI:
+    // vui=1, aspect_ratio=0, overscan=0, video_signal_type=1 (fmt=5 '101', full_range=0, colour_desc=1,
+    // primaries=1 BT709, transfer=1 BT709, matrix=1 BT709), chroma_loc=0, timing=0, nal_hrd=0, vcl_hrd=0,
+    // pic_struct=0, bitstream_restriction=1 (mv_over_pic=1, max_bytes=ue(0), max_bits=ue(0),
+    // log2_mv_h=ue(11), log2_mv_v=ue(11), max_num_reorder_frames=ue(0), max_dec_frame_buffering=ue(1))
+    push_str("1001" "101" "0" "1" "00000001" "00000001" "00000001" "00000" "1" "111" "0001100" "0001100" "1" "010");
     push_bit(1); // rbsp_stop_one_bit
     while (bit_in_byte != 0) push_bit(0);
 

@@ -42,6 +42,10 @@ bool RemoteHost::ReinitEncoderForCurrentDisplay() {
 
     uint32_t mw = max_width_.load();
     uint32_t mh = max_height_.load();
+    // Orientation-aware cap: preserve full native resolution on portrait displays (e.g. 1080x1920)!
+    if (mw > 0 && mh > 0 && ((enc_h > enc_w) != (mh > mw))) {
+        std::swap(mw, mh);
+    }
     if (mw > 0 && enc_w > mw) {
         enc_h = static_cast<uint32_t>((static_cast<uint64_t>(enc_h) * mw) / enc_w);
         enc_w = mw;
@@ -720,15 +724,7 @@ void RemoteHost::StreamLoop() {
                 consecutive_motion_frames++;
                 last_static_cap = cap;
                 refine_passes_left = 3;
-                next_refine_ms = NowMs() + 55;
-
-                // After 3+ consecutive changing frames (scrolling / dragging), prioritize ultra-low latency:
-                // cap rate to 50% + fast QP so frames stay tiny and never cause UDP queue lag.
-                if (consecutive_motion_frames >= 3 && !in_fast_motion_mode) {
-                    in_fast_motion_mode = true;
-                    uint32_t fast_kbps = std::max<uint32_t>(1500, base_kbps / 2);
-                    encoder_.SetDynamicRate(fast_kbps, 38);
-                }
+                next_refine_ms = NowMs() + 45;
             }
 
             int64_t t0 = NowMs();
@@ -741,11 +737,14 @@ void RemoteHost::StreamLoop() {
                 stat_bytes += encoded.size();
                 stat_encode_ms_sum += enc_ms;
 
-                // Also drop into fast-motion mode immediately if a single frame blew past 1.8x per-frame budget
-                size_t frame_budget = std::max<size_t>(12000, (static_cast<size_t>(base_kbps) * 125) / std::max<uint32_t>(1, fps));
-                if (!is_kf && cap.changed && encoded.size() > frame_budget * 2 && !in_fast_motion_mode) {
+                // Only throttle rate during genuinely heavy full-screen scrolling/video bursts
+                // (never crush Blu-ray 30M text sharpness to blurry quality=38 on tiny cursor/UI updates!)
+                size_t frame_budget = std::max<size_t>(18000, (static_cast<size_t>(base_kbps) * 125) / std::max<uint32_t>(1, fps));
+                if (!is_kf && cap.changed && consecutive_motion_frames >= 6 &&
+                    encoded.size() > (frame_budget * 3) / 2 && !in_fast_motion_mode) {
                     in_fast_motion_mode = true;
-                    encoder_.SetDynamicRate(std::max<uint32_t>(1500, base_kbps / 2), 38);
+                    uint32_t fast_kbps = std::max<uint32_t>(2500, (base_kbps * 7) / 10);
+                    encoder_.SetDynamicRate(fast_kbps, 64);
                 }
             }
         } else {
@@ -757,7 +756,7 @@ void RemoteHost::StreamLoop() {
                     in_fast_motion_mode = false;
                     // Boost bitrate & quality for static text/UI progressive refinement pass!
                     uint32_t sharp_kbps = std::min<uint32_t>(60000, static_cast<uint32_t>(base_kbps * 1.5));
-                    encoder_.SetDynamicRate(sharp_kbps, refine_passes_left == 1 ? 94 : 84);
+                    encoder_.SetDynamicRate(sharp_kbps, refine_passes_left == 1 ? 96 : 88);
                 }
                 int64_t t0 = NowMs();
                 bool is_kf = false;
@@ -772,9 +771,9 @@ void RemoteHost::StreamLoop() {
                     stat_encode_ms_sum += enc_ms;
                 }
                 refine_passes_left--;
-                next_refine_ms = NowMs() + (refine_passes_left == 2 ? 70 : 95);
+                next_refine_ms = NowMs() + (refine_passes_left == 2 ? 60 : 85);
                 if (refine_passes_left == 0) {
-                    uint32_t base_q = (base_kbps <= 4500) ? 52 : (base_kbps <= 9000) ? 72 : (base_kbps <= 18000) ? 86 : 95;
+                    uint32_t base_q = (base_kbps <= 4500) ? 56 : (base_kbps <= 9000) ? 74 : (base_kbps <= 18000) ? 86 : 94;
                     encoder_.SetDynamicRate(base_kbps, base_q);
                 }
             }
