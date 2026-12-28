@@ -43,6 +43,7 @@ public:
 
     void UpdateFrame(const QImage& img);
     void UpdateFrameFromRaw(const uint8_t* bgra, uint32_t width, uint32_t height);
+    QImage SnapshotFrame() const;
     void SetInputEnabled(bool enabled) { input_enabled_ = enabled; }
     void SetMacKeyMapEnabled(bool enabled) { mac_key_map_ = enabled; }
     void SetLocalCursorEnabled(bool enabled);
@@ -91,6 +92,7 @@ public:
 
 signals:
     void sessionClosed(const QString& session_id, const QString& target_id);
+    void coverCaptured(const QString& target_id, const QImage& cover_img);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -129,6 +131,8 @@ private:
     bool auto_clipboard_ = true;
     bool view_only_ = false;
     bool ignore_next_clip_ = false;
+    bool cover_emitted_ = false;
+    int decoded_frame_counter_ = 0;
     QString last_remote_clip_;
 
     VideoCanvasWidget* canvas_ = nullptr;

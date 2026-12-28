@@ -211,6 +211,11 @@ void VideoCanvasWidget::UpdateFrameFromRaw(const uint8_t* bgra, uint32_t width, 
     }
 }
 
+QImage VideoCanvasWidget::SnapshotFrame() const {
+    QMutexLocker lk(&frame_mtx_);
+    return frame_.isNull() ? QImage() : frame_.copy();
+}
+
 QRectF VideoCanvasWidget::ComputeDrawRect() const {
     if (frame_.isNull() || frame_.width() == 0 || frame_.height() == 0) {
         return rect();
@@ -394,6 +399,17 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
         transport, peer,
         [this](const uint8_t* bgra, uint32_t w, uint32_t h) {
             if (canvas_) canvas_->UpdateFrameFromRaw(bgra, w, h);
+            int cnt = ++decoded_frame_counter_;
+            // Capture cover image once stream stabilizes (~12th frame) for the device Hero card
+            if (!cover_emitted_ && cnt == 12 && canvas_) {
+                cover_emitted_ = true;
+                QImage snap = canvas_->SnapshotFrame();
+                if (!snap.isNull()) {
+                    QMetaObject::invokeMethod(this, [this, snap]() {
+                        emit coverCaptured(target_id_, snap);
+                    }, Qt::QueuedConnection);
+                }
+            }
         },
         [this](const std::string& utf8_text) {
             QString qtext = QString::fromUtf8(utf8_text.data(), static_cast<qsizetype>(utf8_text.size()));
@@ -814,6 +830,12 @@ void VideoWindow::resizeEvent(QResizeEvent* event) {
 }
 
 void VideoWindow::closeEvent(QCloseEvent* event) {
+    if (canvas_) {
+        QImage snap = canvas_->SnapshotFrame();
+        if (!snap.isNull()) {
+            emit coverCaptured(target_id_, snap);
+        }
+    }
     stats_timer_.stop();
     viewer_.Stop();
     emit sessionClosed(session_id_, target_id_);

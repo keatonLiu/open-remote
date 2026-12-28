@@ -64,6 +64,8 @@ private:
     void RebuildDeviceViews();
     void RefreshSelectedDeviceHero();
     void CopyWithFeedback(const QString& text, QPushButton* btn, const QString& done_text = QStringLiteral("✓ 已复制"));
+    QString CoverImagePath(const QString& dev_id) const;
+    void SaveDeviceCover(const QString& dev_id, const QImage& img);
     QString FormatDeviceId(const QString& raw) const;
     QString LookupAlias(const QString& dev_id) const;
     QString GenerateDeviceId() const;
@@ -109,6 +111,7 @@ private:
     QLabel* hero_banner_tag_ = nullptr;
     QLabel* hero_banner_lbl_ = nullptr;
     QPushButton* hero_banner_btn_ = nullptr;
+    QWidget* hero_backdrop_ = nullptr;
     QLabel* hero_center_status_lbl_ = nullptr;
     QPushButton* hero_primary_btn_ = nullptr;
     QPushButton* hero_viewonly_btn_ = nullptr;

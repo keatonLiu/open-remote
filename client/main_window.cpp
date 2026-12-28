@@ -11,8 +11,11 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QDateTime>
+#include <QDir>
+#include <QFile>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QInputDialog>
@@ -29,9 +32,12 @@
 #include <QPolygonF>
 #include <QPointer>
 #include <QRandomGenerator>
+#include <QRegularExpression>
+#include <QScreen>
 #include <QScrollArea>
 #include <QSettings>
 #include <QSizeGrip>
+#include <QStandardPaths>
 #include <QStyle>
 #include <QSysInfo>
 #include <QUuid>
@@ -324,17 +330,24 @@ private:
     bool hovered_ = false;
 };
 
-// Screenshot-matched Hero Preview Backdrop (atmospheric sunset dusk gradient + crisp vector monitor+waves icon)
+// Screenshot-matched Hero Preview Backdrop (shows cached remote desktop cover image with subtle scrim,
+// or warm atmospheric sunset-dusk gradient when no cover is cached yet)
 class HeroBackdropWidget : public QFrame {
 public:
     explicit HeroBackdropWidget(QWidget* parent = nullptr) : QFrame(parent) {
         setMinimumHeight(248);
     }
 
+    void SetCoverPixmap(const QPixmap& pm) {
+        cover_ = pm;
+        update();
+    }
+
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
 
         // Clean single-path clip: rounded top corners only, flush square bottom edge (no OddEvenFill cutout!)
         QPainterPath clip;
@@ -350,7 +363,18 @@ protected:
         clip.closeSubpath();
         p.setClipPath(clip);
 
-        // Warm sunset-dusk atmospheric backdrop matching the screenshot's aesthetic
+        if (!cover_.isNull()) {
+            // Aspect-fill (center crop) cached remote desktop cover image
+            QSize scaled = cover_.size().scaled(size(), Qt::KeepAspectRatioByExpanding);
+            int x = (width() - scaled.width()) / 2;
+            int y = (height() - scaled.height()) / 2;
+            p.drawPixmap(QRect(x, y, scaled.width(), scaled.height()), cover_);
+            // Soft dark scrim so white icon, status text, and blue CTA button stay sharp & legible
+            p.fillRect(rect(), QColor(14, 18, 26, 112));
+            return;
+        }
+
+        // Fallback: Warm sunset-dusk atmospheric backdrop matching the screenshot's aesthetic
         QLinearGradient sky(0, 0, width(), height());
         sky.setColorAt(0.0, QColor(88, 76, 66));
         sky.setColorAt(0.35, QColor(122, 86, 56));
@@ -379,6 +403,9 @@ protected:
         // Subtle scrim for crisp readability of white icon/text/CTA
         p.fillRect(rect(), QColor(18, 22, 30, 72));
     }
+
+private:
+    QPixmap cover_;
 };
 
 // Crisp white vector Monitor + Wi-Fi waves icon centered inside HeroBackdrop (exact match to screenshot)
@@ -617,6 +644,25 @@ QString MainWindow::FormatDeviceId(const QString& raw) const {
         return raw.mid(0, 3) + " " + raw.mid(3, 3) + " " + raw.mid(6, 3);
     }
     return raw;
+}
+
+QString MainWindow::CoverImagePath(const QString& dev_id) const {
+    QString dir_path = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/covers";
+    QDir().mkpath(dir_path);
+    QString safe_id = dev_id;
+    safe_id.replace(QRegularExpression("[^A-Za-z0-9_-]"), "_");
+    return dir_path + "/" + safe_id + ".jpg";
+}
+
+void MainWindow::SaveDeviceCover(const QString& dev_id, const QImage& img) {
+    if (dev_id.isEmpty() || img.isNull()) return;
+    QImage scaled = (img.width() > 960)
+        ? img.scaledToWidth(960, Qt::SmoothTransformation)
+        : img;
+    scaled.save(CoverImagePath(dev_id), "JPEG", 84);
+    if (selected_device_id_ == dev_id) {
+        RefreshSelectedDeviceHero();
+    }
 }
 
 void MainWindow::CopyWithFeedback(const QString& text, QPushButton* btn, const QString& done_text) {
@@ -926,6 +972,7 @@ void MainWindow::BuildUi() {
     hc_lay->setSpacing(0);
 
     auto* backdrop = new HeroBackdropWidget(hero_card);
+    hero_backdrop_ = backdrop;
     auto* bd_lay = new QVBoxLayout(backdrop);
     bd_lay->setAlignment(Qt::AlignCenter);
     bd_lay->setSpacing(12);
@@ -1430,6 +1477,16 @@ void MainWindow::RefreshSelectedDeviceHero() {
     bool is_self = (selected_device_id_ == kSelfDeviceKey);
     self_cred_panel_->setVisible(is_self);
 
+    // Load cached desktop cover image for the selected device into HeroBackdropWidget
+    if (auto* hb = dynamic_cast<HeroBackdropWidget*>(hero_backdrop_)) {
+        QPixmap pm;
+        QString cov_path = CoverImagePath(is_self ? QStringLiteral("self") : selected_device_id_);
+        if (QFile::exists(cov_path)) {
+            pm.load(cov_path);
+        }
+        hb->SetCoverPixmap(pm);
+    }
+
     if (is_self) {
         QString host_name = QSysInfo::machineHostName();
         hero_device_name_->setText(host_name);
@@ -1877,6 +1934,9 @@ void MainWindow::onConnectAck(const ConnectAckInfo& info) {
         pending_viewer_bitrate_, pending_viewer_fps_,
         auto_clip_chk_->isChecked(), view_only);
     video_window_->setAttribute(Qt::WA_DeleteOnClose);
+    connect(video_window_, &VideoWindow::coverCaptured, this, [this](const QString& tid, const QImage& snap) {
+        SaveDeviceCover(tid, snap);
+    });
     connect(video_window_, &VideoWindow::sessionClosed, this, [this](const QString& sid, const QString& tid) {
         signal_client_.SendDisconnect(sid, tid);
         video_window_ = nullptr;
