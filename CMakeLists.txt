@@ -77,6 +77,7 @@ if(WIN32 OR APPLE)
             engine/mac_h264_codec.mm
             engine/mac_input_injector.mm
         )
+        set_source_files_properties(engine/mac_capturer.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
         set_target_properties(UURemote PROPERTIES
             MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/macos/Info.plist.in"
             MACOSX_BUNDLE_BUNDLE_NAME "UURemote"
@@ -86,6 +87,8 @@ if(WIN32 OR APPLE)
         )
         target_link_libraries(UURemote PRIVATE
             Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network
+            "-framework Foundation"
+            "-framework ScreenCaptureKit"
             "-framework CoreFoundation"
             "-framework CoreGraphics"
             "-framework CoreMedia"

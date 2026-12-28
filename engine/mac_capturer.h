@@ -31,7 +31,8 @@ public:
     bool UsingDxgi() const { return false; }
 
 private:
-    uint32_t display_id_ = 0;
+    struct Impl;
+    Impl* impl_ = nullptr;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
 };

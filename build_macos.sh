@@ -40,7 +40,7 @@ fi
 cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -G "$GEN" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_PREFIX_PATH="$QT_PREFIX" \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
 
 cmake --build "$BUILD_DIR" --parallel
 
