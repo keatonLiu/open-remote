@@ -32,4 +32,17 @@ void RequestMacAccessibilityPermission() {
     }
 }
 
+void ResetMacStaleTccPermissions() {
+    // Clears stale ad-hoc CDHash TCC entries after reinstalling a newly built OpenRemote.app
+    NSTask* t1 = [[NSTask alloc] init];
+    t1.executableURL = [NSURL fileURLWithPath:@"/usr/bin/tccutil"];
+    t1.arguments = @[@"reset", @"ScreenCapture", @"com.openremote.client"];
+    @try { [t1 launchAndReturnError:nil]; [t1 waitUntilExit]; } @catch (NSException*) {}
+
+    NSTask* t2 = [[NSTask alloc] init];
+    t2.executableURL = [NSURL fileURLWithPath:@"/usr/bin/tccutil"];
+    t2.arguments = @[@"reset", @"Accessibility", @"com.openremote.client"];
+    @try { [t2 launchAndReturnError:nil]; [t2 waitUntilExit]; } @catch (NSException*) {}
+}
+
 } // namespace openremote

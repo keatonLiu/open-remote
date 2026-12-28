@@ -7,5 +7,6 @@ bool HasMacScreenRecordingPermission();
 bool HasMacAccessibilityPermission();
 void RequestMacScreenRecordingPermission();
 void RequestMacAccessibilityPermission();
+void ResetMacStaleTccPermissions();
 
 } // namespace openremote

@@ -418,8 +418,8 @@ void ShowMacPermissionOnboardingIfNeeded(QWidget* parent) {
     auto* dlg = new QDialog(parent);
     dlg->setWindowTitle(QStringLiteral("OpenRemote · macOS 首次权限引导"));
     dlg->setModal(true);
-    dlg->setFixedWidth(520);
-    dlg->setWindowFlags(Qt::Dialog | Qt::WindowTitleHint | Qt::CustomizeWindowHint);
+    dlg->setFixedWidth(540);
+    dlg->setWindowFlags(Qt::Dialog | Qt::WindowTitleHint | Qt::WindowCloseButtonHint);
     dlg->setStyleSheet("QDialog { background-color:#FFFFFF; }");
 
     auto* root = new QVBoxLayout(dlg);
@@ -482,13 +482,24 @@ void ShowMacPermissionOnboardingIfNeeded(QWidget* parent) {
         acc_badge,
         []() { RequestMacAccessibilityPermission(); });
 
-    auto* tip = new QLabel(QStringLiteral("提示：首次在系统设置中勾选「屏幕录制」后，macOS 需重启应用才会刷新授权状态，可点击下方「重启应用生效」。"), dlg);
+    auto* tip = new QLabel(QStringLiteral(
+        "若已在系统设置中勾选但仍显示「未授权」：\n"
+        "因为未公证的自编译更新会改变签名哈希，macOS 会保留旧版授权条目导致新包不生效。\n"
+        "请点击下方「清理旧授权缓存」，再重新勾选两项权限并点击「重启应用生效」。"), dlg);
     tip->setWordWrap(true);
     tip->setStyleSheet("background-color:#E6F2FF; color:#1D63DB; border-radius:8px; padding:10px 12px; font-size:12px;");
     root->addWidget(tip);
 
     auto* btn_row = new QHBoxLayout();
-    btn_row->setSpacing(10);
+    btn_row->setSpacing(8);
+
+    auto* reset_btn = new QPushButton(QStringLiteral("清理旧授权缓存"), dlg);
+    reset_btn->setProperty("class", "SecondaryBtn");
+    QObject::connect(reset_btn, &QPushButton::clicked, dlg, [reset_btn]() {
+        ResetMacStaleTccPermissions();
+        reset_btn->setText(QStringLiteral("✓ 已清理，请重新勾选"));
+    });
+    btn_row->addWidget(reset_btn);
 
     auto* restart_btn = new QPushButton(QStringLiteral("重启应用生效"), dlg);
     restart_btn->setProperty("class", "SecondaryBtn");
@@ -498,6 +509,11 @@ void ShowMacPermissionOnboardingIfNeeded(QWidget* parent) {
     });
     btn_row->addWidget(restart_btn);
     btn_row->addStretch(1);
+
+    auto* skip_btn = new QPushButton(QStringLiteral("直接进入"), dlg);
+    skip_btn->setProperty("class", "SecondaryBtn");
+    QObject::connect(skip_btn, &QPushButton::clicked, dlg, &QDialog::accept);
+    btn_row->addWidget(skip_btn);
 
     auto* done_btn = new QPushButton(QStringLiteral("等待两项权限开启..."), dlg);
     done_btn->setProperty("class", "PrimaryBtn");
