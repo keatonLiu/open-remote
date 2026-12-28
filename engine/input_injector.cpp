@@ -11,24 +11,17 @@ namespace openremote {
 
 namespace {
 
-void MapNormalizedToVirtualDesktop(uint16_t nx, uint16_t ny, const DisplayRect& target, LONG& out_dx, LONG& out_dy) {
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-
-    if (target.width > 0 && target.height > 0 && vw > 1 && vh > 1) {
-        double px = static_cast<double>(target.left) + (static_cast<double>(nx) / 65535.0) * static_cast<double>(target.width - 1);
-        double py = static_cast<double>(target.top)  + (static_cast<double>(ny) / 65535.0) * static_cast<double>(target.height - 1);
-        double vx_norm = (px - vx) / static_cast<double>(vw - 1);
-        double vy_norm = (py - vy) / static_cast<double>(vh - 1);
-        vx_norm = std::clamp(vx_norm, 0.0, 1.0);
-        vy_norm = std::clamp(vy_norm, 0.0, 1.0);
-        out_dx = static_cast<LONG>(vx_norm * 65535.0);
-        out_dy = static_cast<LONG>(vy_norm * 65535.0);
+void MapNormalizedToPixel(uint16_t nx, uint16_t ny, const DisplayRect& target, int& out_px, int& out_py) {
+    if (target.width > 0 && target.height > 0) {
+        out_px = target.left + static_cast<int>((static_cast<double>(nx) / 65535.0) * static_cast<double>(target.width - 1));
+        out_py = target.top  + static_cast<int>((static_cast<double>(ny) / 65535.0) * static_cast<double>(target.height - 1));
     } else {
-        out_dx = static_cast<LONG>(nx);
-        out_dy = static_cast<LONG>(ny);
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        out_px = vx + static_cast<int>((static_cast<double>(nx) / 65535.0) * static_cast<double>(vw - 1));
+        out_py = vy + static_cast<int>((static_cast<double>(ny) / 65535.0) * static_cast<double>(vh - 1));
     }
 }
 
@@ -39,29 +32,33 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
 
     switch (ev.event_type) {
     case INPUT_MOUSE_MOVE: {
-        inp.type = INPUT_MOUSE;
-        MapNormalizedToVirtualDesktop(ev.x, ev.y, target_display, inp.mi.dx, inp.mi.dy);
-        inp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        SendInput(1, &inp, sizeof(INPUT));
+        // SetCursorPos lands on the exact physical pixel across mixed-DPI multi-monitor setups!
+        int px = 0, py = 0;
+        MapNormalizedToPixel(ev.x, ev.y, target_display, px, py);
+        SetCursorPos(px, py);
         break;
     }
     case INPUT_MOUSE_DOWN: {
+        int px = 0, py = 0;
+        MapNormalizedToPixel(ev.x, ev.y, target_display, px, py);
+        SetCursorPos(px, py);
         inp.type = INPUT_MOUSE;
-        MapNormalizedToVirtualDesktop(ev.x, ev.y, target_display, inp.mi.dx, inp.mi.dy);
-        inp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        if (ev.button == 1) inp.mi.dwFlags |= MOUSEEVENTF_LEFTDOWN;
-        else if (ev.button == 2) inp.mi.dwFlags |= MOUSEEVENTF_RIGHTDOWN;
-        else if (ev.button == 3) inp.mi.dwFlags |= MOUSEEVENTF_MIDDLEDOWN;
+        if (ev.button == 1) inp.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        else if (ev.button == 2) inp.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+        else if (ev.button == 3) inp.mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN;
+        else return;
         SendInput(1, &inp, sizeof(INPUT));
         break;
     }
     case INPUT_MOUSE_UP: {
+        int px = 0, py = 0;
+        MapNormalizedToPixel(ev.x, ev.y, target_display, px, py);
+        SetCursorPos(px, py);
         inp.type = INPUT_MOUSE;
-        MapNormalizedToVirtualDesktop(ev.x, ev.y, target_display, inp.mi.dx, inp.mi.dy);
-        inp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        if (ev.button == 1) inp.mi.dwFlags |= MOUSEEVENTF_LEFTUP;
-        else if (ev.button == 2) inp.mi.dwFlags |= MOUSEEVENTF_RIGHTUP;
-        else if (ev.button == 3) inp.mi.dwFlags |= MOUSEEVENTF_MIDDLEUP;
+        if (ev.button == 1) inp.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        else if (ev.button == 2) inp.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+        else if (ev.button == 3) inp.mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
+        else return;
         SendInput(1, &inp, sizeof(INPUT));
         break;
     }

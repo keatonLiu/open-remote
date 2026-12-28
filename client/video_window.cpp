@@ -812,7 +812,13 @@ void VideoWindow::RebuildDisplayButtons(const DisplayListPayload& list) {
             btn->setProperty("class", css_class);
             btn->setCheckable(true);
             btn->setChecked(i == list.active_index);
-            connect(btn, &QPushButton::clicked, this, [this, idx = i]() {
+            connect(btn, &QPushButton::clicked, this, [this, idx = i, lay]() {
+                // Immediate visual highlight on click
+                for (int j = 0; j < lay->count(); ++j) {
+                    if (auto* b = qobject_cast<QPushButton*>(lay->itemAt(j)->widget())) {
+                        b->setChecked(j == static_cast<int>(idx));
+                    }
+                }
                 viewer_.SwitchDisplay(idx);
             });
             lay->addWidget(btn);

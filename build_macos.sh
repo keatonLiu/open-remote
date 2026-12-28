@@ -89,7 +89,16 @@ if [[ "$OSX_ARCHS" != *";"* ]]; then
     done
 fi
 
-/usr/bin/codesign --force --deep --sign - "$DIST_DIR/OpenRemote.app"
+SIGN_ID="${MACOS_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_ID" ]; then
+    if /usr/bin/security find-identity -v -p codesigning 2>/dev/null | grep -q '"OpenRemote Dev Sign"'; then
+        SIGN_ID="OpenRemote Dev Sign"
+    else
+        SIGN_ID="-"
+    fi
+fi
+echo "Signing OpenRemote.app with identity: $SIGN_ID"
+/usr/bin/codesign --force --deep --sign "$SIGN_ID" "$DIST_DIR/OpenRemote.app"
 /usr/bin/lipo -info "$DIST_DIR/OpenRemote.app/Contents/MacOS/OpenRemote"
 
 echo "=== [4/4] Creating OpenRemote-macOS-${PKG_ARCH}.dmg ==="
