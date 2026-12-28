@@ -7,12 +7,14 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <QBuffer>
 #include <QCoreApplication>
 #include <QProcess>
 #endif
 
 #ifdef __APPLE__
 #include "mac_permissions.h"
+#include "mac_wallpaper.h"
 #include <QDialog>
 #include <QProcess>
 #include <functional>
@@ -1294,7 +1296,8 @@ void MainWindow::BuildUi() {
     init_quality_combo_->addItem(QStringLiteral("高清 8Mbps"), 8000);
     init_quality_combo_->addItem(QStringLiteral("超清 16Mbps"), 16000);
     init_quality_combo_->addItem(QStringLiteral("蓝光 30Mbps"), 30000);
-    init_quality_combo_->setCurrentIndex(1);
+    init_quality_combo_->setCurrentIndex(3); // 默认蓝光 30Mbps
+    connect(init_quality_combo_, &QComboBox::currentIndexChanged, this, [this](int) { SaveSettings(); });
     opt_row->addWidget(init_quality_combo_);
 
     init_fps_combo_ = new QComboBox(conn_card);
@@ -1302,6 +1305,7 @@ void MainWindow::BuildUi() {
     init_fps_combo_->addItem(QStringLiteral("60 FPS"), 60);
     init_fps_combo_->addItem(QStringLiteral("90 FPS"), 90);
     init_fps_combo_->setCurrentIndex(1);
+    connect(init_fps_combo_, &QComboBox::currentIndexChanged, this, [this](int) { SaveSettings(); });
     opt_row->addWidget(init_fps_combo_);
 
     fav_after_connect_chk_ = new QCheckBox(QStringLiteral("连接时加入收藏设备"), conn_card);
@@ -1413,9 +1417,9 @@ void MainWindow::BuildUi() {
     form->addRow(QStringLiteral("Relay 中继 UDP 端口:"), relay_port_spin_);
 
     max_res_combo_ = new QComboBox(set_card);
-    max_res_combo_->addItem(QStringLiteral("1920 x 1080 (推荐低延迟)"), 1080);
+    max_res_combo_->addItem(QStringLiteral("原始 / 4K Retina (推荐蓝光)"), 0);
     max_res_combo_->addItem(QStringLiteral("2560 x 1440 (2K)"), 1440);
-    max_res_combo_->addItem(QStringLiteral("原始桌面分辨率"), 0);
+    max_res_combo_->addItem(QStringLiteral("1920 x 1080 (1080P)"), 1080);
     form->addRow(QStringLiteral("被控端最大编码分辨率:"), max_res_combo_);
 
     fec_chk_ = new QCheckBox(QStringLiteral("启用视频块级 FEC 前向纠错"), set_card);
@@ -1617,6 +1621,18 @@ void MainWindow::LoadSettings() {
     auto_clip_chk_->setChecked(s.value("auto_clipboard", true).toBool());
     default_privacy_chk_->setChecked(s.value("default_privacy", false).toBool());
 
+    int saved_kbps = s.value("init_bitrate_kbps", 30000).toInt();
+    int qi = init_quality_combo_->findData(saved_kbps);
+    init_quality_combo_->setCurrentIndex(qi >= 0 ? qi : 3); // 默认蓝光 4K (30M)
+
+    int saved_fps = s.value("init_fps", 60).toInt();
+    int fi = init_fps_combo_->findData(saved_fps);
+    init_fps_combo_->setCurrentIndex(fi >= 0 ? fi : 1);
+
+    int saved_max_h = s.value("max_res_height", 0).toInt();
+    int ri = max_res_combo_->findData(saved_max_h);
+    max_res_combo_->setCurrentIndex(ri >= 0 ? ri : 0);
+
     saved_devices_.clear();
     QByteArray json_bytes = s.value("saved_devices_json").toByteArray();
     if (!json_bytes.isEmpty()) {
@@ -1649,6 +1665,9 @@ void MainWindow::SaveSettings() {
     s.setValue("fec_enabled", fec_chk_->isChecked());
     s.setValue("auto_clipboard", auto_clip_chk_->isChecked());
     s.setValue("default_privacy", default_privacy_chk_->isChecked());
+    s.setValue("init_bitrate_kbps", init_quality_combo_->currentData().toInt());
+    s.setValue("init_fps", init_fps_combo_->currentData().toInt());
+    s.setValue("max_res_height", max_res_combo_->currentData().toInt());
     SaveDevicesStore();
 }
 
@@ -1992,6 +2011,19 @@ void MainWindow::onConnectAck(const ConnectAckInfo& info) {
     connect(video_window_, &VideoWindow::coverCaptured, this, [this](const QString& tid, const QImage& snap) {
         SaveDeviceCover(tid, snap);
     });
+    connect(video_window_, &VideoWindow::qualityChanged, this, [this](int bitrate_kbps, int fps) {
+        int qi = init_quality_combo_->findData(bitrate_kbps);
+        if (qi >= 0) {
+            QSignalBlocker b(init_quality_combo_);
+            init_quality_combo_->setCurrentIndex(qi);
+        }
+        int fi = init_fps_combo_->findData(fps);
+        if (fi >= 0) {
+            QSignalBlocker b(init_fps_combo_);
+            init_fps_combo_->setCurrentIndex(fi);
+        }
+        SaveSettings();
+    });
     connect(video_window_, &VideoWindow::sessionClosed, this, [this](const QString& sid, const QString& tid) {
         signal_client_.SendDisconnect(sid, tid);
         video_window_ = nullptr;
@@ -2036,10 +2068,45 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
     cfg.fec_enabled = fec_chk_->isChecked();
     cfg.allow_input = allow_input_chk_->isChecked();
     cfg.initial_privacy_screen = default_privacy_chk_->isChecked();
+    // Honor caller's quality preset (Blu-ray 4K / 2K / 1080P / 720P), capped by local max_res_combo_
+    uint32_t req_w = 3840, req_h = 2160;
+    if (cfg.target_bitrate_kbps <= 4500) { req_w = 1280; req_h = 720; }
+    else if (cfg.target_bitrate_kbps <= 9000) { req_w = 1920; req_h = 1080; }
+    else if (cfg.target_bitrate_kbps <= 18000) { req_w = 2560; req_h = 1440; }
+
     int max_h = max_res_combo_->currentData().toInt();
-    if (max_h == 1080) { cfg.max_width = 1920; cfg.max_height = 1080; }
-    else if (max_h == 1440) { cfg.max_width = 2560; cfg.max_height = 1440; }
-    else { cfg.max_width = 0; cfg.max_height = 0; }
+    if (max_h == 1080) {
+        cfg.max_width = std::min<uint32_t>(req_w, 1920);
+        cfg.max_height = std::min<uint32_t>(req_h, 1080);
+    } else if (max_h == 1440) {
+        cfg.max_width = std::min<uint32_t>(req_w, 2560);
+        cfg.max_height = std::min<uint32_t>(req_h, 1440);
+    } else {
+        cfg.max_width = req_w;
+        cfg.max_height = req_h;
+    }
+
+    // Extract actual OS desktop wallpaper (not open windows!) to send as cover image
+#ifdef __APPLE__
+    cfg.wallpaper_jpeg = CaptureMacDesktopWallpaperJpeg(960, 540);
+#elif defined(_WIN32)
+    {
+        wchar_t wp_path[MAX_PATH] = {};
+        if (SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, wp_path, 0) && wp_path[0]) {
+            QImage wp(QString::fromWCharArray(wp_path));
+            if (!wp.isNull()) {
+                QImage scaled = wp.scaled(960, 540, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                QByteArray ba;
+                QBuffer buf(&ba);
+                buf.open(QIODevice::WriteOnly);
+                if (scaled.save(&buf, "JPEG", 78) && !ba.isEmpty() && ba.size() <= 220 * 1024) {
+                    cfg.wallpaper_jpeg.assign(reinterpret_cast<const uint8_t*>(ba.constData()),
+                                              reinterpret_cast<const uint8_t*>(ba.constData()) + ba.size());
+                }
+            }
+        }
+    }
+#endif
 
     active_host_session_id_ = info.session_id;
     active_host_peer_id_ = info.peer_id;

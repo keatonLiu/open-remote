@@ -27,6 +27,7 @@ struct HostSessionConfig {
     bool fec_enabled = true;
     bool allow_input = true;
     bool initial_privacy_screen = false;
+    std::vector<uint8_t> wallpaper_jpeg;
 };
 
 struct HostRuntimeStats {
@@ -67,6 +68,7 @@ private:
     void SendDisplayList();
     void SendPrivacyState();
     void SendStreamMeta();
+    void SendWallpaperIfPending();
     void PollAndSendCursorShape(bool force = false);
     void SendEncodedFrame(uint32_t frame_id, const std::vector<uint8_t>& annexb,
                           bool is_keyframe, uint32_t width, uint32_t height,
@@ -99,6 +101,8 @@ private:
     std::atomic<bool> pending_qos_update_{false};
     std::mutex qos_mtx_;
     QosConfigPayload pending_qos_{};
+    std::vector<uint8_t> wallpaper_jpeg_;
+    bool wallpaper_sent_ = false;
     std::atomic<uint32_t> target_fps_{60};
     std::atomic<uint32_t> target_bitrate_kbps_{8000};
     std::atomic<uint32_t> max_width_{1920};

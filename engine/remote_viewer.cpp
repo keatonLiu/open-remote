@@ -28,7 +28,8 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
                          DisplayListCallback on_displays,
                          PrivacyStateCallback on_privacy,
                          CursorShapeCallback on_cursor,
-                         StreamMetaCallback on_meta) {
+                         StreamMetaCallback on_meta,
+                         WallpaperCallback on_wallpaper) {
     Stop();
     if (!transport) return false;
 
@@ -39,6 +40,16 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
     on_privacy_ = std::move(on_privacy);
     on_cursor_ = std::move(on_cursor);
     on_meta_ = std::move(on_meta);
+    on_wallpaper_ = std::move(on_wallpaper);
+
+    {
+        std::lock_guard<std::mutex> lk(wp_mtx_);
+        wp_total_size_ = 0;
+        wp_chunk_count_ = 0;
+        wp_received_ = 0;
+        wp_chunks_.clear();
+        wp_mask_.clear();
+    }
 
     if (!decoder_.Initialize(1920, 1080)) {
         return false;
@@ -264,6 +275,44 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
             StreamMetaPayload sm{};
             std::memcpy(&sm, payload, sizeof(sm));
             on_meta_(sm);
+        }
+        return;
+    }
+    if (hdr.type == PKT_WALLPAPER_CHUNK && len >= sizeof(WallpaperChunkHeader)) {
+        WallpaperChunkHeader wh{};
+        std::memcpy(&wh, payload, sizeof(wh));
+        if (wh.chunk_count == 0 || wh.chunk_idx >= wh.chunk_count || wh.total_size == 0 || wh.total_size > 512 * 1024) {
+            return;
+        }
+        std::vector<uint8_t> complete_jpeg;
+        {
+            std::lock_guard<std::mutex> lk(wp_mtx_);
+            if (wp_total_size_ != wh.total_size || wp_chunk_count_ != wh.chunk_count) {
+                wp_total_size_ = wh.total_size;
+                wp_chunk_count_ = wh.chunk_count;
+                wp_received_ = 0;
+                wp_chunks_.assign(wh.chunk_count, {});
+                wp_mask_.assign(wh.chunk_count, false);
+            }
+            if (!wp_mask_[wh.chunk_idx]) {
+                const uint8_t* chunk = payload + sizeof(WallpaperChunkHeader);
+                size_t clen = len - sizeof(WallpaperChunkHeader);
+                wp_chunks_[wh.chunk_idx].assign(chunk, chunk + clen);
+                wp_mask_[wh.chunk_idx] = true;
+                wp_received_++;
+            }
+            if (wp_received_ == wp_chunk_count_) {
+                complete_jpeg.reserve(wp_total_size_);
+                for (const auto& c : wp_chunks_) {
+                    complete_jpeg.insert(complete_jpeg.end(), c.begin(), c.end());
+                }
+                wp_chunks_.clear();
+                wp_mask_.clear();
+            }
+        }
+        if (!complete_jpeg.empty() && on_wallpaper_) {
+            Logf("Viewer", "Received remote desktop wallpaper JPEG (%zu bytes)", complete_jpeg.size());
+            on_wallpaper_(complete_jpeg);
         }
         return;
     }

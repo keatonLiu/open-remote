@@ -117,6 +117,7 @@ if(WIN32 OR APPLE)
             engine/mac_input_injector.mm
             engine/mac_permissions.mm
             engine/mac_virtual_display.mm
+            engine/mac_wallpaper.mm
             engine/privacy_screen_mac.mm
         )
         set_source_files_properties(
@@ -124,6 +125,7 @@ if(WIN32 OR APPLE)
             engine/mac_cursor.mm
             engine/mac_permissions.mm
             engine/mac_virtual_display.mm
+            engine/mac_wallpaper.mm
             engine/privacy_screen_mac.mm
             PROPERTIES COMPILE_FLAGS "-fobjc-arc")
         set_target_properties(OpenRemote PROPERTIES

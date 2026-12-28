@@ -39,6 +39,7 @@ public:
     using PrivacyStateCallback = std::function<void(bool enabled, bool supported)>;
     using CursorShapeCallback = std::function<void(const CursorShapePayload& cursor)>;
     using StreamMetaCallback = std::function<void(const StreamMetaPayload& meta)>;
+    using WallpaperCallback = std::function<void(const std::vector<uint8_t>& jpeg_bytes)>;
 
     RemoteViewer();
     ~RemoteViewer();
@@ -49,7 +50,8 @@ public:
                DisplayListCallback on_displays = nullptr,
                PrivacyStateCallback on_privacy = nullptr,
                CursorShapeCallback on_cursor = nullptr,
-               StreamMetaCallback on_meta = nullptr);
+               StreamMetaCallback on_meta = nullptr,
+               WallpaperCallback on_wallpaper = nullptr);
     void Stop();
     bool IsRunning() const { return running_.load(); }
 
@@ -92,6 +94,14 @@ private:
     PrivacyStateCallback on_privacy_;
     CursorShapeCallback on_cursor_;
     StreamMetaCallback on_meta_;
+    WallpaperCallback on_wallpaper_;
+
+    std::mutex wp_mtx_;
+    uint32_t wp_total_size_ = 0;
+    uint16_t wp_chunk_count_ = 0;
+    uint16_t wp_received_ = 0;
+    std::vector<std::vector<uint8_t>> wp_chunks_;
+    std::vector<bool> wp_mask_;
 
     std::atomic<bool> running_{false};
     std::atomic<uint32_t> pkt_seq_{1};

@@ -761,17 +761,6 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
         transport, peer,
         [this](const uint8_t* bgra, uint32_t w, uint32_t h) {
             if (canvas_) canvas_->UpdateFrameFromRaw(bgra, w, h);
-            int cnt = ++decoded_frame_counter_;
-            // Capture cover image once stream stabilizes (~12th frame) for the device Hero card
-            if (!cover_emitted_ && cnt == 12 && canvas_) {
-                cover_emitted_ = true;
-                QImage snap = canvas_->SnapshotFrame();
-                if (!snap.isNull()) {
-                    QMetaObject::invokeMethod(this, [this, snap]() {
-                        emit coverCaptured(target_id_, snap);
-                    }, Qt::QueuedConnection);
-                }
-            }
         },
         [this](const std::string& utf8_text) {
             QString qtext = QString::fromUtf8(utf8_text.data(), static_cast<qsizetype>(utf8_text.size()));
@@ -806,6 +795,14 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
                 stream_meta_ = sm;
                 has_stream_meta_ = true;
             }, Qt::QueuedConnection);
+        },
+        [this](const std::vector<uint8_t>& jpeg_bytes) {
+            QImage wp;
+            if (wp.loadFromData(jpeg_bytes.data(), static_cast<int>(jpeg_bytes.size()), "JPEG") && !wp.isNull()) {
+                QMetaObject::invokeMethod(this, [this, wp]() {
+                    emit coverCaptured(target_id_, wp);
+                }, Qt::QueuedConnection);
+            }
         });
 
     stats_timer_.setInterval(500);
@@ -1032,10 +1029,10 @@ void VideoWindow::BuildControlCenterPanel() {
     bitrate_group_->setExclusive(true);
     struct BrOpt { const char* name; int kbps; int max_w; int max_h; };
     BrOpt br_opts[] = {
-        {"流畅 720P",  4000,  1280, 720},
-        {"高清 1080P", 8000,  1920, 1080},
-        {"超清 2K",    16000, 2560, 1440},
-        {"蓝光 4K",    30000, 3840, 2160},
+        {"流畅 4M",  4000,  1280, 720},
+        {"高清 8M",  8000,  1920, 1080},
+        {"超清 16M", 16000, 2560, 1440},
+        {"蓝光 30M", 30000, 3840, 2160},
     };
     for (const auto& o : br_opts) {
         auto* b = new QPushButton(QString::fromUtf8(o.name), cc_panel_);
@@ -1324,12 +1321,6 @@ void VideoWindow::closeEvent(QCloseEvent* event) {
 #ifdef _WIN32
     UninstallWinKeyboardHook(this);
 #endif
-    if (canvas_) {
-        QImage snap = canvas_->SnapshotFrame();
-        if (!snap.isNull()) {
-            emit coverCaptured(target_id_, snap);
-        }
-    }
     stats_timer_.stop();
     viewer_.Stop();
     emit sessionClosed(session_id_, target_id_);
@@ -1391,6 +1382,7 @@ void VideoWindow::onApplyQuality(int bitrate_kbps, int fps) {
     }
     cfg.fec_enabled = 1;
     viewer_.SendQosConfig(cfg);
+    emit qualityChanged(cur_bitrate_kbps_, cur_fps_);
 }
 
 void VideoWindow::onToggleFullscreen() {

@@ -136,7 +136,7 @@ public:
                 const QString& target_alias,
                 const QString& local_pub_ip,
                 UdpP2PTransport* transport, const PeerCandidates& peer,
-                int init_bitrate_kbps = 8000, int init_fps = 60,
+                int init_bitrate_kbps = 30000, int init_fps = 60,
                 bool auto_clipboard = true,
                 bool view_only = false,
                 QWidget* parent = nullptr);
@@ -148,6 +148,7 @@ public:
 signals:
     void sessionClosed(const QString& session_id, const QString& target_id);
     void coverCaptured(const QString& target_id, const QImage& cover_img);
+    void qualityChanged(int bitrate_kbps, int fps);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -187,7 +188,7 @@ private:
     qint64 pending_switch_ms_ = 0;
     QElapsedTimer session_clock_;
 
-    int cur_bitrate_kbps_ = 8000;
+    int cur_bitrate_kbps_ = 30000;
     int cur_fps_ = 60;
     bool auto_clipboard_ = true;
     bool view_only_ = false;

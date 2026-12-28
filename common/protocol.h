@@ -38,6 +38,7 @@ enum PacketType : uint8_t {
     PKT_CURSOR_SHAPE    = 27, // Host -> Viewer: standard cursor shape / visibility for 0ms local hardware cursor
     PKT_STREAM_META     = 28, // Host -> Viewer: codec/capture/OS/version telemetry for network status popover
     PKT_VIRTUAL_DISPLAY = 29, // Viewer -> Host: create/remove macOS CGVirtualDisplay extended screen
+    PKT_WALLPAPER_CHUNK = 30, // Host -> Viewer: chunked JPEG of host desktop wallpaper for device cover card
 };
 
 enum StdCursorShape : uint8_t {
@@ -227,6 +228,12 @@ struct StreamMetaPayload {
     uint8_t reserved;
     char    host_os[40];
     char    host_version[20];
+};
+
+struct WallpaperChunkHeader {
+    uint32_t total_size;
+    uint16_t chunk_idx;
+    uint16_t chunk_count;
 };
 
 #pragma pack(pop)
