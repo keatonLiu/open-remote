@@ -74,6 +74,17 @@ jobs:
           QT_PREFIX="$(dirname "$(dirname "$(find "$HOME/Qt/6.8.3" -maxdepth 3 -name qmake -type f | head -n 1)")")"
           echo "QT_PREFIX=$QT_PREFIX" >> "$GITHUB_ENV"
           echo "Detected QT_PREFIX=$QT_PREFIX"
+          # macOS 26 SDK removed legacy AGL.framework; strip all AGL references from Qt6 CMake configs
+          python3 - "$QT_PREFIX" <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(sys.argv[1]) / "lib" / "cmake"
+          for f in root.rglob("*.cmake"):
+              txt = f.read_text(encoding="utf-8", errors="ignore")
+              new = re.sub(r";?-framework[; ]AGL", "", txt)
+              if new != txt:
+                  f.write_text(new, encoding="utf-8")
+                  print("Patched AGL out of:", f)
+          PY
 
       - name: Build macOS arm64 UURemote.app and package DMG
         env:

@@ -272,10 +272,18 @@ protected:
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
 
-        // Clip cleanly to top-rounded corners (outer 1px border belongs to parent HeroCard)
+        // Clean single-path clip: rounded top corners only, flush square bottom edge (no OddEvenFill cutout!)
         QPainterPath clip;
-        clip.addRoundedRect(QRectF(rect()), 11, 11);
-        clip.addRect(QRectF(0, height() - 14, width(), 14));
+        const qreal r = 11.0;
+        const qreal w = static_cast<qreal>(width());
+        const qreal h = static_cast<qreal>(height());
+        clip.moveTo(0.0, h);
+        clip.lineTo(0.0, r);
+        clip.arcTo(QRectF(0.0, 0.0, r * 2.0, r * 2.0), 180.0, -90.0);
+        clip.lineTo(w - r, 0.0);
+        clip.arcTo(QRectF(w - r * 2.0, 0.0, r * 2.0, r * 2.0), 90.0, -90.0);
+        clip.lineTo(w, h);
+        clip.closeSubpath();
         p.setClipPath(clip);
 
         // Warm sunset-dusk atmospheric backdrop matching the screenshot's aesthetic
@@ -723,7 +731,7 @@ void MainWindow::BuildUi() {
     // Bottom White Action Bar (观看模式 [只读] | 隐私屏 | 复制控制码 | 网络设置 | ⊞)
     auto* bar = new QWidget(hero_card);
     bar->setFixedHeight(54);
-    bar->setStyleSheet("background:#FFFFFF; border-top:1px solid #EEF1F6; border-bottom-left-radius:11px; border-bottom-right-radius:11px;");
+    bar->setStyleSheet("background:#FFFFFF; border:none; border-top:1px solid #EEF1F6; border-bottom-left-radius:11px; border-bottom-right-radius:11px;");
     auto* bar_lay = new QHBoxLayout(bar);
     bar_lay->setContentsMargins(16, 0, 12, 0);
     bar_lay->setSpacing(4);

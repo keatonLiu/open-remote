@@ -1,13 +1,18 @@
 #pragma once
 
+#include <algorithm>
+#include <QCheckBox>
+#include <QEasingCurve>
 #include <QIcon>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
+#include <QPointer>
 #include <QPolygonF>
 #include <QProxyStyle>
 #include <QString>
 #include <QStyleOption>
+#include <QVariantAnimation>
 
 namespace uuremote {
 
@@ -50,10 +55,38 @@ inline QIcon CreateAppIcon() {
     return icon;
 }
 
-// Custom QProxyStyle to draw crisp rounded checkboxes WITH a clean anti-aliased white checkmark
+// Custom QProxyStyle to draw crisp rounded checkboxes WITH a smooth animated white checkmark stroke
 class OpenRemoteStyle : public QProxyStyle {
 public:
     OpenRemoteStyle() : QProxyStyle("fusion") {}
+
+    void polish(QWidget* widget) override {
+        QProxyStyle::polish(widget);
+        if (auto* cb = qobject_cast<QCheckBox*>(widget)) {
+            if (!cb->property("_or_anim_hooked").toBool()) {
+                cb->setProperty("_or_anim_hooked", true);
+                cb->setProperty("_or_check_t", cb->isChecked() ? 1.0 : 0.0);
+                auto* anim = new QVariantAnimation(cb);
+                anim->setDuration(190);
+                anim->setEasingCurve(QEasingCurve::OutCubic);
+                QPointer<QCheckBox> safe_cb(cb);
+                QObject::connect(anim, &QVariantAnimation::valueChanged, cb, [safe_cb](const QVariant& val) {
+                    if (safe_cb) {
+                        safe_cb->setProperty("_or_check_t", val.toDouble());
+                        safe_cb->update();
+                    }
+                });
+                QObject::connect(cb, &QCheckBox::toggled, cb, [safe_cb, anim](bool checked) {
+                    if (!safe_cb) return;
+                    double cur = safe_cb->property("_or_check_t").toDouble();
+                    anim->stop();
+                    anim->setStartValue(cur);
+                    anim->setEndValue(checked ? 1.0 : 0.0);
+                    anim->start();
+                });
+            }
+        }
+    }
 
     void drawPrimitive(PrimitiveElement elem, const QStyleOption* opt,
                        QPainter* p, const QWidget* widget = nullptr) const override {
@@ -66,24 +99,55 @@ public:
             const bool hovered = (opt->state & State_MouseOver);
             const bool enabled = (opt->state & State_Enabled);
 
-            if (checked) {
-                QColor fill = enabled ? QColor(43, 117, 243) : QColor(147, 197, 253);
-                p->setPen(Qt::NoPen);
-                p->setBrush(fill);
-                p->drawRoundedRect(box, 4.0, 4.0);
+            double t = checked ? 1.0 : 0.0;
+            if (widget && widget->property("_or_anim_hooked").toBool()) {
+                t = widget->property("_or_check_t").toDouble();
+            }
+            t = std::max(0.0, std::min(1.0, t));
 
-                // Crisp white checkmark
-                QPen tickPen(Qt::white, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-                p->setPen(tickPen);
+            // 1. Background fill smoothly fades white -> blue (#2B75F3) over t in [0, 0.55]
+            double bg_t = std::min(1.0, t / 0.55);
+            QColor base_bg = enabled ? QColor(255, 255, 255) : QColor(243, 244, 246);
+            QColor target_bg = enabled ? QColor(43, 117, 243) : QColor(147, 197, 253);
+            QColor fill(
+                static_cast<int>(base_bg.red()   + (target_bg.red()   - base_bg.red())   * bg_t),
+                static_cast<int>(base_bg.green() + (target_bg.green() - base_bg.green()) * bg_t),
+                static_cast<int>(base_bg.blue()  + (target_bg.blue()  - base_bg.blue())  * bg_t));
+
+            QColor base_bd = hovered ? QColor(43, 117, 243) : QColor(197, 207, 224);
+            QColor border(
+                static_cast<int>(base_bd.red()   + (target_bg.red()   - base_bd.red())   * bg_t),
+                static_cast<int>(base_bd.green() + (target_bg.green() - base_bd.green()) * bg_t),
+                static_cast<int>(base_bd.blue()  + (target_bg.blue()  - base_bd.blue())  * bg_t));
+
+            p->setBrush(fill);
+            p->setPen(QPen(border, 1.3));
+            p->drawRoundedRect(box, 4.0, 4.0);
+
+            // 2. Animated checkmark stroke draws smoothly from left -> bottom -> top-right over t in [0.20, 1.0]
+            if (t > 0.20) {
+                double p_tick = (t - 0.20) / 0.80;
+                QPointF p0(box.left() + box.width() * 0.22, box.top() + box.height() * 0.52);
+                QPointF p1(box.left() + box.width() * 0.43, box.top() + box.height() * 0.73);
+                QPointF p2(box.left() + box.width() * 0.79, box.top() + box.height() * 0.28);
+
                 QPainterPath tick;
-                tick.moveTo(box.left() + box.width() * 0.22, box.top() + box.height() * 0.52);
-                tick.lineTo(box.left() + box.width() * 0.43, box.top() + box.height() * 0.73);
-                tick.lineTo(box.left() + box.width() * 0.79, box.top() + box.height() * 0.28);
+                tick.moveTo(p0);
+                const double split = 0.36;
+                if (p_tick <= split) {
+                    double k = p_tick / split;
+                    tick.lineTo(p0 + (p1 - p0) * k);
+                } else {
+                    tick.lineTo(p1);
+                    double k = (p_tick - split) / (1.0 - split);
+                    tick.lineTo(p1 + (p2 - p1) * k);
+                }
+
+                QPen tickPen(QColor(255, 255, 255, static_cast<int>(255 * std::min(1.0, p_tick * 1.6))),
+                             2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+                p->setPen(tickPen);
+                p->setBrush(Qt::NoBrush);
                 p->drawPath(tick);
-            } else {
-                p->setBrush(enabled ? QColor(255, 255, 255) : QColor(243, 244, 246));
-                p->setPen(QPen(hovered ? QColor(43, 117, 243) : QColor(197, 207, 224), 1.3));
-                p->drawRoundedRect(box, 4.0, 4.0);
             }
 
             p->restore();
