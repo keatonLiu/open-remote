@@ -38,35 +38,91 @@ void DxgiScreenCapturer::Shutdown() {
     height_ = 0;
 }
 
+std::vector<DisplayRect> DxgiScreenCapturer::EnumerateDisplays() const {
+    std::vector<DisplayRect> list;
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()))) && factory) {
+        for (UINT ai = 0; ; ++ai) {
+            Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+            if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+            for (UINT oi = 0; ; ++oi) {
+                Microsoft::WRL::ComPtr<IDXGIOutput> output;
+                if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_OUTPUT_DESC desc{};
+                if (SUCCEEDED(output->GetDesc(&desc)) && desc.AttachedToDesktop) {
+                    DisplayRect r{};
+                    r.left = desc.DesktopCoordinates.left;
+                    r.top = desc.DesktopCoordinates.top;
+                    r.width = static_cast<uint32_t>(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
+                    r.height = static_cast<uint32_t>(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
+                    r.is_primary = (r.left == 0 && r.top == 0);
+                    if (r.width > 0 && r.height > 0) {
+                        list.push_back(r);
+                    }
+                }
+            }
+        }
+    }
+    if (list.empty()) {
+        DisplayRect r{};
+        r.left = 0; r.top = 0;
+        r.width = static_cast<uint32_t>(GetSystemMetrics(SM_CXSCREEN));
+        r.height = static_cast<uint32_t>(GetSystemMetrics(SM_CYSCREEN));
+        r.is_primary = true;
+        if (r.width > 0 && r.height > 0) list.push_back(r);
+    }
+    return list;
+}
+
 bool DxgiScreenCapturer::InitDxgi(int output_index) {
     ReleaseDxgi();
+
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()))) || !factory) {
+        return false;
+    }
+
+    // Locate the global N-th attached desktop output across all adapters (supports multi-GPU / multi-monitor)
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> chosen_adapter;
+    Microsoft::WRL::ComPtr<IDXGIOutput> chosen_output;
+    int cur = 0;
+    for (UINT ai = 0; ; ++ai) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        for (UINT oi = 0; ; ++oi) {
+            Microsoft::WRL::ComPtr<IDXGIOutput> output;
+            if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_OUTPUT_DESC desc{};
+            if (SUCCEEDED(output->GetDesc(&desc)) && desc.AttachedToDesktop) {
+                if (cur == output_index || (!chosen_output && cur == 0)) {
+                    chosen_adapter = adapter;
+                    chosen_output = output;
+                    active_rect_.left = desc.DesktopCoordinates.left;
+                    active_rect_.top = desc.DesktopCoordinates.top;
+                    active_rect_.width = static_cast<uint32_t>(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
+                    active_rect_.height = static_cast<uint32_t>(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
+                    active_rect_.is_primary = (active_rect_.left == 0 && active_rect_.top == 0);
+                    if (cur == output_index) break;
+                }
+                ++cur;
+            }
+        }
+        if (chosen_output && cur == output_index) break;
+    }
+
+    if (!chosen_adapter || !chosen_output) return false;
 
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL obtained{};
     HRESULT hr = D3D11CreateDevice(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        chosen_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         levels, 2, D3D11_SDK_VERSION,
         &device_, &obtained, &context_);
     if (FAILED(hr)) return false;
 
-    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
-    hr = device_.As(&dxgi_dev);
-    if (FAILED(hr)) return false;
-
-    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-    hr = dxgi_dev->GetParent(__uuidof(IDXGIAdapter), reinterpret_cast<void**>(adapter.GetAddressOf()));
-    if (FAILED(hr)) return false;
-
-    Microsoft::WRL::ComPtr<IDXGIOutput> output;
-    hr = adapter->EnumOutputs(static_cast<UINT>(output_index), &output);
-    if (FAILED(hr)) {
-        hr = adapter->EnumOutputs(0, &output);
-        if (FAILED(hr)) return false;
-    }
-
     Microsoft::WRL::ComPtr<IDXGIOutput1> output1;
-    hr = output.As(&output1);
+    hr = chosen_output.As(&output1);
     if (FAILED(hr)) return false;
 
     hr = output1->DuplicateOutput(device_.Get(), &duplication_);
@@ -90,6 +146,7 @@ bool DxgiScreenCapturer::InitDxgi(int output_index) {
     hr = device_->CreateTexture2D(&td, nullptr, &staging_tex_);
     if (FAILED(hr)) return false;
 
+    output_index_ = output_index;
     dxgi_ready_ = true;
     return true;
 }
@@ -99,15 +156,31 @@ bool DxgiScreenCapturer::Initialize(int output_index) {
     if (InitDxgi(output_index)) {
         return true;
     }
-    // Fallback metrics from primary screen for GDI
+    auto list = EnumerateDisplays();
+    if (!list.empty()) {
+        size_t idx = (output_index >= 0 && static_cast<size_t>(output_index) < list.size()) ? static_cast<size_t>(output_index) : 0;
+        active_rect_ = list[idx];
+        width_ = active_rect_.width;
+        height_ = active_rect_.height;
+        output_index_ = static_cast<int>(idx);
+        return true;
+    }
     width_ = static_cast<uint32_t>(GetSystemMetrics(SM_CXSCREEN));
     height_ = static_cast<uint32_t>(GetSystemMetrics(SM_CYSCREEN));
+    active_rect_ = {0, 0, width_, height_, true};
     return (width_ > 0 && height_ > 0);
 }
 
+bool DxgiScreenCapturer::SwitchOutput(int output_index) {
+    last_bgra_.clear();
+    return Initialize(output_index);
+}
+
 bool DxgiScreenCapturer::CaptureGdi(CapturedFrame& out_frame) {
-    int w = GetSystemMetrics(SM_CXSCREEN);
-    int h = GetSystemMetrics(SM_CYSCREEN);
+    int left = active_rect_.left;
+    int top = active_rect_.top;
+    int w = static_cast<int>(active_rect_.width > 0 ? active_rect_.width : GetSystemMetrics(SM_CXSCREEN));
+    int h = static_cast<int>(active_rect_.height > 0 ? active_rect_.height : GetSystemMetrics(SM_CYSCREEN));
     if (w <= 0 || h <= 0) return false;
 
     width_ = static_cast<uint32_t>(w);
@@ -117,12 +190,12 @@ bool DxgiScreenCapturer::CaptureGdi(CapturedFrame& out_frame) {
     HDC hMem = CreateCompatibleDC(hScreen);
     HBITMAP hBmp = CreateCompatibleBitmap(hScreen, w, h);
     HGDIOBJ oldObj = SelectObject(hMem, hBmp);
-    BitBlt(hMem, 0, 0, w, h, hScreen, 0, 0, SRCCOPY);
+    BitBlt(hMem, 0, 0, w, h, hScreen, left, top, SRCCOPY);
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h; // top-down
+    bmi.bmiHeader.biHeight = -h;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -147,7 +220,6 @@ bool DxgiScreenCapturer::CaptureGdi(CapturedFrame& out_frame) {
 
 bool DxgiScreenCapturer::Capture(CapturedFrame& out_frame, int timeout_ms, bool force_frame) {
     if (!dxgi_ready_) {
-        // Periodically try to re-acquire DXGI; otherwise use GDI fallback
         if (!InitDxgi(output_index_)) {
             return CaptureGdi(out_frame);
         }

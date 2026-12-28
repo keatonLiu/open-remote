@@ -64,7 +64,12 @@ int WinVkToMacKeyCode(uint32_t vk) {
     }
 }
 
-CGPoint NormalizedToMacPoint(uint16_t nx, uint16_t ny) {
+CGPoint NormalizedToMacPoint(uint16_t nx, uint16_t ny, const DisplayRect& target) {
+    if (target.width > 0 && target.height > 0) {
+        double px = static_cast<double>(target.left) + (static_cast<double>(nx) / 65535.0) * static_cast<double>(target.width);
+        double py = static_cast<double>(target.top)  + (static_cast<double>(ny) / 65535.0) * static_cast<double>(target.height);
+        return CGPointMake(px, py);
+    }
     CGRect bounds = CGDisplayBounds(CGMainDisplayID());
     double px = bounds.origin.x + (static_cast<double>(nx) / 65535.0) * bounds.size.width;
     double py = bounds.origin.y + (static_cast<double>(ny) / 65535.0) * bounds.size.height;
@@ -73,16 +78,16 @@ CGPoint NormalizedToMacPoint(uint16_t nx, uint16_t ny) {
 
 } // namespace
 
-void InputInjector::Inject(const InputEventPayload& ev) {
+void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& target_display) {
     switch (ev.event_type) {
     case INPUT_MOUSE_MOVE: {
-        CGPoint pt = NormalizedToMacPoint(ev.x, ev.y);
+        CGPoint pt = NormalizedToMacPoint(ev.x, ev.y, target_display);
         CGEventRef e = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
         if (e) { CGEventPost(kCGHIDEventTap, e); CFRelease(e); }
         break;
     }
     case INPUT_MOUSE_DOWN: {
-        CGPoint pt = NormalizedToMacPoint(ev.x, ev.y);
+        CGPoint pt = NormalizedToMacPoint(ev.x, ev.y, target_display);
         CGEventType type = kCGEventLeftMouseDown;
         CGMouseButton btn = kCGMouseButtonLeft;
         if (ev.button == 2) { type = kCGEventRightMouseDown; btn = kCGMouseButtonRight; }
@@ -92,7 +97,7 @@ void InputInjector::Inject(const InputEventPayload& ev) {
         break;
     }
     case INPUT_MOUSE_UP: {
-        CGPoint pt = NormalizedToMacPoint(ev.x, ev.y);
+        CGPoint pt = NormalizedToMacPoint(ev.x, ev.y, target_display);
         CGEventType type = kCGEventLeftMouseUp;
         CGMouseButton btn = kCGMouseButtonLeft;
         if (ev.button == 2) { type = kCGEventRightMouseUp; btn = kCGMouseButtonRight; }

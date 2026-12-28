@@ -48,6 +48,7 @@ if(WIN32 OR APPLE)
             engine/dxgi_capturer.cpp
             engine/mf_h264_codec.cpp
             engine/input_injector.cpp
+            engine/privacy_screen_win.cpp
         )
         target_compile_definitions(UURemote PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(UURemote PRIVATE
@@ -62,6 +63,7 @@ if(WIN32 OR APPLE)
             engine/dxgi_capturer.cpp
             engine/mf_h264_codec.cpp
             engine/input_injector.cpp
+            engine/privacy_screen_win.cpp
             engine/remote_host.cpp
             engine/remote_viewer.cpp
         )
@@ -76,8 +78,9 @@ if(WIN32 OR APPLE)
             engine/mac_capturer.mm
             engine/mac_h264_codec.mm
             engine/mac_input_injector.mm
+            engine/privacy_screen_mac.mm
         )
-        set_source_files_properties(engine/mac_capturer.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+        set_source_files_properties(engine/mac_capturer.mm engine/privacy_screen_mac.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
         set_target_properties(UURemote PROPERTIES
             MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/macos/Info.plist.in"
             MACOSX_BUNDLE_BUNDLE_NAME "UURemote"
@@ -87,6 +90,7 @@ if(WIN32 OR APPLE)
         )
         target_link_libraries(UURemote PRIVATE
             Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network
+            "-framework AppKit"
             "-framework Foundation"
             "-framework ScreenCaptureKit"
             "-framework CoreFoundation"

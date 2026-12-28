@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "privacy_screen.h"
+
 namespace uuremote {
 
 struct CapturedFrame {
@@ -17,7 +19,7 @@ struct CapturedFrame {
     std::vector<uint8_t> bgra;
 };
 
-// Low-latency Windows screen capturer:
+// Low-latency Windows multi-display screen capturer:
 //   Primary  : D3D11 + DXGI Desktop Duplication (IDXGIOutputDuplication)
 //   Fallback : GDI BitBlt (automatically used if DXGI session is lost or unavailable)
 class DxgiScreenCapturer {
@@ -26,13 +28,14 @@ public:
     ~DxgiScreenCapturer();
 
     bool Initialize(int output_index = 0);
+    bool SwitchOutput(int output_index);
     void Shutdown();
 
-    // Captures a frame into out_frame. Returns true if a frame is available.
-    // If timeout_ms expires with no screen update, returns true with out_frame.changed = false
-    // (or repeats last frame if force_frame = true).
     bool Capture(CapturedFrame& out_frame, int timeout_ms = 16, bool force_frame = false);
 
+    std::vector<DisplayRect> EnumerateDisplays() const;
+    DisplayRect ActiveDisplayRect() const { return active_rect_; }
+    int ActiveOutputIndex() const { return output_index_; }
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     bool UsingDxgi() const { return dxgi_ready_; }
@@ -50,6 +53,7 @@ private:
     int output_index_ = 0;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    DisplayRect active_rect_{};
     bool dxgi_ready_ = false;
     std::vector<uint8_t> last_bgra_;
 };

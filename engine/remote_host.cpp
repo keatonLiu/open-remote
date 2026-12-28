@@ -24,6 +24,44 @@ RemoteHost::~RemoteHost() {
     Stop();
 }
 
+bool RemoteHost::ReinitEncoderForCurrentDisplay() {
+    uint32_t enc_w = capturer_.Width();
+    uint32_t enc_h = capturer_.Height();
+    if (enc_w == 0 || enc_h == 0) return false;
+
+    uint32_t mw = max_width_.load();
+    uint32_t mh = max_height_.load();
+    if (mw > 0 && enc_w > mw) {
+        enc_h = static_cast<uint32_t>((static_cast<uint64_t>(enc_h) * mw) / enc_w);
+        enc_w = mw;
+    }
+    if (mh > 0 && enc_h > mh) {
+        enc_w = static_cast<uint32_t>((static_cast<uint64_t>(enc_w) * mh) / enc_h);
+        enc_h = mh;
+    }
+    enc_w &= ~1u;
+    enc_h &= ~1u;
+
+    if (!encoder_.Initialize(enc_w, enc_h, target_fps_.load(), target_bitrate_kbps_.load())) {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(rect_mtx_);
+        active_rect_ = capturer_.ActiveDisplayRect();
+    }
+    {
+        std::lock_guard<std::mutex> lk(stats_mtx_);
+        stats_.width = encoder_.Width();
+        stats_.height = encoder_.Height();
+        stats_.active_display = capturer_.ActiveOutputIndex();
+        stats_.display_count = static_cast<int>(capturer_.EnumerateDisplays().size());
+        stats_.encoder_name = encoder_.EncoderName();
+    }
+    force_idr_.store(true);
+    return true;
+}
+
 bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, const HostSessionConfig& cfg, ClipboardCallback on_clipboard) {
     Stop();
     if (!transport) return false;
@@ -37,36 +75,22 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
     fec_enabled_.store(cfg.fec_enabled);
     allow_input_.store(cfg.allow_input);
     force_idr_.store(true);
+    pending_display_switch_.store(-1);
+    pending_privacy_cmd_.store(cfg.initial_privacy_screen ? 1 : -1);
 
     if (!capturer_.Initialize(0)) {
-        return false;
-    }
-
-    uint32_t enc_w = capturer_.Width();
-    uint32_t enc_h = capturer_.Height();
-    if (max_width_.load() > 0 && enc_w > max_width_.load()) {
-        enc_h = static_cast<uint32_t>((static_cast<uint64_t>(enc_h) * max_width_.load()) / enc_w);
-        enc_w = max_width_.load();
-    }
-    if (max_height_.load() > 0 && enc_h > max_height_.load()) {
-        enc_w = static_cast<uint32_t>((static_cast<uint64_t>(enc_w) * max_height_.load()) / enc_h);
-        enc_h = max_height_.load();
-    }
-    enc_w &= ~1u;
-    enc_h &= ~1u;
-
-    if (!encoder_.Initialize(enc_w, enc_h, target_fps_.load(), target_bitrate_kbps_.load())) {
-        capturer_.Shutdown();
         return false;
     }
 
     {
         std::lock_guard<std::mutex> lk(stats_mtx_);
         stats_ = HostRuntimeStats{};
-        stats_.width = encoder_.Width();
-        stats_.height = encoder_.Height();
-        stats_.encoder_name = encoder_.EncoderName();
         nack_rtx_sent_ = 0;
+    }
+
+    if (!ReinitEncoderForCurrentDisplay()) {
+        capturer_.Shutdown();
+        return false;
     }
 
     if (!transport_->StartSession(ROLE_HOST, peer,
@@ -88,6 +112,8 @@ void RemoteHost::Stop() {
     if (stream_thread_.joinable()) {
         stream_thread_.join();
     }
+    // Always restore physical monitor on disconnect
+    privacy_screen_.SetEnabled(false);
     if (transport_) {
         transport_->StopSession();
         transport_ = nullptr;
@@ -98,10 +124,43 @@ void RemoteHost::Stop() {
     sent_cache_.clear();
 }
 
+void RemoteHost::SetPrivacyScreen(bool enable) {
+    if (running_.load()) {
+        pending_privacy_cmd_.store(enable ? 1 : 0);
+    } else {
+        privacy_screen_.SetEnabled(enable);
+    }
+}
+
 void RemoteHost::SendClipboard(const std::string& utf8_text) {
     if (!running_.load() || !transport_ || utf8_text.empty()) return;
     uint16_t len = static_cast<uint16_t>(std::min<size_t>(utf8_text.size(), kMaxUdpPayload));
     transport_->SendAppPacket(PKT_CLIPBOARD, FLAG_NONE, utf8_text.data(), len, pkt_seq_.fetch_add(1));
+}
+
+void RemoteHost::SendDisplayList() {
+    if (!transport_) return;
+    auto list = capturer_.EnumerateDisplays();
+    DisplayListPayload pay{};
+    pay.count = static_cast<uint8_t>(std::min<size_t>(list.size(), kMaxDisplays));
+    pay.active_index = static_cast<uint8_t>(std::max(0, capturer_.ActiveOutputIndex()));
+    for (uint8_t i = 0; i < pay.count; ++i) {
+        pay.displays[i].index = i;
+        pay.displays[i].is_primary = list[i].is_primary ? 1 : 0;
+        pay.displays[i].width = static_cast<uint16_t>(list[i].width);
+        pay.displays[i].height = static_cast<uint16_t>(list[i].height);
+        pay.displays[i].left = static_cast<int16_t>(std::clamp<int32_t>(list[i].left, -32768, 32767));
+        pay.displays[i].top = static_cast<int16_t>(std::clamp<int32_t>(list[i].top, -32768, 32767));
+    }
+    transport_->SendAppPacket(PKT_DISPLAY_LIST, FLAG_NONE, &pay, sizeof(pay), pkt_seq_.fetch_add(1));
+}
+
+void RemoteHost::SendPrivacyState() {
+    if (!transport_) return;
+    PrivacyScreenPayload pay{};
+    pay.enable = privacy_screen_.IsEnabled() ? 1 : 0;
+    pay.supported = privacy_screen_.IsSupported() ? 1 : 0;
+    transport_->SendAppPacket(PKT_PRIVACY_STATE, FLAG_NONE, &pay, sizeof(pay), pkt_seq_.fetch_add(1));
 }
 
 void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len) {
@@ -110,16 +169,38 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
         if (allow_input_.load() && len >= sizeof(InputEventPayload)) {
             InputEventPayload ev{};
             std::memcpy(&ev, payload, sizeof(ev));
-            InputInjector::Inject(ev);
+            DisplayRect r{};
+            {
+                std::lock_guard<std::mutex> lk(rect_mtx_);
+                r = active_rect_;
+            }
+            InputInjector::Inject(ev, r);
         }
         break;
     }
     case PKT_REQUEST_IDR: {
         int64_t now = NowMs();
         int64_t prev = last_idr_req_ms_.load();
-        // Throttle IDR requests (min 400ms interval, inspired by WebRTC-KeyframeInterval)
         if (now - prev >= 400 && last_idr_req_ms_.compare_exchange_strong(prev, now)) {
             force_idr_.store(true);
+            SendDisplayList();
+            SendPrivacyState();
+        }
+        break;
+    }
+    case PKT_SWITCH_DISPLAY: {
+        if (len >= sizeof(SwitchDisplayPayload)) {
+            SwitchDisplayPayload sp{};
+            std::memcpy(&sp, payload, sizeof(sp));
+            pending_display_switch_.store(static_cast<int>(sp.display_index));
+        }
+        break;
+    }
+    case PKT_PRIVACY_SCREEN: {
+        if (len >= sizeof(PrivacyScreenPayload)) {
+            PrivacyScreenPayload pp{};
+            std::memcpy(&pp, payload, sizeof(pp));
+            pending_privacy_cmd_.store(pp.enable ? 1 : 0);
         }
         break;
     }
@@ -233,7 +314,6 @@ void RemoteHost::SendEncodedFrame(
         chunk_lens.push_back(clen);
     }
 
-    // Generate block XOR FEC parity packets (1 parity per kFecGroupSize data frags)
     if (fec_enabled_.load() && frag_count >= 2) {
         for (uint16_t start = 0; start < frag_count; start += kFecGroupSize) {
             uint16_t cnt = static_cast<uint16_t>(std::min<uint32_t>(kFecGroupSize, frag_count - start));
@@ -278,6 +358,7 @@ void RemoteHost::SendEncodedFrame(
 void RemoteHost::StreamLoop() {
     uint32_t frame_id = 1;
     int64_t stat_window_start = NowMs();
+    int64_t last_meta_sync_ms = 0;
     uint32_t stat_frames = 0;
     uint64_t stat_bytes = 0;
     double stat_encode_ms_sum = 0.0;
@@ -287,6 +368,27 @@ void RemoteHost::StreamLoop() {
     std::vector<uint8_t> encoded;
 
     while (running_.load()) {
+        // Handle pending Privacy Screen toggle on stream thread
+        int pcmd = pending_privacy_cmd_.exchange(-1);
+        if (pcmd >= 0) {
+            privacy_screen_.SetEnabled(pcmd == 1);
+#ifdef __APPLE__
+            // Refresh SCContentFilter on macOS so privacy overlay window is excluded
+            capturer_.SwitchOutput(capturer_.ActiveOutputIndex());
+#endif
+            SendPrivacyState();
+            force_idr_.store(true);
+        }
+
+        // Handle pending Multi-Display switch
+        int sw_disp = pending_display_switch_.exchange(-1);
+        if (sw_disp >= 0) {
+            if (capturer_.SwitchOutput(sw_disp)) {
+                ReinitEncoderForCurrentDisplay();
+                SendDisplayList();
+            }
+        }
+
         auto tr_stats = transport_->GetStats();
         if (tr_stats.mode == LinkMode::DISCONNECTED || tr_stats.mode == LinkMode::PUNCHING) {
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -294,12 +396,18 @@ void RemoteHost::StreamLoop() {
             continue;
         }
 
+        int64_t loop_start = NowMs();
+        if (loop_start - last_meta_sync_ms >= 3000) {
+            last_meta_sync_ms = loop_start;
+            SendDisplayList();
+            SendPrivacyState();
+        }
+
         uint32_t fps = target_fps_.load();
         int64_t frame_interval_ms = std::max<int64_t>(8, 1000 / std::max<uint32_t>(1, fps));
-        int64_t loop_start = NowMs();
 
         bool need_idr = force_idr_.exchange(false);
-        bool periodic_refresh = (loop_start - last_sent_ms >= 500); // Ensure at least 2fps refresh when desktop is idle
+        bool periodic_refresh = (loop_start - last_sent_ms >= 500);
         bool got_cap = capturer_.Capture(cap, static_cast<int>(frame_interval_ms), need_idr || periodic_refresh);
 
         if (got_cap && !cap.bgra.empty()) {
@@ -320,6 +428,7 @@ void RemoteHost::StreamLoop() {
             double dt = static_cast<double>(now - stat_window_start) / 1000.0;
             std::lock_guard<std::mutex> lk(stats_mtx_);
             stats_.transport = transport_->GetStats();
+            stats_.privacy_enabled = privacy_screen_.IsEnabled();
             stats_.encode_fps = stat_frames / dt;
             stats_.bitrate_mbps = (stat_bytes * 8.0) / (dt * 1000000.0);
             stats_.avg_encode_ms = stat_frames > 0 ? (stat_encode_ms_sum / stat_frames) : 0.0;
@@ -340,6 +449,7 @@ void RemoteHost::StreamLoop() {
 HostRuntimeStats RemoteHost::GetStats() const {
     std::lock_guard<std::mutex> lk(stats_mtx_);
     HostRuntimeStats s = stats_;
+    s.privacy_enabled = privacy_screen_.IsEnabled();
     if (transport_) s.transport = transport_->GetStats();
     return s;
 }

@@ -1,12 +1,15 @@
 #pragma once
 
+#include "privacy_screen.h"
 #include "protocol.h"
 
 namespace uuremote {
 
 class InputInjector {
 public:
-    static void Inject(const InputEventPayload& ev);
+    // Maps normalized [0..65535] mouse coordinates to target_display (if width/height > 0)
+    // or falls back to primary virtual desktop.
+    static void Inject(const InputEventPayload& ev, const DisplayRect& target_display = {});
 };
 
 } // namespace uuremote

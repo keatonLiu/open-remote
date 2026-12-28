@@ -2,11 +2,12 @@
 //  1) Dual-port STUN NAT probe against live uuremote_server
 //  2) Host + Viewer simultaneous P2P UDP hole punching
 //  3) Real DXGI screen capture -> Media Foundation H.264 encode -> UDP frag + XOR FEC -> H.264 decode
-//  4) Verify decoded frames arrive with P2P_LAN/P2P_WAN link established and low RTT.
+//  4) Multi-display list sync (PKT_DISPLAY_LIST) + Auto clipboard sync (PKT_CLIPBOARD)
 
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <string>
 #include <thread>
 
 #include "remote_host.h"
@@ -27,13 +28,11 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] BindLocal failed\n";
         return 1;
     }
-    std::cout << "[TEST] Bound host UDP=" << host_tr.LocalPort()
-              << " viewer UDP=" << viewer_tr.LocalPort() << "\n";
 
     auto hnat = host_tr.ProbeNat(server_ip, stun1, stun2, 1000);
     auto vnat = viewer_tr.ProbeNat(server_ip, stun1, stun2, 1000);
     if (!hnat.ok || !vnat.ok) {
-        std::cerr << "[FAIL] STUN probe failed (is uuremote_server running?)\n";
+        std::cerr << "[FAIL] STUN probe failed\n";
         return 2;
     }
     std::cout << "[PASS] STUN Host=" << hnat.public_ip << ":" << hnat.public_port1 << " (" << hnat.nat_type << ")"
@@ -42,27 +41,13 @@ int main(int argc, char** argv) {
     auto lans = UdpP2PTransport::EnumerateLanIPv4s();
     uint32_t token = 778899;
 
-    PeerCandidates host_sees_viewer;
-    host_sees_viewer.lan_ips = lans;
-    host_sees_viewer.lan_udp_port = viewer_tr.LocalPort();
-    host_sees_viewer.pub_ip = vnat.public_ip;
-    host_sees_viewer.pub_port = vnat.public_port1;
-    host_sees_viewer.nat_type = vnat.nat_type;
-    host_sees_viewer.relay_server_ip = server_ip;
-    host_sees_viewer.relay_server_port = relay;
-    host_sees_viewer.relay_token = token;
-
-    PeerCandidates viewer_sees_host;
-    viewer_sees_host.lan_ips = lans;
-    viewer_sees_host.lan_udp_port = host_tr.LocalPort();
-    viewer_sees_host.pub_ip = hnat.public_ip;
-    viewer_sees_host.pub_port = hnat.public_port1;
-    viewer_sees_host.nat_type = hnat.nat_type;
-    viewer_sees_host.relay_server_ip = server_ip;
-    viewer_sees_host.relay_server_port = relay;
-    viewer_sees_host.relay_token = token;
+    PeerCandidates host_sees_viewer{lans, viewer_tr.LocalPort(), vnat.public_ip, vnat.public_port1, vnat.nat_type, server_ip, relay, token};
+    PeerCandidates viewer_sees_host{lans, host_tr.LocalPort(), hnat.public_ip, hnat.public_port1, hnat.nat_type, server_ip, relay, token};
 
     std::atomic<int> decoded_frames{0};
+    std::atomic<int> display_count{0};
+    std::atomic<bool> clip_host_got{false};
+    std::atomic<bool> clip_viewer_got{false};
     std::atomic<uint32_t> dec_w{0}, dec_h{0};
 
     RemoteHost host;
@@ -72,9 +57,12 @@ int main(int argc, char** argv) {
     cfg.max_width = 1280;
     cfg.max_height = 720;
     cfg.fec_enabled = true;
-    cfg.allow_input = false; // don't move mouse during automated test
+    cfg.allow_input = false;
 
-    if (!host.Start(&host_tr, host_sees_viewer, cfg)) {
+    if (!host.Start(&host_tr, host_sees_viewer, cfg,
+            [&](const std::string& txt) {
+                if (txt == "CLIP_V2H_OK") clip_host_got.store(true);
+            })) {
         std::cerr << "[FAIL] RemoteHost::Start failed\n";
         return 3;
     }
@@ -85,37 +73,39 @@ int main(int argc, char** argv) {
                 decoded_frames.fetch_add(1);
                 dec_w.store(w);
                 dec_h.store(h);
+            },
+            [&](const std::string& txt) {
+                if (txt == "CLIP_H2V_OK") clip_viewer_got.store(true);
+            },
+            [&](const DisplayListPayload& dl) {
+                display_count.store(dl.count);
             })) {
         std::cerr << "[FAIL] RemoteViewer::Start failed\n";
         host.Stop();
         return 4;
     }
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    viewer.SendClipboard("CLIP_V2H_OK");
+    host.SendClipboard("CLIP_H2V_OK");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
 
-    auto hst = host.GetStats();
     auto vst = viewer.GetStats();
-    std::cout << "[RESULT] Host mode=" << static_cast<int>(hst.transport.mode)
-              << " remote=" << hst.transport.active_remote_addr
-              << " enc=" << hst.encoder_name << " (" << hst.width << "x" << hst.height << ")"
-              << " fps=" << hst.encode_fps << " mbps=" << hst.bitrate_mbps
-              << " avg_enc_ms=" << hst.avg_encode_ms << "\n";
-    std::cout << "[RESULT] Viewer mode=" << static_cast<int>(vst.transport.mode)
-              << " remote=" << vst.transport.active_remote_addr
-              << " rtt_ms=" << vst.transport.rtt_ms
-              << " decoded_frames=" << decoded_frames.load()
-              << " res=" << dec_w.load() << "x" << dec_h.load()
-              << " fec_rec=" << vst.fec_recovered_frags
-              << " nack=" << vst.nack_sent << "\n";
+    std::cout << "[RESULT] mode=" << static_cast<int>(vst.transport.mode)
+              << " rtt=" << vst.transport.rtt_ms << "ms"
+              << " frames=" << decoded_frames.load() << " (" << dec_w.load() << "x" << dec_h.load() << ")"
+              << " displays=" << display_count.load()
+              << " clip_v2h=" << clip_host_got.load()
+              << " clip_h2v=" << clip_viewer_got.load() << "\n";
 
     viewer.Stop();
     host.Stop();
 
     bool p2p_ok = (vst.transport.mode == LinkMode::P2P_LAN || vst.transport.mode == LinkMode::P2P_WAN);
-    if (!p2p_ok || decoded_frames.load() < 5) {
-        std::cerr << "[FAIL] Expected P2P link and >= 5 decoded frames\n";
+    if (!p2p_ok || decoded_frames.load() < 5 || display_count.load() < 1 || !clip_host_got.load() || !clip_viewer_got.load()) {
+        std::cerr << "[FAIL] Verification criteria not met\n";
         return 5;
     }
-    std::cout << "[ALL PASS] End-to-end P2P hole punching + DXGI + H.264 streaming verified!\n";
+    std::cout << "[ALL PASS] P2P + H.264 + Multi-Display + Bidirectional Auto-Clipboard verified!\n";
     return 0;
 }

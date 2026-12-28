@@ -22,13 +22,18 @@ RemoteViewer::~RemoteViewer() {
 }
 
 bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
-                         FrameCallback on_frame, ClipboardCallback on_clipboard) {
+                         FrameCallback on_frame,
+                         ClipboardCallback on_clipboard,
+                         DisplayListCallback on_displays,
+                         PrivacyStateCallback on_privacy) {
     Stop();
     if (!transport) return false;
 
     transport_ = transport;
     on_frame_ = std::move(on_frame);
     on_clipboard_ = std::move(on_clipboard);
+    on_displays_ = std::move(on_displays);
+    on_privacy_ = std::move(on_privacy);
 
     if (!decoder_.Initialize(1920, 1080)) {
         return false;
@@ -96,6 +101,22 @@ void RemoteViewer::SendClipboard(const std::string& utf8_text) {
 void RemoteViewer::SendQosConfig(const QosConfigPayload& cfg) {
     if (!running_.load() || !transport_) return;
     transport_->SendAppPacket(PKT_QOS_CONFIG, FLAG_NONE, &cfg, sizeof(cfg), pkt_seq_.fetch_add(1));
+}
+
+void RemoteViewer::SwitchDisplay(uint8_t display_index) {
+    if (!running_.load() || !transport_) return;
+    SwitchDisplayPayload sp{};
+    sp.display_index = display_index;
+    transport_->SendAppPacket(PKT_SWITCH_DISPLAY, FLAG_NONE, &sp, sizeof(sp), pkt_seq_.fetch_add(1));
+    transport_->SendAppPacket(PKT_SWITCH_DISPLAY, FLAG_NONE, &sp, sizeof(sp), pkt_seq_.fetch_add(1));
+}
+
+void RemoteViewer::SetPrivacyScreen(bool enable) {
+    if (!running_.load() || !transport_) return;
+    PrivacyScreenPayload pp{};
+    pp.enable = enable ? 1 : 0;
+    transport_->SendAppPacket(PKT_PRIVACY_SCREEN, FLAG_NONE, &pp, sizeof(pp), pkt_seq_.fetch_add(1));
+    transport_->SendAppPacket(PKT_PRIVACY_SCREEN, FLAG_NONE, &pp, sizeof(pp), pkt_seq_.fetch_add(1));
 }
 
 void RemoteViewer::RequestKeyFrame() {
@@ -171,6 +192,22 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
     if (hdr.type == PKT_CLIPBOARD) {
         if (on_clipboard_ && len > 0) {
             on_clipboard_(std::string(reinterpret_cast<const char*>(payload), len));
+        }
+        return;
+    }
+    if (hdr.type == PKT_DISPLAY_LIST && len >= sizeof(DisplayListPayload)) {
+        if (on_displays_) {
+            DisplayListPayload dl{};
+            std::memcpy(&dl, payload, sizeof(dl));
+            on_displays_(dl);
+        }
+        return;
+    }
+    if (hdr.type == PKT_PRIVACY_STATE && len >= sizeof(PrivacyScreenPayload)) {
+        if (on_privacy_) {
+            PrivacyScreenPayload ps{};
+            std::memcpy(&ps, payload, sizeof(ps));
+            on_privacy_(ps.enable != 0, ps.supported != 0);
         }
         return;
     }

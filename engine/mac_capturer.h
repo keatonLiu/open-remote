@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "privacy_screen.h"
+
 namespace uuremote {
 
 struct CapturedFrame {
@@ -14,18 +16,21 @@ struct CapturedFrame {
     std::vector<uint8_t> bgra;
 };
 
-// macOS native screen capturer using CoreGraphics (CGDisplayCreateImage).
-// Requires "Screen Recording" permission in macOS System Settings -> Privacy & Security.
+// macOS native multi-display capturer using ScreenCaptureKit (SCStream).
 class MacScreenCapturer {
 public:
     MacScreenCapturer();
     ~MacScreenCapturer();
 
     bool Initialize(int output_index = 0);
+    bool SwitchOutput(int output_index);
     void Shutdown();
 
     bool Capture(CapturedFrame& out_frame, int timeout_ms = 16, bool force_frame = false);
 
+    std::vector<DisplayRect> EnumerateDisplays() const;
+    DisplayRect ActiveDisplayRect() const { return active_rect_; }
+    int ActiveOutputIndex() const { return output_index_; }
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     bool UsingDxgi() const { return false; }
@@ -33,8 +38,10 @@ public:
 private:
     struct Impl;
     Impl* impl_ = nullptr;
+    int output_index_ = 0;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    DisplayRect active_rect_{};
 };
 
 } // namespace uuremote

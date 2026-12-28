@@ -13,6 +13,7 @@ constexpr uint16_t kDefaultRelayPort  = 21117;
 
 constexpr uint16_t kMaxUdpPayload = 1200; // Safe MTU without IP fragmentation
 constexpr uint8_t  kFecGroupSize  = 6;    // 1 XOR parity packet per 6 data frags
+constexpr uint8_t  kMaxDisplays   = 8;
 
 enum PacketType : uint8_t {
     PKT_STUN_REQ       = 1,
@@ -30,6 +31,10 @@ enum PacketType : uint8_t {
     PKT_INPUT_EVENT    = 20,
     PKT_CLIPBOARD      = 21,
     PKT_QOS_CONFIG     = 22,
+    PKT_DISPLAY_LIST   = 23, // Host -> Viewer: available monitors + active index
+    PKT_SWITCH_DISPLAY = 24, // Viewer -> Host: request switching capture monitor
+    PKT_PRIVACY_SCREEN = 25, // Viewer -> Host: enable/disable privacy screen
+    PKT_PRIVACY_STATE  = 26, // Host -> Viewer: actual privacy screen state ack
 };
 
 enum PacketFlags : uint8_t {
@@ -45,13 +50,13 @@ enum PeerRole : uint8_t {
 };
 
 enum InputEventType : uint8_t {
-    INPUT_MOUSE_MOVE     = 1, // x, y in [0..65535] normalized screen coordinates
+    INPUT_MOUSE_MOVE     = 1, // x, y in [0..65535] normalized within active monitor
     INPUT_MOUSE_DOWN     = 2, // button: 1=left, 2=right, 3=middle
     INPUT_MOUSE_UP       = 3,
     INPUT_MOUSE_WHEEL    = 4, // delta in wheel_delta
     INPUT_KEY_DOWN       = 5, // vk_code + scan_code
     INPUT_KEY_UP         = 6,
-    INPUT_SPECIAL_CAD    = 7, // Ctrl+Alt+Del / TaskMgr / Lock
+    INPUT_SPECIAL_CAD    = 7, // Ctrl+Shift+Esc / Force Quit
 };
 
 #pragma pack(push, 1)
@@ -109,23 +114,21 @@ struct VideoFragHeader {
 
 struct VideoFecHeader {
     uint32_t frame_id;
-    uint16_t group_start_idx; // first data frag index covered
-    uint16_t group_count;     // number of data frags covered (<= kFecGroupSize)
-    uint16_t frag_count;      // total data frags in frame
-    uint16_t max_frag_len;    // XOR padded payload length
+    uint16_t group_start_idx;
+    uint16_t group_count;
+    uint16_t frag_count;
+    uint16_t max_frag_len;
     uint16_t width;
     uint16_t height;
     uint32_t frame_size;
     uint64_t capture_ts_us;
     uint16_t encode_ms;
     uint16_t codec_id;
-    // Followed by: uint16_t xor_orig_len (XOR of actual frag payload lengths) + xor_bytes[max_frag_len]
 };
 
 struct VideoNackHeader {
     uint32_t frame_id;
     uint16_t missing_count;
-    // Followed by uint16_t missing_indices[missing_count]
 };
 
 struct InputEventPayload {
@@ -146,6 +149,33 @@ struct QosConfigPayload {
     uint16_t max_height;  // 0 = native
     uint8_t  fec_enabled; // 1 = enabled
     uint8_t  reserved;
+};
+
+struct DisplayInfoWire {
+    uint8_t  index;
+    uint8_t  is_primary;
+    uint16_t width;
+    uint16_t height;
+    int16_t  left;
+    int16_t  top;
+};
+
+struct DisplayListPayload {
+    uint8_t count;        // <= kMaxDisplays
+    uint8_t active_index; // currently captured monitor index
+    uint8_t reserved[2];
+    DisplayInfoWire displays[kMaxDisplays];
+};
+
+struct SwitchDisplayPayload {
+    uint8_t display_index;
+    uint8_t reserved[3];
+};
+
+struct PrivacyScreenPayload {
+    uint8_t enable;    // 1 = enable blackout overlay, 0 = disable
+    uint8_t supported; // used in PKT_PRIVACY_STATE reply
+    uint8_t reserved[2];
 };
 
 #pragma pack(pop)

@@ -7,10 +7,10 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #include "platform_engine.h"
+#include "privacy_screen.h"
 #include "protocol.h"
 #include "udp_transport.h"
 
@@ -23,12 +23,16 @@ struct HostSessionConfig {
     uint32_t max_height = 1080;
     bool fec_enabled = true;
     bool allow_input = true;
+    bool initial_privacy_screen = false;
 };
 
 struct HostRuntimeStats {
     TransportStats transport;
     uint32_t width = 0;
     uint32_t height = 0;
+    int active_display = 0;
+    int display_count = 1;
+    bool privacy_enabled = false;
     double encode_fps = 0.0;
     double bitrate_mbps = 0.0;
     double avg_encode_ms = 0.0;
@@ -43,42 +47,52 @@ public:
     RemoteHost();
     ~RemoteHost();
 
-    // Uses caller-owned transport (already bound & STUN-probed so NAT mapping stays valid!)
     bool Start(UdpP2PTransport* transport, const PeerCandidates& peer, const HostSessionConfig& cfg, ClipboardCallback on_clipboard = nullptr);
     void Stop();
     bool IsRunning() const { return running_.load(); }
 
     void SetAllowInput(bool allow) { allow_input_.store(allow); }
+    void SetPrivacyScreen(bool enable);
+    bool IsPrivacyScreenEnabled() const { return privacy_screen_.IsEnabled(); }
     void SendClipboard(const std::string& utf8_text);
     HostRuntimeStats GetStats() const;
 
 private:
     void StreamLoop();
     void OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len);
+    bool ReinitEncoderForCurrentDisplay();
+    void SendDisplayList();
+    void SendPrivacyState();
     void SendEncodedFrame(uint32_t frame_id, const std::vector<uint8_t>& annexb,
                           bool is_keyframe, uint32_t width, uint32_t height,
                           uint64_t capture_ts_us, uint16_t encode_ms);
 
     struct SentFrameCache {
         uint32_t frame_id = 0;
-        std::vector<std::vector<uint8_t>> raw_frag_payloads; // serialized VideoFragHeader + chunk
+        std::vector<std::vector<uint8_t>> raw_frag_payloads;
         bool is_keyframe = false;
     };
 
     UdpP2PTransport* transport_ = nullptr;
     PlatformCapturer capturer_;
     PlatformH264Encoder encoder_;
+    PrivacyScreenController privacy_screen_;
     ClipboardCallback on_clipboard_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> allow_input_{true};
     std::atomic<bool> force_idr_{true};
+    std::atomic<int> pending_display_switch_{-1};
+    std::atomic<int> pending_privacy_cmd_{-1}; // -1=none, 0=off, 1=on
     std::atomic<uint32_t> target_fps_{60};
     std::atomic<uint32_t> target_bitrate_kbps_{8000};
     std::atomic<uint32_t> max_width_{1920};
     std::atomic<uint32_t> max_height_{1080};
     std::atomic<bool> fec_enabled_{true};
     std::atomic<int64_t> last_idr_req_ms_{0};
+
+    std::mutex rect_mtx_;
+    DisplayRect active_rect_{};
 
     std::thread stream_thread_;
     std::atomic<uint32_t> pkt_seq_{1};

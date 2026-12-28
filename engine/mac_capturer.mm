@@ -87,6 +87,26 @@ MacScreenCapturer::~MacScreenCapturer() {
     delete impl_;
 }
 
+std::vector<DisplayRect> MacScreenCapturer::EnumerateDisplays() const {
+    std::vector<DisplayRect> out;
+    CGDirectDisplayID ids[8]{};
+    uint32_t count = 0;
+    CGDirectDisplayID main_id = CGMainDisplayID();
+    if (CGGetActiveDisplayList(8, ids, &count) == kCGErrorSuccess) {
+        for (uint32_t i = 0; i < count; ++i) {
+            CGRect b = CGDisplayBounds(ids[i]);
+            DisplayRect r{};
+            r.left = static_cast<int32_t>(b.origin.x);
+            r.top = static_cast<int32_t>(b.origin.y);
+            r.width = static_cast<uint32_t>(b.size.width);
+            r.height = static_cast<uint32_t>(b.size.height);
+            r.is_primary = (ids[i] == main_id);
+            if (r.width > 0 && r.height > 0) out.push_back(r);
+        }
+    }
+    return out;
+}
+
 bool MacScreenCapturer::Initialize(int output_index) {
     Shutdown();
 
@@ -95,6 +115,8 @@ bool MacScreenCapturer::Initialize(int output_index) {
     }
 
     __block SCDisplay* targetDisplay = nil;
+    __block NSArray<SCWindow*>* excludedWins = @[];
+    __block int chosenIdx = 0;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
     [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* _Nullable content, NSError* _Nullable error) {
@@ -102,20 +124,35 @@ bool MacScreenCapturer::Initialize(int output_index) {
             NSUInteger idx = (output_index >= 0 && static_cast<NSUInteger>(output_index) < content.displays.count)
                 ? static_cast<NSUInteger>(output_index) : 0;
             targetDisplay = content.displays[idx];
+            chosenIdx = static_cast<int>(idx);
+
+            // Exclude our own Privacy Screen overlay windows from ScreenCaptureKit!
+            NSMutableArray<SCWindow*>* excl = [NSMutableArray array];
+            for (SCWindow* w in content.windows) {
+                if (w.title && [w.title isEqualToString:@"UURemotePrivacyOverlay"]) {
+                    [excl addObject:w];
+                }
+            }
+            excludedWins = excl;
         }
         dispatch_semaphore_signal(sem);
     }];
 
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
-    if (!targetDisplay) {
-        return false;
-    }
+    if (!targetDisplay) return false;
 
+    output_index_ = chosenIdx;
     width_ = static_cast<uint32_t>(targetDisplay.width);
     height_ = static_cast<uint32_t>(targetDisplay.height);
+    CGRect frame = targetDisplay.frame;
+    active_rect_.left = static_cast<int32_t>(frame.origin.x);
+    active_rect_.top = static_cast<int32_t>(frame.origin.y);
+    active_rect_.width = static_cast<uint32_t>(frame.size.width);
+    active_rect_.height = static_cast<uint32_t>(frame.size.height);
+    active_rect_.is_primary = (targetDisplay.displayID == CGMainDisplayID());
     if (width_ == 0 || height_ == 0) return false;
 
-    SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay excludingWindows:@[]];
+    SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay excludingWindows:excludedWins];
     SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
     cfg.width = width_;
     cfg.height = height_;
@@ -150,6 +187,10 @@ bool MacScreenCapturer::Initialize(int output_index) {
     return true;
 }
 
+bool MacScreenCapturer::SwitchOutput(int output_index) {
+    return Initialize(output_index);
+}
+
 void MacScreenCapturer::Shutdown() {
     if (impl_ && impl_->stream) {
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -177,7 +218,6 @@ bool MacScreenCapturer::Capture(CapturedFrame& out_frame, int timeout_ms, bool f
         out_frame.changed = false;
         return false;
     }
-
     if (impl_->box.bgra.empty()) return false;
 
     impl_->last_seq = impl_->box.seq;

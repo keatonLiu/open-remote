@@ -1,10 +1,13 @@
 #pragma once
 
-#include <QComboBox>
+#include <QButtonGroup>
+#include <QFrame>
+#include <QHBoxLayout>
 #include <QImage>
 #include <QLabel>
 #include <QMainWindow>
 #include <QMutex>
+#include <QPushButton>
 #include <QTimer>
 #include <QWidget>
 
@@ -19,6 +22,9 @@ public:
 
     void UpdateFrame(const QImage& img);
     void SetInputEnabled(bool enabled) { input_enabled_ = enabled; }
+
+signals:
+    void canvasClicked();
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -43,7 +49,10 @@ class VideoWindow : public QMainWindow {
     Q_OBJECT
 public:
     VideoWindow(const QString& session_id, const QString& target_id,
+                const QString& target_alias,
                 UdpP2PTransport* transport, const PeerCandidates& peer,
+                int init_bitrate_kbps = 8000, int init_fps = 60,
+                bool auto_clipboard = true,
                 QWidget* parent = nullptr);
     ~VideoWindow() override;
 
@@ -55,23 +64,52 @@ signals:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
 
 private slots:
     void onStatsTick();
-    void onQualityChanged();
-    void onSendClipboard();
+    void onLocalClipboardChanged();
+    void onToggleControlCenter();
+    void onTogglePrivacyScreen(bool checked);
+    void onToggleAutoClipboard(bool checked);
+    void onApplyQuality(int bitrate_kbps, int fps);
     void onToggleFullscreen();
 
 private:
+    void BuildFloatingControlCenter();
+    void RepositionOverlays();
+    void RebuildDisplayButtons(const DisplayListPayload& list);
+
     QString session_id_;
     QString target_id_;
+    QString target_alias_;
     RemoteViewer viewer_;
 
+    int cur_bitrate_kbps_ = 8000;
+    int cur_fps_ = 60;
+    bool auto_clipboard_ = true;
+    bool ignore_next_clip_ = false;
+    QString last_remote_clip_;
+
     VideoCanvasWidget* canvas_ = nullptr;
-    QLabel* link_badge_ = nullptr;
-    QLabel* metrics_label_ = nullptr;
-    QComboBox* bitrate_combo_ = nullptr;
-    QComboBox* fps_combo_ = nullptr;
+
+    // Top-right UU-style Floating Hub Capsule + Expandable Control Center Drawer
+    QFrame* hub_bar_ = nullptr;
+    QLabel* hub_dot_lbl_ = nullptr;
+    QLabel* hub_status_lbl_ = nullptr;
+    QPushButton* hub_cc_btn_ = nullptr;
+
+    QFrame* cc_panel_ = nullptr;
+    QLabel* cc_link_badge_ = nullptr;
+    QLabel* cc_metrics_lbl_ = nullptr;
+    QWidget* display_btn_container_ = nullptr;
+    QHBoxLayout* display_btn_layout_ = nullptr;
+    QButtonGroup* bitrate_group_ = nullptr;
+    QButtonGroup* fps_group_ = nullptr;
+    QPushButton* tile_privacy_btn_ = nullptr;
+    QPushButton* tile_clipboard_btn_ = nullptr;
+    QPushButton* tile_fullscreen_btn_ = nullptr;
+
     QTimer stats_timer_;
 };
 

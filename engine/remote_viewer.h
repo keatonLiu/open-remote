@@ -33,18 +33,25 @@ class RemoteViewer {
 public:
     using FrameCallback = std::function<void(const uint8_t* bgra, uint32_t width, uint32_t height)>;
     using ClipboardCallback = std::function<void(const std::string& utf8_text)>;
+    using DisplayListCallback = std::function<void(const DisplayListPayload& list)>;
+    using PrivacyStateCallback = std::function<void(bool enabled, bool supported)>;
 
     RemoteViewer();
     ~RemoteViewer();
 
     bool Start(UdpP2PTransport* transport, const PeerCandidates& peer,
-               FrameCallback on_frame, ClipboardCallback on_clipboard = nullptr);
+               FrameCallback on_frame,
+               ClipboardCallback on_clipboard = nullptr,
+               DisplayListCallback on_displays = nullptr,
+               PrivacyStateCallback on_privacy = nullptr);
     void Stop();
     bool IsRunning() const { return running_.load(); }
 
     void SendInputEvent(const InputEventPayload& ev, bool critical = false);
     void SendClipboard(const std::string& utf8_text);
     void SendQosConfig(const QosConfigPayload& cfg);
+    void SwitchDisplay(uint8_t display_index);
+    void SetPrivacyScreen(bool enable);
     void RequestKeyFrame();
 
     ViewerRuntimeStats GetStats() const;
@@ -74,6 +81,8 @@ private:
     PlatformH264Decoder decoder_;
     FrameCallback on_frame_;
     ClipboardCallback on_clipboard_;
+    DisplayListCallback on_displays_;
+    PrivacyStateCallback on_privacy_;
 
     std::atomic<bool> running_{false};
     std::atomic<uint32_t> pkt_seq_{1};

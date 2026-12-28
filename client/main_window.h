@@ -4,13 +4,14 @@
 #include <QComboBox>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
 #include <QMainWindow>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QTimer>
+#include <QVBoxLayout>
+#include <QVector>
 
 #include "remote_host.h"
 #include "signal_client.h"
@@ -18,6 +19,15 @@
 #include "video_window.h"
 
 namespace uuremote {
+
+struct SavedDevice {
+    QString device_id;
+    QString alias;
+    QString password;
+    bool favorite = false;
+    QString last_connected;
+    int connect_count = 0;
+};
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -29,7 +39,9 @@ private slots:
     void onSwitchPage(int index);
     void onProbeAndRegister();
     void onConnectClicked();
+    void onQuickConnectDevice(const QString& dev_id, const QString& pwd, const QString& alias);
     void onKickHostSession();
+    void onLocalClipboardChanged();
     void onSignalStateChanged(bool connected);
     void onRegistered(bool ok, const QString& obs_ip, quint16 relay_port, const QString& error);
     void onIncomingCall(const IncomingCallInfo& info);
@@ -42,7 +54,13 @@ private:
     void BuildUi();
     void LoadSettings();
     void SaveSettings();
-    void SaveRecentDevice(const QString& dev_id, const QString& pwd);
+    void SaveDevicesStore();
+    void UpsertDeviceRecord(const QString& dev_id, const QString& pwd, const QString& alias, bool mark_favorite_if_new);
+    void ToggleFavoriteDevice(const QString& dev_id);
+    void RenameDevice(const QString& dev_id);
+    void DeleteDevice(const QString& dev_id);
+    void RebuildDeviceViews();
+    QString LookupAlias(const QString& dev_id) const;
     QString GenerateDeviceId() const;
     QString GeneratePassword() const;
 
@@ -50,8 +68,8 @@ private:
     QString device_id_;
     QStringList lan_ips_;
     NatProbeResult nat_info_;
+    QVector<SavedDevice> saved_devices_;
 
-    // Separate UDP sockets for Host (listening/controlled) and Viewer (initiating/controller)
     UdpP2PTransport host_transport_;
     UdpP2PTransport viewer_transport_;
     RemoteHost remote_host_;
@@ -60,10 +78,18 @@ private:
     QString active_host_session_id_;
     QString active_host_peer_id_;
     QString pending_viewer_session_id_;
+    QString pending_viewer_alias_;
+    int pending_viewer_bitrate_ = 8000;
+    int pending_viewer_fps_ = 60;
     VideoWindow* video_window_ = nullptr;
 
-    // UI elements
-    QPushButton* nav_home_btn_ = nullptr;
+    // Auto clipboard state for Host side
+    bool ignore_next_host_clip_ = false;
+    QString last_host_clip_;
+
+    // Navigation
+    QPushButton* nav_devices_btn_ = nullptr;
+    QPushButton* nav_assist_btn_ = nullptr;
     QPushButton* nav_settings_btn_ = nullptr;
     QPushButton* nav_logs_btn_ = nullptr;
     QStackedWidget* pages_ = nullptr;
@@ -71,23 +97,27 @@ private:
     QLabel* signal_status_lbl_ = nullptr;
     QLabel* nat_badge_lbl_ = nullptr;
 
-    // Home - Local Host Card
+    // Page 0: My Devices (Local Host Card + Favorite Devices)
     QLabel* device_id_lbl_ = nullptr;
     QLineEdit* password_edit_ = nullptr;
     QCheckBox* allow_control_chk_ = nullptr;
     QCheckBox* allow_input_chk_ = nullptr;
+    QCheckBox* auto_clip_chk_ = nullptr;
+    QCheckBox* default_privacy_chk_ = nullptr;
     QLabel* host_state_lbl_ = nullptr;
+    QPushButton* host_privacy_btn_ = nullptr;
     QPushButton* kick_btn_ = nullptr;
+    QVBoxLayout* fav_cards_layout_ = nullptr;
 
-    // Home - Remote Connect Card
+    // Page 1: Remote Assist & Connection History
     QLineEdit* target_id_edit_ = nullptr;
     QLineEdit* target_pwd_edit_ = nullptr;
     QComboBox* init_quality_combo_ = nullptr;
     QComboBox* init_fps_combo_ = nullptr;
-    QPushButton* connect_btn_ = nullptr;
-    QListWidget* recent_list_ = nullptr;
+    QCheckBox* fav_after_connect_chk_ = nullptr;
+    QVBoxLayout* history_cards_layout_ = nullptr;
 
-    // Settings page
+    // Page 2: Settings
     QLineEdit* server_host_edit_ = nullptr;
     QSpinBox* signal_port_spin_ = nullptr;
     QSpinBox* stun1_port_spin_ = nullptr;
@@ -97,7 +127,7 @@ private:
     QCheckBox* fec_chk_ = nullptr;
     QLabel* endpoint_detail_lbl_ = nullptr;
 
-    // Log page
+    // Page 3: Logs
     QPlainTextEdit* log_edit_ = nullptr;
     QTimer host_stats_timer_;
 };

@@ -5,24 +5,49 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
+
 namespace uuremote {
 
-void InputInjector::Inject(const InputEventPayload& ev) {
+namespace {
+
+void MapNormalizedToVirtualDesktop(uint16_t nx, uint16_t ny, const DisplayRect& target, LONG& out_dx, LONG& out_dy) {
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+    if (target.width > 0 && target.height > 0 && vw > 1 && vh > 1) {
+        double px = static_cast<double>(target.left) + (static_cast<double>(nx) / 65535.0) * static_cast<double>(target.width - 1);
+        double py = static_cast<double>(target.top)  + (static_cast<double>(ny) / 65535.0) * static_cast<double>(target.height - 1);
+        double vx_norm = (px - vx) / static_cast<double>(vw - 1);
+        double vy_norm = (py - vy) / static_cast<double>(vh - 1);
+        vx_norm = std::clamp(vx_norm, 0.0, 1.0);
+        vy_norm = std::clamp(vy_norm, 0.0, 1.0);
+        out_dx = static_cast<LONG>(vx_norm * 65535.0);
+        out_dy = static_cast<LONG>(vy_norm * 65535.0);
+    } else {
+        out_dx = static_cast<LONG>(nx);
+        out_dy = static_cast<LONG>(ny);
+    }
+}
+
+} // namespace
+
+void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& target_display) {
     INPUT inp{};
 
     switch (ev.event_type) {
     case INPUT_MOUSE_MOVE: {
         inp.type = INPUT_MOUSE;
-        inp.mi.dx = static_cast<LONG>(ev.x);
-        inp.mi.dy = static_cast<LONG>(ev.y);
+        MapNormalizedToVirtualDesktop(ev.x, ev.y, target_display, inp.mi.dx, inp.mi.dy);
         inp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         SendInput(1, &inp, sizeof(INPUT));
         break;
     }
     case INPUT_MOUSE_DOWN: {
         inp.type = INPUT_MOUSE;
-        inp.mi.dx = static_cast<LONG>(ev.x);
-        inp.mi.dy = static_cast<LONG>(ev.y);
+        MapNormalizedToVirtualDesktop(ev.x, ev.y, target_display, inp.mi.dx, inp.mi.dy);
         inp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         if (ev.button == 1) inp.mi.dwFlags |= MOUSEEVENTF_LEFTDOWN;
         else if (ev.button == 2) inp.mi.dwFlags |= MOUSEEVENTF_RIGHTDOWN;
@@ -32,8 +57,7 @@ void InputInjector::Inject(const InputEventPayload& ev) {
     }
     case INPUT_MOUSE_UP: {
         inp.type = INPUT_MOUSE;
-        inp.mi.dx = static_cast<LONG>(ev.x);
-        inp.mi.dy = static_cast<LONG>(ev.y);
+        MapNormalizedToVirtualDesktop(ev.x, ev.y, target_display, inp.mi.dx, inp.mi.dy);
         inp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         if (ev.button == 1) inp.mi.dwFlags |= MOUSEEVENTF_LEFTUP;
         else if (ev.button == 2) inp.mi.dwFlags |= MOUSEEVENTF_RIGHTUP;
@@ -59,7 +83,6 @@ void InputInjector::Inject(const InputEventPayload& ev) {
         break;
     }
     case INPUT_SPECIAL_CAD: {
-        // Trigger Task Manager via Ctrl+Shift+Esc (safe user-mode equivalent of CAD shortcut)
         INPUT seq[6]{};
         WORD keys[3] = {VK_CONTROL, VK_SHIFT, VK_ESCAPE};
         for (int i = 0; i < 3; ++i) {
