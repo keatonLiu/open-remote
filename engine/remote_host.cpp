@@ -443,6 +443,11 @@ void RemoteHost::SendEncodedFrame(
 
         transport_->SendAppPacket(PKT_VIDEO_FRAG, base_flags, pkt.data(), static_cast<uint16_t>(pkt.size()), pkt_seq_.fetch_add(1));
 
+        // Gentle micro-pacing on large keyframes (>16 frags) prevents UDP router/NAT burst drops
+        if (frag_count > 16 && ((i + 1) & 15) == 0 && (i + 1) < frag_count) {
+            std::this_thread::sleep_for(std::chrono::microseconds(150));
+        }
+
         cache_entry.raw_frag_payloads.push_back(std::move(pkt));
         chunk_ptrs.push_back(annexb.data() + offset);
         chunk_lens.push_back(clen);

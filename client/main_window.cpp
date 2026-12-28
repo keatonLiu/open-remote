@@ -1,6 +1,15 @@
 #include "main_window.h"
 #include "theme.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#include <QCoreApplication>
+#endif
+
 #ifdef __APPLE__
 #include "mac_permissions.h"
 #include <QDialog>
@@ -1405,6 +1414,29 @@ void MainWindow::BuildUi() {
     open_log_btn->setProperty("class", "SecondaryBtn");
     connect(open_log_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(4); });
     apply_row->addWidget(open_log_btn);
+
+#ifdef _WIN32
+    auto* fw_btn = new QPushButton(QStringLiteral("放行防火墙 (启用 P2P)"), set_card);
+    fw_btn->setProperty("class", "SecondaryBtn");
+    fw_btn->setToolTip(QStringLiteral("为 OpenRemote 添加 Windows 防火墙入站放行规则，避免对称 NAT 回退到中继"));
+    connect(fw_btn, &QPushButton::clicked, this, [this]() {
+        QString exePath = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+        QString args = QStringLiteral(
+            "/c netsh advfirewall firewall delete rule name=\"OpenRemote\" >nul 2>&1 & "
+            "netsh advfirewall firewall add rule name=\"OpenRemote\" dir=in action=allow program=\"%1\" enable=yes profile=any")
+            .arg(exePath);
+        std::wstring wargs = args.toStdWString();
+        HINSTANCE res = ShellExecuteW(nullptr, L"runas", L"cmd.exe", wargs.c_str(), nullptr, SW_HIDE);
+        if (reinterpret_cast<intptr_t>(res) > 32) {
+            QMessageBox::information(this, QStringLiteral("防火墙已放行"),
+                QStringLiteral("已为 OpenRemote 添加 Windows 防火墙入站规则。\n重新发起连接即可建立低延迟 UDP P2P 直连。"));
+        } else {
+            QMessageBox::warning(this, QStringLiteral("需要管理员权限"),
+                QStringLiteral("未能获取管理员权限，可手动在管理员终端运行：\nnetsh advfirewall firewall add rule name=\"OpenRemote\" dir=in action=allow program=\"%1\" enable=yes profile=any").arg(exePath));
+        }
+    });
+    apply_row->addWidget(fw_btn);
+#endif
     apply_row->addStretch(1);
     sc_lay->addLayout(apply_row);
 

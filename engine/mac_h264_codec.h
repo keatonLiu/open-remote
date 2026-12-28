@@ -48,12 +48,14 @@ public:
     ~MacH264Decoder();
 
     bool Initialize(uint32_t init_width = 1920, uint32_t init_height = 1080);
+    void ResetForStreamChange() {}
     void Shutdown();
 
     bool DecodeAnnexB(
         const uint8_t* data, size_t len,
         std::vector<uint8_t>& out_bgra,
-        uint32_t& out_width, uint32_t& out_height);
+        uint32_t& out_width, uint32_t& out_height,
+        bool is_keyframe = false);
 
 private:
     struct Impl;

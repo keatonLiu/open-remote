@@ -193,7 +193,14 @@ void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
     bool decoded = false;
     {
         std::lock_guard<std::mutex> lk(dec_mtx_);
-        decoded = decoder_.DecodeAnnexB(annexb.data(), annexb.size(), decode_bgra_, out_w, out_h);
+        if (fa.width > 0 && fa.height > 0 && (fa.width != last_in_w_ || fa.height != last_in_h_)) {
+            if (last_in_w_ != 0) {
+                decoder_.ResetForStreamChange();
+            }
+            last_in_w_ = fa.width;
+            last_in_h_ = fa.height;
+        }
+        decoded = decoder_.DecodeAnnexB(annexb.data(), annexb.size(), decode_bgra_, out_w, out_h, fa.is_keyframe);
     }
     double dec_ms = static_cast<double>(std::max<int64_t>(0, NowMs() - t0));
 
@@ -451,6 +458,17 @@ void RemoteViewer::WatchdogLoop() {
                 stat_bytes_ = 0;
                 stat_rx_frags_ = 0;
                 stat_lost_frags_ = 0;
+
+                if (now - last_stats_log_ms_ >= 3000) {
+                    last_stats_log_ms_ = now;
+                    auto ts = transport_ ? transport_->GetStats() : TransportStats{};
+                    Logf("Viewer", "Stats mode=%d addr=%s rtt=%.1fms fps=%.1f bw=%.2fMbps loss=%.1f%% enc=%.0fms dec=%.1fms drop=%llu nack=%llu",
+                         static_cast<int>(ts.mode), ts.active_remote_addr.c_str(), ts.rtt_ms,
+                         stats_.render_fps, stats_.bitrate_mbps, stats_.loss_rate_pct,
+                         stats_.encode_ms, stats_.decode_ms,
+                         static_cast<unsigned long long>(stats_.dropped_frames),
+                         static_cast<unsigned long long>(stats_.nack_sent));
+                }
             }
         }
     }

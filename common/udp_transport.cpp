@@ -1,4 +1,5 @@
 #include "udp_transport.h"
+#include "logger.h"
 
 #ifdef _WIN32
 #include <iphlpapi.h>
@@ -432,17 +433,18 @@ void UdpP2PTransport::MaintenanceLoop() {
 
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
-            if (p2p_established_ && last_p2p_rx_ms_ > 0 && (now - last_p2p_rx_ms_ > 3500)) {
+            if (p2p_established_ && last_p2p_rx_ms_ > 0 && (now - last_p2p_rx_ms_ > 6000)) {
+                Logf("P2P", "Direct P2P timed out (>6s idle); falling back to %s", relay_bound_ ? "RELAY" : "PUNCHING");
                 p2p_established_ = false;
                 mode_ = relay_bound_ ? LinkMode::RELAY : LinkMode::PUNCHING;
                 punch_epoch_++;
             }
 
             if (!p2p_established_) {
-                if (now - session_start_ms_ < 4000) {
+                if (now - session_start_ms_ < 6000) {
                     need_punch = (tick % 2 == 0);
                 } else {
-                    need_punch = (tick % 20 == 0);
+                    need_punch = (tick % 15 == 0);
                 }
             }
             if (!relay_bound_ || (tick % 25 == 0)) {
@@ -493,11 +495,19 @@ void UdpP2PTransport::RecvLoop() {
         }
 
         if (hdr->type == PKT_RELAY_BIND_ACK) {
-            std::lock_guard<std::mutex> lk(state_mtx_);
-            relay_bound_ = true;
-            last_relay_rx_ms_ = now;
-            if (!p2p_established_) {
-                mode_ = LinkMode::RELAY;
+            bool first_bind = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                first_bind = !relay_bound_;
+                relay_bound_ = true;
+                last_relay_rx_ms_ = now;
+                if (!p2p_established_) {
+                    mode_ = LinkMode::RELAY;
+                }
+            }
+            if (first_bind) {
+                Logf("P2P", "Relay bound via %s (role=%d token=%u)",
+                     AddrToString(relay_addr_).c_str(), static_cast<int>(role_), peer_.relay_token);
             }
             continue;
         }
@@ -507,17 +517,31 @@ void UdpP2PTransport::RecvLoop() {
             if (pp->role == static_cast<uint8_t>(role_)) continue;
             PunchPayload ack = *pp;
             ack.role = static_cast<uint8_t>(role_);
+            // Send 2 ACKs + immediate PING so peer locks direct P2P in 1 RTT!
             SendRawTo(from, PKT_PUNCH_ACK, FLAG_NONE, peer_.relay_token, hdr->seq, &ack, sizeof(ack));
+            SendRawTo(from, PKT_PUNCH_ACK, FLAG_NONE, peer_.relay_token, hdr->seq, &ack, sizeof(ack));
+            PingPayload ping{};
+            ping.send_time_us = NowUs();
+            ping.path_kind = 0;
+            SendRawTo(from, PKT_PING, FLAG_NONE, peer_.relay_token, 0, &ping, sizeof(ping));
 
-            std::lock_guard<std::mutex> lk(state_mtx_);
+            bool newly_locked = false;
             bool is_lan = (pp->candidate_kind == 0);
-            if (!p2p_established_ || (is_lan && !p2p_is_lan_)) {
-                p2p_established_ = true;
-                p2p_is_lan_ = is_lan;
-                p2p_addr_ = from;
-                mode_ = is_lan ? LinkMode::P2P_LAN : LinkMode::P2P_WAN;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                if (!p2p_established_ || (is_lan && !p2p_is_lan_)) {
+                    p2p_established_ = true;
+                    p2p_is_lan_ = is_lan;
+                    p2p_addr_ = from;
+                    mode_ = is_lan ? LinkMode::P2P_LAN : LinkMode::P2P_WAN;
+                    newly_locked = true;
+                }
+                last_p2p_rx_ms_ = now;
             }
-            last_p2p_rx_ms_ = now;
+            if (newly_locked) {
+                Logf("P2P", "LOCKED %s (via SYN) peer=%s",
+                     is_lan ? "P2P_LAN" : "P2P_WAN", AddrToString(from).c_str());
+            }
             continue;
         }
 
@@ -526,18 +550,27 @@ void UdpP2PTransport::RecvLoop() {
             if (pp->role == static_cast<uint8_t>(role_)) continue;
             uint64_t rtt_us = (NowUs() > pp->timestamp_us) ? (NowUs() - pp->timestamp_us) : 0;
 
-            std::lock_guard<std::mutex> lk(state_mtx_);
-            punch_ack_++;
+            bool newly_locked = false;
             bool is_lan = (pp->candidate_kind == 0);
-            if (!p2p_established_ || (is_lan && !p2p_is_lan_)) {
-                p2p_established_ = true;
-                p2p_is_lan_ = is_lan;
-                p2p_addr_ = from;
-                mode_ = is_lan ? LinkMode::P2P_LAN : LinkMode::P2P_WAN;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                punch_ack_++;
+                if (!p2p_established_ || (is_lan && !p2p_is_lan_)) {
+                    p2p_established_ = true;
+                    p2p_is_lan_ = is_lan;
+                    p2p_addr_ = from;
+                    mode_ = is_lan ? LinkMode::P2P_LAN : LinkMode::P2P_WAN;
+                    newly_locked = true;
+                }
+                last_p2p_rx_ms_ = now;
+                if (rtt_us > 0 && rtt_us < 2000000) {
+                    rtt_ms_ = static_cast<double>(rtt_us) / 1000.0;
+                }
             }
-            last_p2p_rx_ms_ = now;
-            if (rtt_us > 0 && rtt_us < 2000000) {
-                rtt_ms_ = static_cast<double>(rtt_us) / 1000.0;
+            if (newly_locked) {
+                Logf("P2P", "LOCKED %s (via ACK) peer=%s rtt=%.2fms",
+                     is_lan ? "P2P_LAN" : "P2P_WAN", AddrToString(from).c_str(),
+                     static_cast<double>(rtt_us) / 1000.0);
             }
             continue;
         }

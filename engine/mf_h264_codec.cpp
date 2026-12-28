@@ -702,6 +702,7 @@ bool MfH264Decoder::Initialize(uint32_t init_width, uint32_t init_height) {
     Microsoft::WRL::ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(mft_->GetAttributes(&attrs)) && attrs) {
         attrs->SetUINT32(CODECAPI_AVLowLatencyMode, 1);
+        attrs->SetUINT32(MF_LOW_LATENCY, 1);
     }
     Microsoft::WRL::ComPtr<ICodecAPI> api;
     if (SUCCEEDED(mft_.As(&api)) && api) {
@@ -728,10 +729,17 @@ bool MfH264Decoder::Initialize(uint32_t init_width, uint32_t init_height) {
     return true;
 }
 
+void MfH264Decoder::ResetForStreamChange() {
+    if (mft_) {
+        mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    }
+}
+
 bool MfH264Decoder::DecodeAnnexB(
     const uint8_t* data, size_t len,
     std::vector<uint8_t>& out_bgra,
-    uint32_t& out_width, uint32_t& out_height)
+    uint32_t& out_width, uint32_t& out_height,
+    bool is_keyframe)
 {
     if (!mft_ || !data || len == 0) return false;
 
@@ -752,53 +760,65 @@ bool MfH264Decoder::DecodeAnnexB(
     HRESULT hr = mft_->ProcessInput(0, in_sample.Get(), 0);
     if (FAILED(hr) && hr != MF_E_NOTACCEPTING) return false;
 
-    bool got_frame = false;
-    for (int iter = 0; iter < 4; ++iter) {
-        MFT_OUTPUT_DATA_BUFFER odb{};
-        odb.dwStreamID = 0;
+    auto drain_once = [&](bool& got_any) {
+        for (int iter = 0; iter < 6; ++iter) {
+            MFT_OUTPUT_DATA_BUFFER odb{};
+            odb.dwStreamID = 0;
 
-        Microsoft::WRL::ComPtr<IMFSample> sample;
-        if (!output_provides_samples_) {
-            Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
-            DWORD bsz = std::max<DWORD>(output_buf_size_, stride_ * height_ * 3 / 2);
-            if (FAILED(MFCreateSample(&sample)) || FAILED(MFCreateMemoryBuffer(bsz, &buf))) break;
-            sample->AddBuffer(buf.Get());
-            odb.pSample = sample.Get();
-        }
-
-        DWORD status = 0;
-        hr = mft_->ProcessOutput(0, 1, &odb, &status);
-        if (odb.pEvents) odb.pEvents->Release();
-
-        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-            ConfigureOutputType();
-            continue;
-        }
-        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr)) {
-            if (output_provides_samples_ && odb.pSample) odb.pSample->Release();
-            break;
-        }
-
-        IMFSample* out_sample = odb.pSample;
-        if (out_sample) {
-            Microsoft::WRL::ComPtr<IMFMediaBuffer> contig;
-            if (SUCCEEDED(out_sample->ConvertToContiguousBuffer(&contig)) && contig) {
-                BYTE* ptr = nullptr;
-                DWORD max_len = 0, cur_len = 0;
-                if (SUCCEEDED(contig->Lock(&ptr, &max_len, &cur_len))) {
-                    uint32_t expected = stride_ * height_ * 3 / 2;
-                    if (cur_len >= expected && width_ > 0 && height_ > 0) {
-                        out_bgra.resize(static_cast<size_t>(width_) * height_ * 4);
-                        ConvertNv12ToBgra(ptr, width_, height_, stride_, out_bgra.data());
-                        out_width = width_;
-                        out_height = height_;
-                        got_frame = true;
-                    }
-                    contig->Unlock();
-                }
+            Microsoft::WRL::ComPtr<IMFSample> sample;
+            if (!output_provides_samples_) {
+                Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
+                DWORD bsz = std::max<DWORD>(output_buf_size_, stride_ * height_ * 3 / 2);
+                if (FAILED(MFCreateSample(&sample)) || FAILED(MFCreateMemoryBuffer(bsz, &buf))) break;
+                sample->AddBuffer(buf.Get());
+                odb.pSample = sample.Get();
             }
-            if (output_provides_samples_) out_sample->Release();
+
+            DWORD status = 0;
+            HRESULT ohr = mft_->ProcessOutput(0, 1, &odb, &status);
+            if (odb.pEvents) odb.pEvents->Release();
+
+            if (ohr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                ConfigureOutputType();
+                continue;
+            }
+            if (ohr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(ohr)) {
+                if (output_provides_samples_ && odb.pSample) odb.pSample->Release();
+                break;
+            }
+
+            IMFSample* out_sample = odb.pSample;
+            if (out_sample) {
+                Microsoft::WRL::ComPtr<IMFMediaBuffer> contig;
+                if (SUCCEEDED(out_sample->ConvertToContiguousBuffer(&contig)) && contig) {
+                    BYTE* ptr = nullptr;
+                    DWORD max_len = 0, cur_len = 0;
+                    if (SUCCEEDED(contig->Lock(&ptr, &max_len, &cur_len))) {
+                        uint32_t expected = stride_ * height_ * 3 / 2;
+                        if (cur_len >= expected && width_ > 0 && height_ > 0) {
+                            out_bgra.resize(static_cast<size_t>(width_) * height_ * 4);
+                            ConvertNv12ToBgra(ptr, width_, height_, stride_, out_bgra.data());
+                            out_width = width_;
+                            out_height = height_;
+                            got_any = true;
+                        }
+                        contig->Unlock();
+                    }
+                }
+                if (output_provides_samples_) out_sample->Release();
+            }
         }
+    };
+
+    bool got_frame = false;
+    drain_once(got_frame);
+
+    // If an IDR keyframe (e.g. right after switching to a static monitor) is held inside the MFT's
+    // reorder queue, force an immediate drain so the new screen renders in 0 frames instead of stalling!
+    if (!got_frame && is_keyframe) {
+        mft_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+        drain_once(got_frame);
+        mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     }
     return got_frame;
 }

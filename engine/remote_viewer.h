@@ -105,6 +105,9 @@ private:
 
     std::mutex dec_mtx_;
     std::vector<uint8_t> decode_bgra_;
+    uint16_t last_in_w_ = 0;
+    uint16_t last_in_h_ = 0;
+    int64_t last_stats_log_ms_ = 0;
 
     mutable std::mutex stats_mtx_;
     ViewerRuntimeStats stats_;

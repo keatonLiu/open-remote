@@ -188,7 +188,9 @@ bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, u
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
-    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+    // Baseline profile guarantees max_num_reorder_frames=0 in SPS so Windows MF H.264 decoder
+    // outputs EVERY frame immediately with ZERO 4-frame DPB buffering lag!
+    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
 
     int32_t max_delay = 0;
     CFNumberRef delayRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &max_delay);
@@ -415,7 +417,8 @@ void MacH264Decoder::Shutdown() {
 bool MacH264Decoder::DecodeAnnexB(
     const uint8_t* data, size_t len,
     std::vector<uint8_t>& out_bgra,
-    uint32_t& out_width, uint32_t& out_height)
+    uint32_t& out_width, uint32_t& out_height,
+    bool /*is_keyframe*/)
 {
     if (!impl_ || !data || len == 0) return false;
 
