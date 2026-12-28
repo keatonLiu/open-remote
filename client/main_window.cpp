@@ -15,6 +15,7 @@
 #include <QLinearGradient>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
@@ -23,6 +24,7 @@
 #include <QRandomGenerator>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSizeGrip>
 #include <QStyle>
 #include <QSysInfo>
 #include <QUuid>
@@ -33,6 +35,61 @@ namespace openremote {
 namespace {
 
 constexpr const char* kSelfDeviceKey = "__SELF__";
+
+// Draggable frameless top title bar integrated inside MainWindow (matches screenshot)
+class FramelessTitleBar : public QFrame {
+public:
+    explicit FramelessTitleBar(QWidget* window, QWidget* parent = nullptr)
+        : QFrame(parent), window_(window) {
+        setObjectName("TopHeaderBar");
+        setFixedHeight(44);
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton && window_) {
+            dragging_ = true;
+            drag_offset_ = e->globalPosition().toPoint() - window_->frameGeometry().topLeft();
+            e->accept();
+            return;
+        }
+        QFrame::mousePressEvent(e);
+    }
+
+    void mouseMoveEvent(QMouseEvent* e) override {
+        if (dragging_ && (e->buttons() & Qt::LeftButton) && window_) {
+            if (window_->isMaximized()) {
+                double ratio = static_cast<double>(e->position().x()) / std::max(1, width());
+                window_->showNormal();
+                drag_offset_ = QPoint(static_cast<int>(window_->width() * ratio), static_cast<int>(e->position().y()));
+            }
+            window_->move(e->globalPosition().toPoint() - drag_offset_);
+            e->accept();
+            return;
+        }
+        QFrame::mouseMoveEvent(e);
+    }
+
+    void mouseReleaseEvent(QMouseEvent* e) override {
+        dragging_ = false;
+        QFrame::mouseReleaseEvent(e);
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton && window_) {
+            if (window_->isMaximized()) window_->showNormal();
+            else window_->showMaximized();
+            e->accept();
+            return;
+        }
+        QFrame::mouseDoubleClickEvent(e);
+    }
+
+private:
+    QWidget* window_ = nullptr;
+    bool dragging_ = false;
+    QPoint drag_offset_;
+};
 
 // Clean custom-painted vector brand logo (matches top-left blue geometric mark)
 class BrandLogoWidget : public QWidget {
@@ -352,6 +409,8 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     setWindowTitle(profile_name_ == "default"
         ? QStringLiteral("OpenRemote")
         : QStringLiteral("OpenRemote [%1]").arg(profile_name_));
+    setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowMinimizeButtonHint |
+                   Qt::WindowMaximizeButtonHint | Qt::WindowSystemMenuHint);
     setWindowIcon(CreateAppIcon());
     resize(1040, 690);
     setMinimumSize(900, 600);
@@ -437,13 +496,11 @@ void MainWindow::BuildUi() {
     outer->setContentsMargins(0, 0, 0, 0);
     outer->setSpacing(0);
 
-    // ================= 1. Unified Top Header Bar (Matches Screenshot) =================
-    auto* top_bar = new QFrame(central);
-    top_bar->setObjectName("TopHeaderBar");
-    top_bar->setFixedHeight(48);
+    // ================= 1. Unified Frameless Title Bar Inside Window (Matches Screenshot) =================
+    auto* top_bar = new FramelessTitleBar(this, central);
     auto* tb_lay = new QHBoxLayout(top_bar);
-    tb_lay->setContentsMargins(16, 0, 14, 0);
-    tb_lay->setSpacing(8);
+    tb_lay->setContentsMargins(16, 0, 0, 0);
+    tb_lay->setSpacing(6);
 
     tb_lay->addWidget(new BrandLogoWidget(top_bar));
     auto* brand_title = new QLabel(QStringLiteral("OpenRemote"), top_bar);
@@ -451,26 +508,56 @@ void MainWindow::BuildUi() {
     tb_lay->addWidget(brand_title);
     tb_lay->addStretch(1);
 
-    top_status_pill_ = new QLabel(QStringLiteral("○ 正在连接信令..."), top_bar);
-    top_status_pill_->setStyleSheet("background-color:#EAEFF7; color:#4E5969; border-radius:11px; padding:4px 10px; font-size:11px; font-weight:600;");
-    tb_lay->addWidget(top_status_pill_);
-
-    auto* top_dev_btn = new QPushButton(QStringLiteral("开始协助"), top_bar);
+    auto* top_dev_btn = new QPushButton(top_bar);
     top_dev_btn->setProperty("class", "TopIconBtn");
-    top_dev_btn->setIcon(MakeVectorIcon("assist", QColor(78, 89, 105), 15));
+    top_dev_btn->setFixedSize(34, 32);
+    top_dev_btn->setIcon(MakeVectorIcon("assist", QColor(78, 89, 105), 16));
+    top_dev_btn->setIconSize(QSize(16, 16));
+    top_dev_btn->setToolTip(QStringLiteral("开始远程协助"));
     connect(top_dev_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(1); });
     tb_lay->addWidget(top_dev_btn);
 
-    auto* top_log_btn = new QPushButton(QStringLiteral("日志"), top_bar);
+    auto* top_log_btn = new QPushButton(top_bar);
     top_log_btn->setProperty("class", "TopIconBtn");
+    top_log_btn->setFixedSize(34, 32);
+    top_log_btn->setIcon(MakeVectorIcon("copy", QColor(78, 89, 105), 16));
+    top_log_btn->setIconSize(QSize(16, 16));
+    top_log_btn->setToolTip(QStringLiteral("实时链路与打洞日志"));
     connect(top_log_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(4); });
     tb_lay->addWidget(top_log_btn);
 
     auto* top_set_btn = new QPushButton(QStringLiteral("≡"), top_bar);
     top_set_btn->setProperty("class", "TopIconBtn");
+    top_set_btn->setFixedSize(34, 32);
     top_set_btn->setToolTip(QStringLiteral("网络与系统设置"));
     connect(top_set_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(3); });
     tb_lay->addWidget(top_set_btn);
+
+    tb_lay->addSpacing(6);
+
+    auto* min_btn = new QPushButton(QStringLiteral("─"), top_bar);
+    min_btn->setProperty("class", "WinCtrlBtn");
+    min_btn->setFixedSize(44, 44);
+    min_btn->setToolTip(QStringLiteral("最小化"));
+    connect(min_btn, &QPushButton::clicked, this, &QWidget::showMinimized);
+    tb_lay->addWidget(min_btn);
+
+    auto* max_btn = new QPushButton(QStringLiteral("□"), top_bar);
+    max_btn->setProperty("class", "WinCtrlBtn");
+    max_btn->setFixedSize(44, 44);
+    max_btn->setToolTip(QStringLiteral("最大化 / 还原"));
+    connect(max_btn, &QPushButton::clicked, this, [this]() {
+        if (isMaximized()) showNormal();
+        else showMaximized();
+    });
+    tb_lay->addWidget(max_btn);
+
+    auto* close_btn = new QPushButton(QStringLiteral("✕"), top_bar);
+    close_btn->setProperty("class", "WinCloseBtn");
+    close_btn->setFixedSize(46, 44);
+    close_btn->setToolTip(QStringLiteral("关闭"));
+    connect(close_btn, &QPushButton::clicked, this, &QWidget::close);
+    tb_lay->addWidget(close_btn);
 
     outer->addWidget(top_bar);
 
@@ -1552,15 +1639,7 @@ void MainWindow::onProbeAndRegister() {
         QString::fromStdString(nat_info_.public_ip), nat_info_.public_port1, nat_text);
 }
 
-void MainWindow::onSignalStateChanged(bool connected) {
-    QString nat_text = nat_info_.ok ? QString::fromStdString(nat_info_.nat_type) : QStringLiteral("探测中");
-    if (connected) {
-        top_status_pill_->setText(QStringLiteral("● 在线 · NAT: %1").arg(nat_text));
-        top_status_pill_->setStyleSheet("background-color:#DCFCE7; color:#15803D; border-radius:11px; padding:4px 10px; font-size:11px; font-weight:700;");
-    } else {
-        top_status_pill_->setText(QStringLiteral("○ 信令离线"));
-        top_status_pill_->setStyleSheet("background-color:#FFE4E6; color:#BE123C; border-radius:11px; padding:4px 10px; font-size:11px; font-weight:600;");
-    }
+void MainWindow::onSignalStateChanged(bool /*connected*/) {
     RebuildDeviceViews();
     RefreshSelectedDeviceHero();
 }

@@ -172,11 +172,16 @@ QWidget {
     font-size: 13px;
 }
 
-#CentralRoot, #ContentStack, QWidget[page="true"] {
+#CentralRoot {
+    background-color: #FFFFFF;
+    border: 1px solid #D8E0EC;
+}
+
+#ContentStack, QWidget[page="true"] {
     background-color: #FFFFFF;
 }
 
-/* ==================== Unified Top Window Header ==================== */
+/* ==================== Unified Frameless Title Bar (Inside Window) ==================== */
 #TopHeaderBar {
     background-color: #F4F6FA;
     border-bottom: 1px solid #EAEEF4;
@@ -193,15 +198,43 @@ QPushButton[class="TopIconBtn"] {
     background-color: transparent;
     color: #4E5969;
     border: none;
-    border-radius: 7px;
-    padding: 5px 10px;
-    font-size: 13px;
+    border-radius: 6px;
+    padding: 0px;
+    font-size: 15px;
     font-weight: 500;
 }
 
 QPushButton[class="TopIconBtn"]:hover {
     background-color: #E7EDF6;
     color: #111827;
+}
+
+QPushButton[class="WinCtrlBtn"] {
+    background-color: transparent;
+    color: #4E5969;
+    border: none;
+    border-radius: 0px;
+    font-size: 14px;
+    font-weight: 500;
+}
+
+QPushButton[class="WinCtrlBtn"]:hover {
+    background-color: #E5EBF5;
+    color: #111827;
+}
+
+QPushButton[class="WinCloseBtn"] {
+    background-color: transparent;
+    color: #4E5969;
+    border: none;
+    border-radius: 0px;
+    font-size: 15px;
+    font-weight: 500;
+}
+
+QPushButton[class="WinCloseBtn"]:hover {
+    background-color: #E81123;
+    color: #FFFFFF;
 }
 
 /* ==================== Sidebar (Light Frost Grey-Blue) ==================== */

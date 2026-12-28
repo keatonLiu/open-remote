@@ -93,9 +93,6 @@ private:
     bool ignore_next_host_clip_ = false;
     QString last_host_clip_;
 
-    // Top Header Bar
-    QLabel* top_status_pill_ = nullptr;
-
     // Left Sidebar (Screenshot-matched)
     QVBoxLayout* sidebar_devices_layout_ = nullptr;
     QPushButton* nav_all_devices_btn_ = nullptr;
