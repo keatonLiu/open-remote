@@ -26,7 +26,7 @@
 - `engine/`：Windows（DXGI / Media Foundation / SendInput / Privacy Screen）与 macOS（ScreenCaptureKit / VideoToolbox / CGEvent / Privacy Screen）原生引擎及 `RemoteHost` / `RemoteViewer` 会话引擎
 - `client/`：Qt 6 现代浅色客户端 UI（左侧设备导航与右侧详情主屏、收藏与历史、网络设置、顶部悬浮延时监控浮窗、悬浮控制中心与视频画布）
 - `server/`：跨平台 C++ 单二进制信令/STUN/Relay 服务端（`src/main.cpp`）与零依赖 Python 3 便携版（`signal_relay_server.py`）
-- `.github/workflows/build-all.yml`：GitHub Actions 全平台自动化构建工作流（Windows x64、macOS Universal、Linux Server）
+- `.github/workflows/build-all.yml`：GitHub Actions 自动化构建工作流（Windows x86_64、macOS arm64）
 
 ## 部署自建服务端（Linux / Windows）
 
@@ -69,3 +69,12 @@ chmod +x build_macos.sh
 xattr -cr /Applications/UURemote.app
 ```
 若需作为被控端，请在 **系统设置 → 隐私与安全性** 中授予 **屏幕录制** 与 **辅助功能** 权限。
+
+## 许可协议 (License)
+
+本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE) 开源协议：
+
+- **允许**：个人学习、技术研究、兴趣项目及非商业机构在非商业目的下使用、修改或 Fork 本项目；
+- **严禁商业用途**：未经版权方（`keatonLiu`）书面商业授权，**禁止将本项目或其任何 Fork、修改版、衍生作品用于任何商业用途**（包括但不限于商业产品集成、收费/订阅制 SaaS 或远控服务、企业商业化部署及任何形式的商业二次分发）。
+
+> Required Notice: Copyright (c) 2026 keatonLiu (https://github.com/keatonLiu/open-remote)
