@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <QCoreApplication>
+#include <QProcess>
 #endif
 
 #ifdef __APPLE__
@@ -623,6 +624,28 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     host_stats_timer_.start();
 
     QTimer::singleShot(150, this, &MainWindow::onProbeAndRegister);
+#ifdef _WIN32
+    QTimer::singleShot(350, this, [this]() {
+        QString exePath = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+        QProcess proc;
+        proc.start(QStringLiteral("netsh"),
+                   {QStringLiteral("advfirewall"), QStringLiteral("firewall"),
+                    QStringLiteral("show"), QStringLiteral("rule"),
+                    QStringLiteral("name=OpenRemote"), QStringLiteral("verbose")});
+        proc.waitForFinished(1500);
+        QString out = QString::fromLocal8Bit(proc.readAllStandardOutput());
+        if (proc.exitCode() == 0 && out.contains(exePath, Qt::CaseInsensitive)) {
+            return; // Rule already present for this exact executable path
+        }
+        onAppendLog(QStringLiteral("[防火墙] 检测到尚未添加 Windows 防火墙入站放行规则，正在自动请求放行以启用 UDP P2P..."));
+        QString args = QStringLiteral(
+            "/c netsh advfirewall firewall delete rule name=\"OpenRemote\" >nul 2>&1 & "
+            "netsh advfirewall firewall add rule name=\"OpenRemote\" dir=in action=allow program=\"%1\" enable=yes profile=any edge=yes")
+            .arg(exePath);
+        std::wstring wargs = args.toStdWString();
+        ShellExecuteW(nullptr, L"runas", L"cmd.exe", wargs.c_str(), nullptr, SW_HIDE);
+    });
+#endif
 #ifdef __APPLE__
     QTimer::singleShot(280, this, [this]() { ShowMacPermissionOnboardingIfNeeded(this); });
 #endif
@@ -1423,7 +1446,7 @@ void MainWindow::BuildUi() {
         QString exePath = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
         QString args = QStringLiteral(
             "/c netsh advfirewall firewall delete rule name=\"OpenRemote\" >nul 2>&1 & "
-            "netsh advfirewall firewall add rule name=\"OpenRemote\" dir=in action=allow program=\"%1\" enable=yes profile=any")
+            "netsh advfirewall firewall add rule name=\"OpenRemote\" dir=in action=allow program=\"%1\" enable=yes profile=any edge=yes")
             .arg(exePath);
         std::wstring wargs = args.toStdWString();
         HINSTANCE res = ShellExecuteW(nullptr, L"runas", L"cmd.exe", wargs.c_str(), nullptr, SW_HIDE);

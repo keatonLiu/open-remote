@@ -429,7 +429,7 @@ bool MfH264Encoder::ConfigureTypes(uint32_t width, uint32_t height, uint32_t fps
     out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
     out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_kbps * 1000u);
     out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+    out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
     MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, width, height);
     MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps, 1);
     MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
@@ -812,14 +812,7 @@ bool MfH264Decoder::DecodeAnnexB(
 
     bool got_frame = false;
     drain_once(got_frame);
-
-    // If an IDR keyframe (e.g. right after switching to a static monitor) is held inside the MFT's
-    // reorder queue, force an immediate drain so the new screen renders in 0 frames instead of stalling!
-    if (!got_frame && is_keyframe) {
-        mft_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-        drain_once(got_frame);
-        mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-    }
+    (void)is_keyframe;
     return got_frame;
 }
 
