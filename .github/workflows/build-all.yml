@@ -1,0 +1,110 @@
+name: Build UURemote (Windows & macOS & Linux)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Windows x64 (Qt6 + MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6.5.3 MSVC qtbase via aqt
+        shell: pwsh
+        run: |
+          pip install -q aqtinstall
+          python -m aqt install-qt windows desktop 6.5.3 win64_msvc2019_64 -O C:\Qt --archives qtbase
+
+      - name: Configure, Build & Package Windows Release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $qtDir = "C:\Qt\6.5.3\msvc2019_64"
+
+          $bat = @"
+          @echo off
+          call "$vcvars"
+          if errorlevel 1 exit /b 1
+          cmake -S . -B build_win -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$qtDir"
+          if errorlevel 1 exit /b 1
+          cmake --build build_win --parallel
+          if errorlevel 1 exit /b 1
+          "@
+          Set-Content -Path build_ci.bat -Value $bat -Encoding ASCII
+          cmd.exe /c build_ci.bat
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path dist_win\UURemote-Windows-x64 | Out-Null
+          Copy-Item build_win\UURemote.exe dist_win\UURemote-Windows-x64\
+          Copy-Item build_win\uuremote_server.exe dist_win\UURemote-Windows-x64\
+          Copy-Item build_win\uuremote_selftest.exe dist_win\UURemote-Windows-x64\
+          & "$qtDir\bin\windeployqt.exe" --release --no-translations --no-opengl-sw --no-system-d3d-compiler dist_win\UURemote-Windows-x64\UURemote.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Compress-Archive -Path dist_win\UURemote-Windows-x64\* -DestinationPath dist_win\UURemote-Windows-x64.zip -Force
+
+      - name: Upload Windows ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UURemote-Windows-x64
+          path: dist_win/UURemote-Windows-x64.zip
+
+  build-macos:
+    name: macOS ${{ matrix.arch }} (Qt6 + VideoToolbox)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6, CMake & Ninja via Homebrew
+        run: |
+          brew install qt@6 ninja cmake
+
+      - name: Build UURemote.app and package DMG
+        run: |
+          chmod +x build_macos.sh
+          ./build_macos.sh
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UURemote-macOS-${{ matrix.arch }}
+          path: dist_macos/*.dmg
+
+  build-linux-server:
+    name: Linux x64 Server (C++ Signaling + STUN + Relay)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile uuremote_server
+        run: |
+          mkdir -p dist_linux
+          g++ -O3 -std=c++17 -pthread -Icommon server/src/main.cpp -o dist_linux/uuremote_server
+          chmod +x dist_linux/uuremote_server
+
+      - name: Upload Linux Server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uuremote_server-linux-x64
+          path: dist_linux/uuremote_server
