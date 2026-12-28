@@ -8,7 +8,7 @@
 
 #include "udp_transport.h"
 
-namespace uuremote {
+namespace openremote {
 
 struct IncomingCallInfo {
     QString session_id;
@@ -85,4 +85,4 @@ private:
     bool auto_reconnect_ = false;
 };
 
-} // namespace uuremote
+} // namespace openremote

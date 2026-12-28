@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace uuremote {
+namespace openremote {
 
 // macOS Apple VideoToolbox Hardware-Accelerated Low-Latency H.264 Encoder
 // Outputs standard Annex-B H.264 stream (SPS/PPS + IDR/Slice) 100% compatible with Windows Media Foundation.
@@ -58,4 +58,4 @@ private:
     Impl* impl_ = nullptr;
 };
 
-} // namespace uuremote
+} // namespace openremote

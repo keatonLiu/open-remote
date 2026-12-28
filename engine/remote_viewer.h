@@ -14,7 +14,7 @@
 #include "protocol.h"
 #include "udp_transport.h"
 
-namespace uuremote {
+namespace openremote {
 
 struct ViewerRuntimeStats {
     TransportStats transport;
@@ -117,4 +117,4 @@ private:
     uint64_t dropped_frames_ = 0;
 };
 
-} // namespace uuremote
+} // namespace openremote

@@ -45,20 +45,20 @@ jobs:
           cmd.exe /c build_ci.bat
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          New-Item -ItemType Directory -Force -Path dist_win\UURemote-Windows-x86_64 | Out-Null
-          Copy-Item build_win\UURemote.exe dist_win\UURemote-Windows-x86_64\
-          Copy-Item build_win\uuremote_server.exe dist_win\UURemote-Windows-x86_64\
-          Copy-Item build_win\uuremote_selftest.exe dist_win\UURemote-Windows-x86_64\
-          & "$qtDir\bin\windeployqt.exe" --release --no-translations --no-opengl-sw --no-system-d3d-compiler dist_win\UURemote-Windows-x86_64\UURemote.exe
+          New-Item -ItemType Directory -Force -Path dist_win\OpenRemote-Windows-x86_64 | Out-Null
+          Copy-Item build_win\OpenRemote.exe dist_win\OpenRemote-Windows-x86_64\
+          Copy-Item build_win\openremote_server.exe dist_win\OpenRemote-Windows-x86_64\
+          Copy-Item build_win\openremote_selftest.exe dist_win\OpenRemote-Windows-x86_64\
+          & "$qtDir\bin\windeployqt.exe" --release --no-translations --no-opengl-sw --no-system-d3d-compiler dist_win\OpenRemote-Windows-x86_64\OpenRemote.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          Compress-Archive -Path dist_win\UURemote-Windows-x86_64\* -DestinationPath dist_win\UURemote-Windows-x86_64.zip -Force
+          Compress-Archive -Path dist_win\OpenRemote-Windows-x86_64\* -DestinationPath dist_win\OpenRemote-Windows-x86_64.zip -Force
 
       - name: Upload Windows x86_64 ZIP artifact
         uses: actions/upload-artifact@v4
         with:
-          name: UURemote-Windows-x86_64
-          path: dist_win/UURemote-Windows-x86_64.zip
+          name: OpenRemote-Windows-x86_64
+          path: dist_win/OpenRemote-Windows-x86_64.zip
 
   build-macos-arm64:
     name: macOS arm64 (Self-Hosted Apple Silicon)
@@ -87,9 +87,9 @@ jobs:
 
           if [ -z "$QT_PREFIX" ]; then
             echo "Qt 6 not found locally; installing Qt 6.8.3 qtbase via aqt into $HOME/Qt ..."
-            python3 -m venv "$HOME/.uuremote_aqt_venv"
-            "$HOME/.uuremote_aqt_venv/bin/pip" install -q aqtinstall
-            "$HOME/.uuremote_aqt_venv/bin/python" -m aqt install-qt mac desktop 6.8.3 clang_64 -O "$HOME/Qt" --archives qtbase
+            python3 -m venv "$HOME/.openremote_aqt_venv"
+            "$HOME/.openremote_aqt_venv/bin/pip" install -q aqtinstall
+            "$HOME/.openremote_aqt_venv/bin/python" -m aqt install-qt mac desktop 6.8.3 clang_64 -O "$HOME/Qt" --archives qtbase
             QMAKE_BIN="$(find "$HOME/Qt/6.8.3" -maxdepth 3 -name qmake -type f | head -n 1)"
             QT_PREFIX="$(dirname "$(dirname "$QMAKE_BIN")")"
           fi
@@ -121,7 +121,7 @@ jobs:
                       pass
           PY
 
-      - name: Build macOS arm64 UURemote.app and package DMG
+      - name: Build macOS arm64 OpenRemote.app and package DMG
         env:
           OSX_ARCHS: "arm64"
         run: |
@@ -133,5 +133,5 @@ jobs:
       - name: Upload macOS arm64 DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: UURemote-macOS-arm64
-          path: dist_macos/UURemote-macOS-arm64.dmg
+          name: OpenRemote-macOS-arm64
+          path: dist_macos/OpenRemote-macOS-arm64.dmg

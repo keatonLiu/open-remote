@@ -1,5 +1,5 @@
 // Automated end-to-end test:
-//  1) Dual-port STUN NAT probe against live uuremote_server
+//  1) Dual-port STUN NAT probe against live openremote_server
 //  2) Host + Viewer simultaneous P2P UDP hole punching
 //  3) Real DXGI screen capture -> Media Foundation H.264 encode -> UDP frag + XOR FEC -> H.264 decode
 //  4) Multi-display list sync (PKT_DISPLAY_LIST) + Auto clipboard sync (PKT_CLIPBOARD)
@@ -14,7 +14,7 @@
 #include "remote_viewer.h"
 #include "udp_transport.h"
 
-using namespace uuremote;
+using namespace openremote;
 
 int main(int argc, char** argv) {
     std::string server_ip = (argc > 1) ? argv[1] : "127.0.0.1";

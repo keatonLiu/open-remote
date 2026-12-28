@@ -14,7 +14,7 @@
 #include "protocol.h"
 #include "udp_transport.h"
 
-namespace uuremote {
+namespace openremote {
 
 struct HostSessionConfig {
     uint32_t target_fps = 60;
@@ -107,4 +107,4 @@ private:
     uint64_t nack_rtx_sent_ = 0;
 };
 
-} // namespace uuremote
+} // namespace openremote

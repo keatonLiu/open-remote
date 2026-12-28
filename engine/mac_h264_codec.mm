@@ -9,7 +9,7 @@
 #include <cstring>
 #include <mutex>
 
-namespace uuremote {
+namespace openremote {
 
 namespace {
 
@@ -416,4 +416,4 @@ bool MacH264Decoder::DecodeAnnexB(
     return true;
 }
 
-} // namespace uuremote
+} // namespace openremote

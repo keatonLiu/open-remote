@@ -19,7 +19,7 @@
 #include "udp_transport.h"
 #include "video_window.h"
 
-namespace uuremote {
+namespace openremote {
 
 struct SavedDevice {
     QString device_id;
@@ -152,4 +152,4 @@ private:
     QTimer host_stats_timer_;
 };
 
-} // namespace uuremote
+} // namespace openremote

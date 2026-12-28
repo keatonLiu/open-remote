@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$Root = "D:\ProgramData\UURemote"
+$Root = $PSScriptRoot
 $BuildDir = Join-Path $Root "build"
 $DistDir  = Join-Path $Root "dist"
 $QtDir    = Join-Path $Root "third_party\Qt\6.5.3\msvc2019_64"
@@ -8,7 +8,7 @@ $VsDevCmd = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\A
 $CmakeExe = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 $NinjaExe = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
 
-Write-Host "=== Configuring & Building UURemote (Release, MSVC 2019 + Qt 6.5.3) ===" -ForegroundColor Cyan
+Write-Host "=== Configuring & Building OpenRemote (Release, MSVC 2019 + Qt 6.5.3) ===" -ForegroundColor Cyan
 
 $batPath = Join-Path $Root "build_step.bat"
 $batContent = @"
@@ -29,12 +29,12 @@ if ($rc -ne 0) { throw "Build failed with exit code $rc" }
 
 Write-Host "=== Packaging standalone binaries to $DistDir ===" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
-Copy-Item -Force (Join-Path $BuildDir "UURemote.exe") $DistDir
-Copy-Item -Force (Join-Path $BuildDir "uuremote_server.exe") $DistDir
-Copy-Item -Force (Join-Path $BuildDir "uuremote_selftest.exe") $DistDir
+Copy-Item -Force (Join-Path $BuildDir "OpenRemote.exe") $DistDir
+Copy-Item -Force (Join-Path $BuildDir "openremote_server.exe") $DistDir
+Copy-Item -Force (Join-Path $BuildDir "openremote_selftest.exe") $DistDir
 
 $WinDeployQt = Join-Path $QtDir "bin\windeployqt.exe"
-& $WinDeployQt --release --no-translations --no-opengl-sw --no-system-d3d-compiler (Join-Path $DistDir "UURemote.exe")
+& $WinDeployQt --release --no-translations --no-opengl-sw --no-system-d3d-compiler (Join-Path $DistDir "OpenRemote.exe")
 if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
 
 Write-Host "=== DONE! Standalone outputs in $DistDir ===" -ForegroundColor Green

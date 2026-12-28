@@ -30,11 +30,11 @@ struct SharedFrameBox {
 
 } // namespace
 
-@interface UURemoteSCStreamOutput : NSObject <SCStreamOutput>
+@interface OpenRemoteSCStreamOutput : NSObject <SCStreamOutput>
 @property (nonatomic, assign) SharedFrameBox* frameBox;
 @end
 
-@implementation UURemoteSCStreamOutput
+@implementation OpenRemoteSCStreamOutput
 
 - (void)stream:(SCStream*)stream
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
@@ -71,11 +71,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 @end
 
-namespace uuremote {
+namespace openremote {
 
 struct MacScreenCapturer::Impl {
     SCStream* stream = nil;
-    UURemoteSCStreamOutput* output = nil;
+    OpenRemoteSCStreamOutput* output = nil;
     dispatch_queue_t queue = nil;
     SharedFrameBox box;
     uint64_t last_seq = 0;
@@ -129,7 +129,7 @@ bool MacScreenCapturer::Initialize(int output_index) {
             // Exclude our own Privacy Screen overlay windows from ScreenCaptureKit!
             NSMutableArray<SCWindow*>* excl = [NSMutableArray array];
             for (SCWindow* w in content.windows) {
-                if (w.title && [w.title isEqualToString:@"UURemotePrivacyOverlay"]) {
+                if (w.title && [w.title isEqualToString:@"OpenRemotePrivacyOverlay"]) {
                     [excl addObject:w];
                 }
             }
@@ -161,8 +161,8 @@ bool MacScreenCapturer::Initialize(int output_index) {
     cfg.showsCursor = NO; // Use 0ms local hardware cursor on controller to eliminate cursor lag/ghosting
     cfg.queueDepth = 3;
 
-    impl_->queue = dispatch_queue_create("com.uuremote.screencapture", DISPATCH_QUEUE_SERIAL);
-    impl_->output = [[UURemoteSCStreamOutput alloc] init];
+    impl_->queue = dispatch_queue_create("com.openremote.screencapture", DISPATCH_QUEUE_SERIAL);
+    impl_->output = [[OpenRemoteSCStreamOutput alloc] init];
     impl_->output.frameBox = &impl_->box;
     impl_->stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:nil];
 
@@ -232,4 +232,4 @@ bool MacScreenCapturer::Capture(CapturedFrame& out_frame, int timeout_ms, bool f
     return true;
 }
 
-} // namespace uuremote
+} // namespace openremote

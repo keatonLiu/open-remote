@@ -39,7 +39,7 @@ if [ -z "$QT_PREFIX" ]; then
 fi
 echo "Using Qt 6 at: $QT_PREFIX"
 
-echo "=== [2/4] Configuring & Building UURemote.app (Release) ==="
+echo "=== [2/4] Configuring & Building OpenRemote.app (Release) ==="
 GEN="Unix Makefiles"
 if command -v ninja >/dev/null 2>&1; then
     GEN="Ninja"
@@ -56,31 +56,31 @@ cmake --build "$BUILD_DIR" --parallel
 echo "=== [3/4] Bundling Qt frameworks with macdeployqt & ad-hoc codesign ==="
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR"
-cp -R "$BUILD_DIR/UURemote.app" "$DIST_DIR/UURemote.app"
+cp -R "$BUILD_DIR/OpenRemote.app" "$DIST_DIR/OpenRemote.app"
 
-"$QT_PREFIX/bin/macdeployqt" "$DIST_DIR/UURemote.app" -verbose=1
+"$QT_PREFIX/bin/macdeployqt" "$DIST_DIR/OpenRemote.app" -verbose=1
 
 # When building single-arch (e.g. arm64), thin bundled Universal Qt frameworks & plugins to reduce DMG size
 if [[ "$OSX_ARCHS" != *";"* ]]; then
     echo "Thinning bundled Mach-O frameworks/plugins to $OSX_ARCHS..."
-    find "$DIST_DIR/UURemote.app/Contents/Frameworks" "$DIST_DIR/UURemote.app/Contents/PlugIns" -type f 2>/dev/null | while read -r bin; do
+    find "$DIST_DIR/OpenRemote.app/Contents/Frameworks" "$DIST_DIR/OpenRemote.app/Contents/PlugIns" -type f 2>/dev/null | while read -r bin; do
         if /usr/bin/lipo -info "$bin" 2>/dev/null | grep -q "Architectures in the fat file:.*$OSX_ARCHS"; then
             /usr/bin/lipo -thin "$OSX_ARCHS" "$bin" -output "${bin}.thin" && mv "${bin}.thin" "$bin"
         fi
     done
 fi
 
-/usr/bin/codesign --force --deep --sign - "$DIST_DIR/UURemote.app"
-/usr/bin/lipo -info "$DIST_DIR/UURemote.app/Contents/MacOS/UURemote"
+/usr/bin/codesign --force --deep --sign - "$DIST_DIR/OpenRemote.app"
+/usr/bin/lipo -info "$DIST_DIR/OpenRemote.app/Contents/MacOS/OpenRemote"
 
-echo "=== [4/4] Creating UURemote-macOS-${PKG_ARCH}.dmg ==="
+echo "=== [4/4] Creating OpenRemote-macOS-${PKG_ARCH}.dmg ==="
 DMG_STAGE="$DIST_DIR/dmg_stage"
 mkdir -p "$DMG_STAGE"
-cp -R "$DIST_DIR/UURemote.app" "$DMG_STAGE/"
+cp -R "$DIST_DIR/OpenRemote.app" "$DMG_STAGE/"
 ln -s /Applications "$DMG_STAGE/Applications"
 
-DMG_OUT="$DIST_DIR/UURemote-macOS-${PKG_ARCH}.dmg"
-hdiutil create -volname "UURemote" \
+DMG_OUT="$DIST_DIR/OpenRemote-macOS-${PKG_ARCH}.dmg"
+hdiutil create -volname "OpenRemote" \
     -srcfolder "$DMG_STAGE" \
     -ov -format UDZO \
     "$DMG_OUT"
@@ -89,6 +89,6 @@ rm -rf "$DMG_STAGE"
 echo ""
 echo "========================================================"
 echo " SUCCESS! macOS App & DMG ready:"
-echo "   App : $DIST_DIR/UURemote.app"
+echo "   App : $DIST_DIR/OpenRemote.app"
 echo "   DMG : $DMG_OUT"
 echo "========================================================"

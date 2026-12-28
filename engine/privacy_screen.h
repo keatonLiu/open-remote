@@ -3,7 +3,7 @@
 #include <atomic>
 #include <cstdint>
 
-namespace uuremote {
+namespace openremote {
 
 struct DisplayRect {
     int32_t left = 0;
@@ -33,4 +33,4 @@ private:
     bool supported_ = true;
 };
 
-} // namespace uuremote
+} // namespace openremote

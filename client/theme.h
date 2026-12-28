@@ -14,7 +14,7 @@
 #include <QStyleOption>
 #include <QVariantAnimation>
 
-namespace uuremote {
+namespace openremote {
 
 // Multi-DPI crisp vector application icon (Taskbar, Titlebar, Alt+Tab, Dock)
 inline QIcon CreateAppIcon() {
@@ -157,7 +157,7 @@ public:
     }
 };
 
-inline QString GetUURemoteLightStyleSheet() {
+inline QString GetOpenRemoteLightStyleSheet() {
     // IMPORTANT: In Qt QSS, dynamic properties set via setProperty("class", "X")
     // MUST use attribute selectors [class="X"], NOT CSS dot syntax .X!
     return QStringLiteral(R"(
@@ -606,8 +606,8 @@ QPushButton[class="TileDangerBtn"]:hover {
 )");
 }
 
-inline QString GetUURemoteDarkStyleSheet() {
-    return GetUURemoteLightStyleSheet();
+inline QString GetOpenRemoteDarkStyleSheet() {
+    return GetOpenRemoteLightStyleSheet();
 }
 
-} // namespace uuremote
+} // namespace openremote

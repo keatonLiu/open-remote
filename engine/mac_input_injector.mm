@@ -3,7 +3,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 
-namespace uuremote {
+namespace openremote {
 
 namespace {
 
@@ -141,4 +141,4 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
     }
 }
 
-} // namespace uuremote
+} // namespace openremote

@@ -13,7 +13,7 @@
 #pragma comment(lib, "wmcodecdspuuid.lib")
 #pragma comment(lib, "ole32.lib")
 
-namespace uuremote {
+namespace openremote {
 
 namespace {
 
@@ -562,4 +562,4 @@ bool MfH264Decoder::DecodeAnnexB(
     return got_frame;
 }
 
-} // namespace uuremote
+} // namespace openremote

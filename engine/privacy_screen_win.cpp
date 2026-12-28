@@ -13,7 +13,7 @@
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
 #endif
 
-namespace uuremote {
+namespace openremote {
 
 struct PrivacyScreenController::Impl {
     std::thread ui_thread;
@@ -40,7 +40,7 @@ struct PrivacyScreenController::Impl {
                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                      CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
             HGDIOBJ old = SelectObject(hdc, font);
-            const wchar_t* text = L"UURemote 隐私屏保护已开启\n物理屏幕已隐藏，远程控制不受影响";
+            const wchar_t* text = L"OpenRemote 隐私屏保护已开启\n物理屏幕已隐藏，远程控制不受影响";
             DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
             SelectObject(hdc, old);
             DeleteObject(font);
@@ -77,7 +77,7 @@ struct PrivacyScreenController::Impl {
         affinity_ok = false;
 
         ui_thread = std::thread([this]() {
-            static const wchar_t* kClassName = L"UURemotePrivacyScreenOverlayWnd";
+            static const wchar_t* kClassName = L"OpenRemotePrivacyScreenOverlayWnd";
             WNDCLASSEXW wc{};
             wc.cbSize = sizeof(wc);
             wc.lpfnWndProc = &Impl::WndProc;
@@ -96,7 +96,7 @@ struct PrivacyScreenController::Impl {
             }
 
             DWORD ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE;
-            HWND h = CreateWindowExW(ex, kClassName, L"UURemotePrivacyScreen",
+            HWND h = CreateWindowExW(ex, kClassName, L"OpenRemotePrivacyScreen",
                                      WS_POPUP, vx, vy, vw, vh,
                                      nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
             bool aff = false;
@@ -169,4 +169,4 @@ bool PrivacyScreenController::SetEnabled(bool enable) {
     }
 }
 
-} // namespace uuremote
+} // namespace openremote

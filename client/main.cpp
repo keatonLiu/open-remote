@@ -8,9 +8,9 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName("OpenRemote");
     app.setOrganizationName("OpenRemote");
-    app.setStyle(new uuremote::OpenRemoteStyle());
-    app.setWindowIcon(uuremote::CreateAppIcon());
-    app.setStyleSheet(uuremote::GetUURemoteLightStyleSheet());
+    app.setStyle(new openremote::OpenRemoteStyle());
+    app.setWindowIcon(openremote::CreateAppIcon());
+    app.setStyleSheet(openremote::GetOpenRemoteLightStyleSheet());
 
     QCommandLineParser parser;
     parser.setApplicationDescription("OpenRemote - Low-Latency P2P Remote Desktop (Qt 6)");
@@ -21,7 +21,7 @@ int main(int argc, char* argv[]) {
     parser.addOption(profileOpt);
     parser.process(app);
 
-    uuremote::MainWindow win(parser.value(profileOpt));
+    openremote::MainWindow win(parser.value(profileOpt));
     win.show();
     return app.exec();
 }

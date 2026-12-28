@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-UURemote Signaling + STUN/NAT-Detect + UDP Relay Server (Zero-dependency Python 3)
+OpenRemote Signaling + STUN/NAT-Detect + UDP Relay Server (Zero-dependency Python 3)
 100% protocol-compatible with the C++ server (server/src/main.cpp).
 Deploy on Beijing Alibaba Cloud 200Mbps Linux with:
     python3 signal_relay_server.py --signal-port 21116 --stun1 21115 --stun2 21118 --relay-port 21117
@@ -288,7 +288,7 @@ async def main_async(args):
     tr, relay_proto = await loop.create_datagram_endpoint(RelayProtocol, local_addr=(args.bind, args.relay_port))
 
     print(f"========================================================")
-    print(f" UURemote Server Ready (Python3 Portable Edition)")
+    print(f" OpenRemote Server Ready (Python3 Portable Edition)")
     print(f"  Signaling TCP : {args.bind}:{args.signal_port}")
     print(f"  STUN UDP #1   : {args.bind}:{args.stun1}")
     print(f"  STUN UDP #2   : {args.bind}:{args.stun2}")
@@ -312,7 +312,7 @@ async def main_async(args):
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description="UURemote Signaling + STUN + Relay Server")
+    p = argparse.ArgumentParser(description="OpenRemote Signaling + STUN + Relay Server")
     p.add_argument("--bind", default="0.0.0.0")
     p.add_argument("--signal-port", type=int, default=21116)
     p.add_argument("--stun1", type=int, default=21115)

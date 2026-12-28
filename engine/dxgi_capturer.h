@@ -8,7 +8,7 @@
 
 #include "privacy_screen.h"
 
-namespace uuremote {
+namespace openremote {
 
 struct CapturedFrame {
     uint32_t width = 0;
@@ -58,4 +58,4 @@ private:
     std::vector<uint8_t> last_bgra_;
 };
 
-} // namespace uuremote
+} // namespace openremote

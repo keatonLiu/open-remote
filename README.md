@@ -38,8 +38,8 @@
 启动方式（二选一）：
 - **C++ 高性能版（Linux）**：
   ```bash
-  g++ -O3 -std=c++17 -pthread -Icommon server/src/main.cpp -o uuremote_server
-  ./uuremote_server --signal-port 21116 --stun1 21115 --stun2 21118 --relay-port 21117
+  g++ -O3 -std=c++17 -pthread -Icommon server/src/main.cpp -o openremote_server
+  ./openremote_server --signal-port 21116 --stun1 21115 --stun2 21118 --relay-port 21117
   ```
 - **Python 3 便携版**：
   ```bash
@@ -54,8 +54,8 @@
 ```
 编译与独立运行时产物输出至 `dist/`。支持多实例参数测试：
 ```powershell
-.\dist\UURemote.exe --profile host
-.\dist\UURemote.exe --profile viewer
+.\dist\OpenRemote.exe --profile host
+.\dist\OpenRemote.exe --profile viewer
 ```
 
 ### macOS (Xcode Command Line Tools + Qt 6)
@@ -66,7 +66,7 @@ chmod +x build_macos.sh
 默认构建原生 `.app` 与 `.dmg` 至 `dist_macos/`；指定 `OSX_ARCHS="arm64;x86_64"` 可构建 Apple Silicon + Intel 通用版 `.dmg`。
 首次安装未公证构建时可执行：
 ```bash
-xattr -cr /Applications/UURemote.app
+xattr -cr /Applications/OpenRemote.app
 ```
 若需作为被控端，请在 **系统设置 → 隐私与安全性** 中授予 **屏幕录制** 与 **辅助功能** 权限。
 

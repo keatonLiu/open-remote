@@ -5,7 +5,7 @@
 
 #include "privacy_screen.h"
 
-namespace uuremote {
+namespace openremote {
 
 struct CapturedFrame {
     uint32_t width = 0;
@@ -44,4 +44,4 @@ private:
     DisplayRect active_rect_{};
 };
 
-} // namespace uuremote
+} // namespace openremote

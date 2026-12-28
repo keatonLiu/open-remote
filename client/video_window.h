@@ -14,7 +14,7 @@
 
 #include "remote_viewer.h"
 
-namespace uuremote {
+namespace openremote {
 
 // 4-bar signal strength icon matching screenshot (green/amber/red by RTT)
 class SignalBarsWidget : public QWidget {
@@ -170,4 +170,4 @@ private:
     QTimer stats_timer_;
 };
 
-} // namespace uuremote
+} // namespace openremote

@@ -3,7 +3,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 
-namespace uuremote {
+namespace openremote {
 
 SignalClient::SignalClient(QObject* parent) : QObject(parent) {
     connect(&socket_, &QTcpSocket::connected, this, &SignalClient::onSocketConnected);
@@ -219,4 +219,4 @@ void SignalClient::HandleLine(const QByteArray& line) {
     }
 }
 
-} // namespace uuremote
+} // namespace openremote

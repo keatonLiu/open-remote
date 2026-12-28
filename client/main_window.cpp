@@ -28,7 +28,7 @@
 #include <QUuid>
 #include <QVBoxLayout>
 
-namespace uuremote {
+namespace openremote {
 
 namespace {
 
@@ -1758,4 +1758,4 @@ void MainWindow::onAppendLog(const QString& msg) {
     log_edit_->appendPlainText(QStringLiteral("[%1] %2").arg(ts, msg));
 }
 
-} // namespace uuremote
+} // namespace openremote

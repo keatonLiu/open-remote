@@ -8,7 +8,7 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
 
-namespace uuremote {
+namespace openremote {
 
 namespace {
 uint64_t NowUs() {
@@ -280,4 +280,4 @@ bool DxgiScreenCapturer::Capture(CapturedFrame& out_frame, int timeout_ms, bool 
     return !out_frame.bgra.empty();
 }
 
-} // namespace uuremote
+} // namespace openremote

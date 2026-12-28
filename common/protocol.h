@@ -3,9 +3,9 @@
 #include <cstdint>
 #include <cstring>
 
-namespace uuremote {
+namespace openremote {
 
-constexpr uint32_t kProtoMagic = 0x5555524Du; // "UURM"
+constexpr uint32_t kProtoMagic = 0x5555524Du; // Wire protocol magic
 constexpr uint16_t kDefaultSignalPort = 21116;
 constexpr uint16_t kDefaultStunPort1  = 21115;
 constexpr uint16_t kDefaultStunPort2  = 21118;
@@ -220,4 +220,4 @@ struct StreamMetaPayload {
 
 static_assert(sizeof(UdpHeader) == 16, "UdpHeader must be 16 bytes");
 
-} // namespace uuremote
+} // namespace openremote

@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-namespace uuremote {
+namespace openremote {
 
 // Color space helpers (BT.709 fast integer conversion, supports optional downscale)
 void ConvertBgraToNv12(
@@ -89,4 +89,4 @@ private:
     uint64_t sample_index_ = 0;
 };
 
-} // namespace uuremote
+} // namespace openremote

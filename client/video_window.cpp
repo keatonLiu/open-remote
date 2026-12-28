@@ -18,7 +18,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace uuremote {
+namespace openremote {
 
 namespace {
 
@@ -921,4 +921,4 @@ void VideoWindow::onStatsTick() {
     RepositionOverlays();
 }
 
-} // namespace uuremote
+} // namespace openremote

@@ -14,7 +14,7 @@
 #include <chrono>
 #include <cstring>
 
-namespace uuremote {
+namespace openremote {
 
 namespace {
 
@@ -532,4 +532,4 @@ HostRuntimeStats RemoteHost::GetStats() const {
     return s;
 }
 
-} // namespace uuremote
+} // namespace openremote

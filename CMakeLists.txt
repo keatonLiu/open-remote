@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(UURemote LANGUAGES CXX)
+project(OpenRemote LANGUAGES CXX)
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -17,15 +17,15 @@ if(WIN32 AND NOT CMAKE_PREFIX_PATH AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/Q
 endif()
 
 # ---------------- 1. Cross-platform Signaling + STUN + Relay Server ----------------
-add_executable(uuremote_server
+add_executable(openremote_server
     server/src/main.cpp
 )
-target_include_directories(uuremote_server PRIVATE common)
+target_include_directories(openremote_server PRIVATE common)
 if(WIN32)
-    target_link_libraries(uuremote_server PRIVATE ws2_32)
+    target_link_libraries(openremote_server PRIVATE ws2_32)
 else()
     find_package(Threads REQUIRED)
-    target_link_libraries(uuremote_server PRIVATE Threads::Threads)
+    target_link_libraries(openremote_server PRIVATE Threads::Threads)
 endif()
 
 # ---------------- 2. Desktop Qt 6 Remote Client (Windows & macOS) ----------------
@@ -76,7 +76,7 @@ if(WIN32 OR APPLE)
     )
 
     if(WIN32)
-        add_executable(UURemote WIN32
+        add_executable(OpenRemote WIN32
             ${CLIENT_COMMON_SRCS}
             engine/dxgi_capturer.cpp
             engine/mf_h264_codec.cpp
@@ -84,14 +84,14 @@ if(WIN32 OR APPLE)
             engine/privacy_screen_win.cpp
             windows/app.rc
         )
-        target_compile_definitions(UURemote PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-        target_link_libraries(UURemote PRIVATE
+        target_compile_definitions(OpenRemote PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(OpenRemote PRIVATE
             Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network
             ws2_32 iphlpapi d3d11 dxgi gdi32 user32 mfplat mfuuid wmcodecdspuuid ole32
         )
 
         # Automated end-to-end selftest (Windows)
-        add_executable(uuremote_selftest
+        add_executable(openremote_selftest
             tests/selftest.cpp
             common/udp_transport.cpp
             engine/dxgi_capturer.cpp
@@ -101,13 +101,13 @@ if(WIN32 OR APPLE)
             engine/remote_host.cpp
             engine/remote_viewer.cpp
         )
-        target_include_directories(uuremote_selftest PRIVATE common engine)
-        target_compile_definitions(uuremote_selftest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-        target_link_libraries(uuremote_selftest PRIVATE
+        target_include_directories(openremote_selftest PRIVATE common engine)
+        target_compile_definitions(openremote_selftest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(openremote_selftest PRIVATE
             ws2_32 iphlpapi d3d11 dxgi gdi32 user32 mfplat mfuuid wmcodecdspuuid ole32
         )
     elseif(APPLE)
-        add_executable(UURemote MACOSX_BUNDLE
+        add_executable(OpenRemote MACOSX_BUNDLE
             ${CLIENT_COMMON_SRCS}
             engine/mac_capturer.mm
             engine/mac_h264_codec.mm
@@ -115,14 +115,14 @@ if(WIN32 OR APPLE)
             engine/privacy_screen_mac.mm
         )
         set_source_files_properties(engine/mac_capturer.mm engine/privacy_screen_mac.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-        set_target_properties(UURemote PROPERTIES
+        set_target_properties(OpenRemote PROPERTIES
             MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/macos/Info.plist.in"
-            MACOSX_BUNDLE_BUNDLE_NAME "UURemote"
-            MACOSX_BUNDLE_GUI_IDENTIFIER "com.uuremote.client"
+            MACOSX_BUNDLE_BUNDLE_NAME "OpenRemote"
+            MACOSX_BUNDLE_GUI_IDENTIFIER "com.openremote.client"
             MACOSX_BUNDLE_BUNDLE_VERSION "1.0.0"
             MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0.0"
         )
-        target_link_libraries(UURemote PRIVATE
+        target_link_libraries(OpenRemote PRIVATE
             Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network
             "-framework AppKit"
             "-framework Foundation"
@@ -137,5 +137,5 @@ if(WIN32 OR APPLE)
         )
     endif()
 
-    target_include_directories(UURemote PRIVATE common engine client)
+    target_include_directories(OpenRemote PRIVATE common engine client)
 endif()

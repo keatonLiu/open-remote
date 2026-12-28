@@ -3,7 +3,7 @@
 #include "privacy_screen.h"
 #include "protocol.h"
 
-namespace uuremote {
+namespace openremote {
 
 class InputInjector {
 public:
@@ -12,4 +12,4 @@ public:
     static void Inject(const InputEventPayload& ev, const DisplayRect& target_display = {});
 };
 
-} // namespace uuremote
+} // namespace openremote

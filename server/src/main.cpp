@@ -37,7 +37,7 @@ inline void close_sock(sock_t s) { close(s); }
 
 #include "protocol.h"
 
-using namespace uuremote;
+using namespace openremote;
 
 namespace {
 
@@ -519,7 +519,7 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "========================================================\n"
-              << " UURemote Server Ready (High-Performance C++ Edition)\n"
+              << " OpenRemote Server Ready (High-Performance C++ Edition)\n"
               << "  Signaling TCP : 0.0.0.0:" << signal_port << "\n"
               << "  STUN UDP #1   : 0.0.0.0:" << stun1_port << "\n"
               << "  STUN UDP #2   : 0.0.0.0:" << stun2_port << "\n"

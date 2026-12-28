@@ -3,7 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 
-namespace uuremote {
+namespace openremote {
 
 struct PrivacyScreenController::Impl {
     NSMutableArray<NSWindow*>* windows = nil;
@@ -32,7 +32,7 @@ struct PrivacyScreenController::Impl {
                                                           styleMask:NSWindowStyleMaskBorderless
                                                             backing:NSBackingStoreBuffered
                                                               defer:NO];
-                [w setTitle:@"UURemotePrivacyOverlay"];
+                [w setTitle:@"OpenRemotePrivacyOverlay"];
                 [w setBackgroundColor:[NSColor colorWithRed:0.02 green:0.03 blue:0.05 alpha:1.0]];
                 [w setOpaque:YES];
                 [w setHasShadow:NO];
@@ -43,7 +43,7 @@ struct PrivacyScreenController::Impl {
                                          NSWindowCollectionBehaviorStationary |
                                          NSWindowCollectionBehaviorFullScreenAuxiliary];
 
-                NSTextField* label = [NSTextField labelWithString:@"UURemote 隐私屏保护已开启\n物理屏幕已隐藏，远程控制不受影响"];
+                NSTextField* label = [NSTextField labelWithString:@"OpenRemote 隐私屏保护已开启\n物理屏幕已隐藏，远程控制不受影响"];
                 label.textColor = [NSColor colorWithRed:0.42 green:0.52 blue:0.64 alpha:1.0];
                 label.font = [NSFont systemFontOfSize:22 weight:NSFontWeightSemibold];
                 label.alignment = NSTextAlignmentCenter;
@@ -80,4 +80,4 @@ bool PrivacyScreenController::SetEnabled(bool enable) {
     }
 }
 
-} // namespace uuremote
+} // namespace openremote

@@ -14,8 +14,8 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
-using uuremote_sock_t = SOCKET;
-constexpr uuremote_sock_t kInvalidUdpSock = INVALID_SOCKET;
+using openremote_sock_t = SOCKET;
+constexpr openremote_sock_t kInvalidUdpSock = INVALID_SOCKET;
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -23,13 +23,13 @@ constexpr uuremote_sock_t kInvalidUdpSock = INVALID_SOCKET;
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
-using uuremote_sock_t = int;
-constexpr uuremote_sock_t kInvalidUdpSock = -1;
+using openremote_sock_t = int;
+constexpr openremote_sock_t kInvalidUdpSock = -1;
 #endif
 
 #include "protocol.h"
 
-namespace uuremote {
+namespace openremote {
 
 enum class LinkMode {
     DISCONNECTED = 0,
@@ -98,7 +98,7 @@ private:
     static bool ResolveIPv4(const std::string& host, uint16_t port, sockaddr_in& out);
     static std::string AddrToString(const sockaddr_in& a);
 
-    uuremote_sock_t sock_ = kInvalidUdpSock;
+    openremote_sock_t sock_ = kInvalidUdpSock;
     uint16_t local_port_ = 0;
 
     std::atomic<bool> running_{false};
@@ -134,4 +134,4 @@ private:
     std::vector<PunchTarget> punch_targets_;
 };
 
-} // namespace uuremote
+} // namespace openremote

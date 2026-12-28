@@ -16,7 +16,7 @@
 #include <cstring>
 #include <random>
 
-namespace uuremote {
+namespace openremote {
 
 namespace {
 
@@ -40,7 +40,7 @@ void EnsureNetInit() {
 #endif
 }
 
-inline void CloseUdpSocket(uuremote_sock_t& s) {
+inline void CloseUdpSocket(openremote_sock_t& s) {
     if (s != kInvalidUdpSock) {
 #ifdef _WIN32
         closesocket(s);
@@ -596,4 +596,4 @@ TransportStats UdpP2PTransport::GetStats() const {
     return st;
 }
 
-} // namespace uuremote
+} // namespace openremote

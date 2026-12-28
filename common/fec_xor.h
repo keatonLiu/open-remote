@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace uuremote {
+namespace openremote {
 
 // Lightweight block-level XOR FEC (single-loss instant recovery per group).
 // For each group of up to G fragments, produces 1 parity packet containing:
@@ -88,4 +88,4 @@ inline bool TryRecoverMissingFrag(
     return true;
 }
 
-} // namespace uuremote
+} // namespace openremote

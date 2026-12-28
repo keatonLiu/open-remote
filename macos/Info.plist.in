@@ -11,9 +11,9 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>UURemote</string>
+    <string>OpenRemote</string>
     <key>CFBundleDisplayName</key>
-    <string>UURemote</string>
+    <string>OpenRemote</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -25,10 +25,10 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>UURemote 需要“屏幕录制”权限，以便在作为被控端时采集并加密传输本机画面。</string>
+    <string>OpenRemote 需要“屏幕录制”权限，以便在作为被控端时采集并加密传输本机画面。</string>
     <key>NSAccessibilityUsageDescription</key>
-    <string>UURemote 需要“辅助功能”权限，以便在作为被控端时接收并执行远端键鼠控制。</string>
+    <string>OpenRemote 需要“辅助功能”权限，以便在作为被控端时接收并执行远端键鼠控制。</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>UURemote 需要访问本地网络以发现局域网设备并进行超低延迟 P2P 直连。</string>
+    <string>OpenRemote 需要访问本地网络以发现局域网设备并进行超低延迟 P2P 直连。</string>
 </dict>
 </plist>
