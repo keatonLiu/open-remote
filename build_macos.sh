@@ -53,10 +53,29 @@ cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -G "$GEN" \
 
 cmake --build "$BUILD_DIR" --parallel
 
-echo "=== [3/4] Bundling Qt frameworks with macdeployqt & ad-hoc codesign ==="
+echo "=== [3/4] Generating OpenRemote.icns, bundling Qt frameworks & ad-hoc codesign ==="
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR"
 cp -R "$BUILD_DIR/OpenRemote.app" "$DIST_DIR/OpenRemote.app"
+
+# Build native macOS .icns bundle icon from macos/AppIcon.png using built-in sips + iconutil
+if [ -f "$ROOT_DIR/macos/AppIcon.png" ]; then
+    ICONSET_DIR="$DIST_DIR/OpenRemote.iconset"
+    mkdir -p "$ICONSET_DIR" "$DIST_DIR/OpenRemote.app/Contents/Resources"
+    /usr/bin/sips -z 16 16     "$ROOT_DIR/macos/AppIcon.png" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
+    /usr/bin/sips -z 32 32     "$ROOT_DIR/macos/AppIcon.png" --out "$ICONSET_DIR/icon_16x16@2x.png" >/dev/null
+    /usr/bin/sips -z 32 32     "$ROOT_DIR/macos/AppIcon.png" --out "$ICONSET_DIR/icon_32x32.png" >/dev/null
+    /usr/bin/sips -z 64 64     "$ROOT_DIR/macos/AppIcon.png" --out "$ICONSET_DIR/icon_32x32@2x.png" >/dev/null
+    /usr/bin/sips -z 128 128   "$ROOT_DIR/macos/AppIcon.png" --out "$ICONSET_DIR/icon_128x128.png" >/dev/null
+    /usr/bin/sips -z 256 256   "$ROOT_DIR/macos/AppIcon.png" --out "$ICONSET_DIR/icon_128x128@2x.png" >/dev/null
+    /usr/bin/sips -z 256 256   "$ROOT_DIR/macos/AppIcon.png" --out "$ICONSET_DIR/icon_256x256.png" >/dev/null
+    /usr/bin/sips -z 512 512   "$ROOT_DIR/macos/AppIcon.png" --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
+    /usr/bin/sips -z 512 512   "$ROOT_DIR/macos/AppIcon.png" --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
+    cp "$ROOT_DIR/macos/AppIcon.png" "$ICONSET_DIR/icon_512x512@2x.png"
+    /usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$DIST_DIR/OpenRemote.app/Contents/Resources/OpenRemote.icns"
+    rm -rf "$ICONSET_DIR"
+    echo "Embedded OpenRemote.icns into OpenRemote.app/Contents/Resources/"
+fi
 
 "$QT_PREFIX/bin/macdeployqt" "$DIST_DIR/OpenRemote.app" -verbose=1
 
@@ -78,6 +97,9 @@ DMG_STAGE="$DIST_DIR/dmg_stage"
 mkdir -p "$DMG_STAGE"
 cp -R "$DIST_DIR/OpenRemote.app" "$DMG_STAGE/"
 ln -s /Applications "$DMG_STAGE/Applications"
+if [ -f "$DIST_DIR/OpenRemote.app/Contents/Resources/OpenRemote.icns" ]; then
+    cp "$DIST_DIR/OpenRemote.app/Contents/Resources/OpenRemote.icns" "$DMG_STAGE/.VolumeIcon.icns"
+fi
 
 DMG_OUT="$DIST_DIR/OpenRemote-macOS-${PKG_ARCH}.dmg"
 hdiutil create -volname "OpenRemote" \
