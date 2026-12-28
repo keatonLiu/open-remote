@@ -57,6 +57,13 @@ std::vector<DisplayRect> DxgiScreenCapturer::EnumerateDisplays() const {
                     r.width = static_cast<uint32_t>(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
                     r.height = static_cast<uint32_t>(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
                     r.is_primary = (r.left == 0 && r.top == 0);
+                    // Deterministic stable ID from DeviceName (e.g. \\.\DISPLAY1)
+                    uint32_t h = 2166136261u;
+                    for (size_t k = 0; k < 32 && desc.DeviceName[k] != 0; ++k) {
+                        h ^= static_cast<uint32_t>(desc.DeviceName[k]);
+                        h *= 16777619u;
+                    }
+                    r.display_id = (h == 0) ? 1u : h;
                     if (r.width > 0 && r.height > 0) {
                         bool dup = false;
                         for (const auto& ex : list) {
@@ -83,6 +90,7 @@ std::vector<DisplayRect> DxgiScreenCapturer::EnumerateDisplays() const {
         r.width = static_cast<uint32_t>(GetSystemMetrics(SM_CXSCREEN));
         r.height = static_cast<uint32_t>(GetSystemMetrics(SM_CYSCREEN));
         r.is_primary = true;
+        r.display_id = 1;
         if (r.width > 0 && r.height > 0) list.push_back(r);
     }
     return list;
@@ -193,6 +201,18 @@ bool DxgiScreenCapturer::Initialize(int output_index) {
 bool DxgiScreenCapturer::SwitchOutput(int output_index) {
     last_bgra_.clear();
     return Initialize(output_index);
+}
+
+bool DxgiScreenCapturer::SwitchOutputById(uint32_t display_id, int fallback_index) {
+    if (display_id != 0) {
+        auto list = EnumerateDisplays();
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (list[i].display_id == display_id) {
+                return SwitchOutput(static_cast<int>(i));
+            }
+        }
+    }
+    return SwitchOutput(fallback_index);
 }
 
 bool DxgiScreenCapturer::CaptureGdi(CapturedFrame& out_frame) {

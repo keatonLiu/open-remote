@@ -127,6 +127,7 @@ private:
     DisplayListPayload last_display_list_{};
     bool has_display_list_ = false;
     int pending_switch_idx_ = -1;
+    uint32_t pending_switch_id_ = 0;
     qint64 pending_switch_ms_ = 0;
     QElapsedTimer session_clock_;
 

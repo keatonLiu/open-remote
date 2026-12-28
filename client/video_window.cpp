@@ -796,15 +796,36 @@ void VideoWindow::RepositionOverlays() {
 void VideoWindow::RebuildDisplayButtons(const DisplayListPayload& list) {
     if (list.count == 0) return;
 
-    // Ignore stale in-flight heartbeat PKT_DISPLAY_LIST for 700ms after a manual tab click
-    if (pending_switch_idx_ >= 0 && list.active_index != static_cast<uint8_t>(pending_switch_idx_)) {
-        if (session_clock_.elapsed() - pending_switch_ms_ < 700) {
-            return;
+    // Resolve active index by exact hardware display_id first, falling back to active_index
+    uint8_t resolved_active = list.active_index;
+    if (list.active_display_id != 0) {
+        for (uint8_t i = 0; i < list.count; ++i) {
+            if (list.displays[i].display_id == list.active_display_id) {
+                resolved_active = i;
+                break;
+            }
         }
-        pending_switch_idx_ = -1;
-        has_display_list_ = false; // Force UI tab reconciliation with host state on timeout
-    } else if (pending_switch_idx_ >= 0 && list.active_index == static_cast<uint8_t>(pending_switch_idx_)) {
-        pending_switch_idx_ = -1;
+    }
+
+    // Ignore stale in-flight heartbeat PKT_DISPLAY_LIST for 700ms after a manual tab click
+    bool pending_mismatch = false;
+    if (pending_switch_id_ != 0) {
+        pending_mismatch = (list.active_display_id != pending_switch_id_);
+    } else if (pending_switch_idx_ >= 0) {
+        pending_mismatch = (resolved_active != static_cast<uint8_t>(pending_switch_idx_));
+    }
+    if (pending_switch_idx_ >= 0 || pending_switch_id_ != 0) {
+        if (pending_mismatch) {
+            if (session_clock_.elapsed() - pending_switch_ms_ < 700) {
+                return;
+            }
+            pending_switch_idx_ = -1;
+            pending_switch_id_ = 0;
+            has_display_list_ = false; // Force UI reconciliation with host truth on timeout
+        } else {
+            pending_switch_idx_ = -1;
+            pending_switch_id_ = 0;
+        }
     }
 
     // Avoid tearing down & flickering display tabs every 3s when nothing changed!
@@ -814,11 +835,12 @@ void VideoWindow::RebuildDisplayButtons(const DisplayListPayload& list) {
     last_display_list_ = list;
     has_display_list_ = true;
 
-    Logf("UI", "RebuildDisplayButtons count=%u active=%u", list.count, list.active_index);
+    Logf("UI", "RebuildDisplayButtons count=%u active_idx=%u active_id=%u flags=0x%x",
+         list.count, resolved_active, list.active_display_id, list.flags);
     for (uint8_t i = 0; i < list.count; ++i) {
         const auto& d = list.displays[i];
-        Logf("UI", "  tab[%u] primary=%u rect=(%d,%d,%ux%u)",
-             i + 1, d.is_primary, d.left, d.top, d.width, d.height);
+        Logf("UI", "  tab[%u] id=%u primary=%u rect=(%d,%d,%ux%u)",
+             i + 1, d.display_id, d.is_primary, d.left, d.top, d.width, d.height);
     }
 
     auto sync_checked = [this](uint8_t active_idx) {
@@ -826,11 +848,16 @@ void VideoWindow::RebuildDisplayButtons(const DisplayListPayload& list) {
             if (!target_lay) continue;
             for (int j = 0; j < target_lay->count(); ++j) {
                 if (auto* b = qobject_cast<QPushButton*>(target_lay->itemAt(j)->widget())) {
-                    b->setChecked(j == static_cast<int>(active_idx));
+                    if (b->isCheckable()) {
+                        b->setChecked(j == static_cast<int>(active_idx));
+                    }
                 }
             }
         }
     };
+
+    const bool supports_vdisp = (list.flags & 0x01) != 0;
+    const bool vdisp_active = (list.flags & 0x02) != 0;
 
     auto rebuild_into = [&](QHBoxLayout* lay, QWidget* parent, const char* css_class, bool compact) {
         if (!lay) return;
@@ -846,20 +873,38 @@ void VideoWindow::RebuildDisplayButtons(const DisplayListPayload& list) {
                     ? QStringLiteral("屏 %1 (主) %2×%3").arg(i + 1).arg(d.width).arg(d.height)
                     : QStringLiteral("屏 %1 %2×%3").arg(i + 1).arg(d.width).arg(d.height));
             auto* btn = new QPushButton(label, parent);
-            btn->setToolTip(QStringLiteral("屏幕 %1%2 · %3×%4 @ (%5, %6)")
+            btn->setToolTip(QStringLiteral("屏幕 %1%2 · ID:%3 · %4×%5 @ (%6, %7)")
                 .arg(i + 1).arg(d.is_primary ? QStringLiteral(" (主屏)") : QString())
-                .arg(d.width).arg(d.height).arg(d.left).arg(d.top));
+                .arg(d.display_id).arg(d.width).arg(d.height).arg(d.left).arg(d.top));
             btn->setProperty("class", css_class);
             btn->setCheckable(true);
-            btn->setChecked(i == list.active_index);
-            connect(btn, &QPushButton::clicked, this, [this, idx = i, sync_checked]() {
+            btn->setChecked(i == resolved_active);
+            connect(btn, &QPushButton::clicked, this, [this, idx = i, did = d.display_id, sync_checked]() {
                 pending_switch_idx_ = static_cast<int>(idx);
+                pending_switch_id_ = did;
                 pending_switch_ms_ = session_clock_.elapsed();
                 sync_checked(idx);
-                Logf("UI", "User clicked display tab %u (idx=%u)", idx + 1, idx);
-                viewer_.SwitchDisplay(idx);
+                Logf("UI", "User clicked display tab %u (idx=%u id=%u)", idx + 1, idx, did);
+                viewer_.SwitchDisplay(idx, did);
             });
             lay->addWidget(btn);
+        }
+        // Matching the "+" screen extension button in the top floating bar when connected to macOS host
+        if (supports_vdisp) {
+            auto* vbtn = new QPushButton(
+                compact ? (vdisp_active ? QStringLiteral("−") : QStringLiteral("+"))
+                        : (vdisp_active ? QStringLiteral("移除虚拟屏") : QStringLiteral("+ 扩展虚拟屏")),
+                parent);
+            vbtn->setProperty("class", css_class);
+            vbtn->setCheckable(false);
+            if (compact) vbtn->setFixedWidth(28);
+            vbtn->setToolTip(vdisp_active
+                ? QStringLiteral("点击关闭 macOS 虚拟扩展屏")
+                : QStringLiteral("在 macOS 被控端新增一块 1920×1080 虚拟扩展屏"));
+            connect(vbtn, &QPushButton::clicked, this, [this, want = !vdisp_active]() {
+                viewer_.SetVirtualDisplay(want, 1920, 1080);
+            });
+            lay->addWidget(vbtn);
         }
     };
 

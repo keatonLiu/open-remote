@@ -3,6 +3,9 @@
 #include "fec_xor.h"
 #include "input_injector.h"
 #include "logger.h"
+#ifdef __APPLE__
+#include "mac_cursor.h"
+#endif
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -62,8 +65,8 @@ bool RemoteHost::ReinitEncoderForCurrentDisplay() {
         std::lock_guard<std::mutex> lk(rect_mtx_);
         active_rect_ = capturer_.ActiveDisplayRect();
     }
-    Logf("Host", "ReinitEncoder: active_idx=%d enc=%ux%u rect=(%d,%d,%ux%u) primary=%d",
-         capturer_.ActiveOutputIndex(), encoder_.Width(), encoder_.Height(),
+    Logf("Host", "ReinitEncoder: active_idx=%d id=%u enc=%ux%u rect=(%d,%d,%ux%u) primary=%d",
+         capturer_.ActiveOutputIndex(), capturer_.ActiveDisplayId(), encoder_.Width(), encoder_.Height(),
          active_rect_.left, active_rect_.top, active_rect_.width, active_rect_.height,
          active_rect_.is_primary ? 1 : 0);
     {
@@ -92,7 +95,9 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
     allow_input_.store(cfg.allow_input);
     force_idr_.store(true);
     pending_display_switch_.store(-1);
+    pending_display_switch_id_.store(0);
     pending_privacy_cmd_.store(cfg.initial_privacy_screen ? 1 : -1);
+    pending_virtual_disp_cmd_.store(-1);
 
     if (!capturer_.Initialize(0)) {
         return false;
@@ -128,8 +133,12 @@ void RemoteHost::Stop() {
     if (stream_thread_.joinable()) {
         stream_thread_.join();
     }
-    // Always restore physical monitor on disconnect
+    // Always release held buttons/modifiers, restore physical monitor, and remove virtual display on disconnect
+    InputInjector::ReleaseAll();
     privacy_screen_.SetEnabled(false);
+#ifdef __APPLE__
+    virtual_display_.Destroy();
+#endif
     if (transport_) {
         transport_->StopSession();
         transport_ = nullptr;
@@ -160,6 +169,11 @@ void RemoteHost::SendDisplayList() {
     DisplayListPayload pay{};
     pay.count = static_cast<uint8_t>(std::min<size_t>(list.size(), kMaxDisplays));
     pay.active_index = static_cast<uint8_t>(std::max(0, capturer_.ActiveOutputIndex()));
+    pay.active_display_id = capturer_.ActiveDisplayId();
+#ifdef __APPLE__
+    if (virtual_display_.IsSupported()) pay.flags |= 0x01;
+    if (virtual_display_.IsActive()) pay.flags |= 0x02;
+#endif
     for (uint8_t i = 0; i < pay.count; ++i) {
         pay.displays[i].index = i;
         pay.displays[i].is_primary = list[i].is_primary ? 1 : 0;
@@ -167,6 +181,7 @@ void RemoteHost::SendDisplayList() {
         pay.displays[i].height = static_cast<uint16_t>(list[i].height);
         pay.displays[i].left = static_cast<int16_t>(std::clamp<int32_t>(list[i].left, -32768, 32767));
         pay.displays[i].top = static_cast<int16_t>(std::clamp<int32_t>(list[i].top, -32768, 32767));
+        pay.displays[i].display_id = list[i].display_id;
     }
     transport_->SendAppPacket(PKT_DISPLAY_LIST, FLAG_NONE, &pay, sizeof(pay), pkt_seq_.fetch_add(1));
 }
@@ -202,6 +217,11 @@ void RemoteHost::PollAndSendCursorShape(bool force) {
     if (!transport_) return;
     static thread_local uint8_t last_visible = 255;
     static thread_local uint8_t last_shape = 255;
+    static thread_local int64_t last_poll_ms = 0;
+
+    int64_t now = NowMs();
+    if (!force && (now - last_poll_ms) < 45) return;
+    last_poll_ms = now;
 
     uint8_t visible = 1;
     uint8_t shape = CURSOR_ARROW;
@@ -234,6 +254,8 @@ void RemoteHost::PollAndSendCursorShape(bool force) {
             }
         }
     }
+#elif defined(__APPLE__)
+    QueryMacCursorShape(visible, shape);
 #endif
 
     if (force || visible != last_visible || shape != last_shape) {
@@ -290,9 +312,21 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
             if (hdr.seq != 0) last_switch_seq_.store(hdr.seq);
             SwitchDisplayPayload sp{};
             std::memcpy(&sp, payload, sizeof(sp));
-            Logf("Host", "RX PKT_SWITCH_DISPLAY idx=%u seq=%u (current_active=%d)",
-                 sp.display_index, hdr.seq, capturer_.ActiveOutputIndex());
+            Logf("Host", "RX PKT_SWITCH_DISPLAY idx=%u id=%u seq=%u (current_idx=%d current_id=%u)",
+                 sp.display_index, sp.display_id, hdr.seq,
+                 capturer_.ActiveOutputIndex(), capturer_.ActiveDisplayId());
+            pending_display_switch_id_.store(sp.display_id);
             pending_display_switch_.store(static_cast<int>(sp.display_index));
+        }
+        break;
+    }
+    case PKT_VIRTUAL_DISPLAY: {
+        if (len >= sizeof(VirtualDisplayPayload)) {
+            VirtualDisplayPayload vp{};
+            std::memcpy(&vp, payload, sizeof(vp));
+            pending_virtual_w_.store(vp.width ? vp.width : 1920);
+            pending_virtual_h_.store(vp.height ? vp.height : 1080);
+            pending_virtual_disp_cmd_.store(vp.enable ? 1 : 0);
         }
         break;
     }
@@ -477,22 +511,55 @@ void RemoteHost::StreamLoop() {
     int64_t next_refine_ms = 0;
 
     while (running_.load()) {
+        // Handle macOS display hot-plug / resolution / wake reconfiguration
+        if (capturer_.ConsumeTopologyChanged()) {
+            last_static_cap.bgra.clear();
+            cap.bgra.clear();
+            refine_passes_left = 0;
+            {
+                std::lock_guard<std::mutex> lk(cache_mtx_);
+                sent_cache_.clear();
+            }
+            ReinitEncoderForCurrentDisplay();
+            SendDisplayList();
+            force_idr_.store(true);
+        }
+
+        // Handle pending macOS Virtual Display create/destroy command
+        int vcmd = pending_virtual_disp_cmd_.exchange(-1);
+        if (vcmd >= 0) {
+#ifdef __APPLE__
+            if (vcmd == 1) {
+                virtual_display_.Create(pending_virtual_w_.load(), pending_virtual_h_.load());
+            } else {
+                virtual_display_.Destroy();
+            }
+            SendDisplayList();
+#endif
+        }
+
         // Handle pending Privacy Screen toggle on stream thread
         int pcmd = pending_privacy_cmd_.exchange(-1);
         if (pcmd >= 0) {
             privacy_screen_.SetEnabled(pcmd == 1);
 #ifdef __APPLE__
-            // Refresh SCContentFilter on macOS so privacy overlay window is excluded
-            capturer_.SwitchOutput(capturer_.ActiveOutputIndex());
+            // Update SCContentFilter excluded windows ONLY (keeps every stream pinned to its displayID!)
+            capturer_.RefreshPrivacyFilter();
 #endif
             SendPrivacyState();
             force_idr_.store(true);
         }
 
-        // Handle pending Multi-Display switch (deduplicate redundant switch packets to the active display!)
+        // Handle pending Multi-Display switch by immutable hardware display_id (fallback to index)
         int sw_disp = pending_display_switch_.exchange(-1);
-        if (sw_disp >= 0 && sw_disp != capturer_.ActiveOutputIndex()) {
-            Logf("Host", "Executing display switch: %d -> %d", capturer_.ActiveOutputIndex(), sw_disp);
+        uint32_t sw_id = pending_display_switch_id_.exchange(0);
+        bool diff_target = (sw_id != 0)
+            ? (sw_id != capturer_.ActiveDisplayId())
+            : (sw_disp >= 0 && sw_disp != capturer_.ActiveOutputIndex());
+        if ((sw_disp >= 0 || sw_id != 0) && diff_target) {
+            Logf("Host", "Executing display switch: idx %d->%d id %u->%u",
+                 capturer_.ActiveOutputIndex(), sw_disp, capturer_.ActiveDisplayId(), sw_id);
+            InputInjector::ReleaseAll();
             // Immediately clear cached old-display frame, NACK cache, and refinement state so old screen NEVER cross-bleeds!
             last_static_cap.bgra.clear();
             cap.bgra.clear();
@@ -504,12 +571,12 @@ void RemoteHost::StreamLoop() {
                 sent_cache_.clear();
             }
 
-            if (capturer_.SwitchOutput(sw_disp)) {
+            if (capturer_.SwitchOutputById(sw_id, sw_disp >= 0 ? sw_disp : 0)) {
                 ReinitEncoderForCurrentDisplay();
                 SendDisplayList();
                 force_idr_.store(true);
-                // Grab & push the first keyframe of the new display immediately (wait up to 250ms for fresh frame)
-                if (capturer_.Capture(cap, 250, true) && !cap.bgra.empty()) {
+                // Pre-warmed SCStream delivers the new display's warm frame in <1ms!
+                if (capturer_.Capture(cap, 120, true) && !cap.bgra.empty()) {
                     last_static_cap = cap;
                     int64_t t0 = NowMs();
                     bool is_kf = false;
@@ -518,14 +585,14 @@ void RemoteHost::StreamLoop() {
                         SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
                         last_sent_ms = NowMs();
                         force_idr_.store(false);
-                        Logf("Host", "Sent immediate new-display keyframe frame_id=%u %ux%u bytes=%zu enc_ms=%u",
-                             frame_id - 1, encoder_.Width(), encoder_.Height(), encoded.size(), enc_ms);
+                        Logf("Host", "Sent immediate new-display keyframe frame_id=%u id=%u %ux%u bytes=%zu enc_ms=%u",
+                             frame_id - 1, capturer_.ActiveDisplayId(), encoder_.Width(), encoder_.Height(), encoded.size(), enc_ms);
                     }
                 } else {
-                    Logf("Host", "New-display first frame did not arrive within 250ms; will send IDR on next frame");
+                    Logf("Host", "New-display first frame did not arrive within 120ms; will send IDR on next frame");
                 }
             } else {
-                Logf("Host", "SwitchOutput(%d) FAILED!", sw_disp);
+                Logf("Host", "SwitchOutputById(id=%u, idx=%d) FAILED!", sw_id, sw_disp);
             }
         }
 

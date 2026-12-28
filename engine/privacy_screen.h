@@ -11,6 +11,7 @@ struct DisplayRect {
     uint32_t width = 0;
     uint32_t height = 0;
     bool is_primary = false;
+    uint32_t display_id = 0; // Hardware display ID (CGDirectDisplayID on macOS, stable monitor ID on Windows)
 };
 
 // Privacy Screen controller:

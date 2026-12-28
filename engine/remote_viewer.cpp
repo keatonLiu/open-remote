@@ -111,14 +111,27 @@ void RemoteViewer::SendQosConfig(const QosConfigPayload& cfg) {
     transport_->SendAppPacket(PKT_QOS_CONFIG, FLAG_NONE, &cfg, sizeof(cfg), pkt_seq_.fetch_add(1));
 }
 
-void RemoteViewer::SwitchDisplay(uint8_t display_index) {
+void RemoteViewer::SwitchDisplay(uint8_t display_index, uint32_t display_id) {
     if (!running_.load() || !transport_) return;
     SwitchDisplayPayload sp{};
     sp.display_index = display_index;
+    sp.display_id = display_id;
     uint32_t seq = pkt_seq_.fetch_add(1);
-    Logf("Viewer", "TX PKT_SWITCH_DISPLAY idx=%u seq=%u", display_index, seq);
+    Logf("Viewer", "TX PKT_SWITCH_DISPLAY idx=%u id=%u seq=%u", display_index, display_id, seq);
     transport_->SendAppPacket(PKT_SWITCH_DISPLAY, FLAG_NONE, &sp, sizeof(sp), seq);
     transport_->SendAppPacket(PKT_SWITCH_DISPLAY, FLAG_NONE, &sp, sizeof(sp), seq);
+}
+
+void RemoteViewer::SetVirtualDisplay(bool enable, uint16_t width, uint16_t height) {
+    if (!running_.load() || !transport_) return;
+    VirtualDisplayPayload vp{};
+    vp.enable = enable ? 1 : 0;
+    vp.width = width;
+    vp.height = height;
+    uint32_t seq = pkt_seq_.fetch_add(1);
+    Logf("Viewer", "TX PKT_VIRTUAL_DISPLAY enable=%u %ux%u seq=%u", vp.enable, width, height, seq);
+    transport_->SendAppPacket(PKT_VIRTUAL_DISPLAY, FLAG_NONE, &vp, sizeof(vp), seq);
+    transport_->SendAppPacket(PKT_VIRTUAL_DISPLAY, FLAG_NONE, &vp, sizeof(vp), seq);
 }
 
 void RemoteViewer::SetPrivacyScreen(bool enable) {

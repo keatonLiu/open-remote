@@ -10,6 +10,9 @@ public:
     // Maps normalized [0..65535] mouse coordinates to target_display (if width/height > 0)
     // or falls back to primary virtual desktop.
     static void Inject(const InputEventPayload& ev, const DisplayRect& target_display = {});
+
+    // Safely releases any held mouse buttons or modifier keys (on disconnect or display switch).
+    static void ReleaseAll();
 };
 
 } // namespace openremote

@@ -1,66 +1,126 @@
 #include "privacy_screen.h"
+#include "logger.h"
 
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 
 namespace openremote {
 
 struct PrivacyScreenController::Impl {
     NSMutableArray<NSWindow*>* windows = nil;
+    id screen_observer = nil;
+    id hotkey_monitor = nil;
+    PrivacyScreenController* owner = nullptr;
+
+    void RemoveObserversLocked() {
+        if (screen_observer) {
+            [[NSNotificationCenter defaultCenter] removeObserver:screen_observer];
+            screen_observer = nil;
+        }
+        if (hotkey_monitor) {
+            [NSEvent removeMonitor:hotkey_monitor];
+            hotkey_monitor = nil;
+        }
+    }
+
+    void RebuildWindowsOnMain() {
+        if (!windows) windows = [[NSMutableArray alloc] init];
+        for (NSWindow* w in windows) {
+            [w orderOut:nil];
+            [w close];
+        }
+        [windows removeAllObjects];
+
+        NSInteger shieldLevel = static_cast<NSInteger>(CGShieldingWindowLevel());
+        for (NSScreen* screen in [NSScreen screens]) {
+            NSWindow* w = [[NSWindow alloc] initWithContentRect:screen.frame
+                                                      styleMask:NSWindowStyleMaskBorderless
+                                                        backing:NSBackingStoreBuffered
+                                                          defer:NO];
+            [w setTitle:@"OpenRemotePrivacyOverlay"];
+            [w setBackgroundColor:[NSColor colorWithRed:0.02 green:0.03 blue:0.05 alpha:1.0]];
+            [w setOpaque:YES];
+            [w setHasShadow:NO];
+            [w setIgnoresMouseEvents:YES];
+            [w setSharingType:NSWindowSharingNone];
+            [w setLevel:shieldLevel];
+            [w setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                     NSWindowCollectionBehaviorStationary |
+                                     NSWindowCollectionBehaviorFullScreenAuxiliary];
+
+            NSTextField* label = [NSTextField labelWithString:
+                @"OpenRemote 隐私屏保护已开启\n物理屏幕已隐藏，远程控制不受影响\n本地紧急退出快捷键：Ctrl + Option + Cmd + P"];
+            label.textColor = [NSColor colorWithRed:0.48 green:0.58 blue:0.70 alpha:1.0];
+            label.font = [NSFont systemFontOfSize:20 weight:NSFontWeightSemibold];
+            label.alignment = NSTextAlignmentCenter;
+            label.frame = NSMakeRect(0, screen.frame.size.height * 0.42, screen.frame.size.width, 110);
+            [w.contentView addSubview:label];
+
+            [w orderFrontRegardless];
+            [windows addObject:w];
+        }
+        Logf("Privacy", "Created %lu macOS privacy overlay window(s)", static_cast<unsigned long>(windows.count));
+    }
 
     void DestroyWindows() {
-        if (!windows) return;
-        NSArray<NSWindow*>* toClose = [windows copy];
-        [windows removeAllObjects];
         dispatch_block_t block = ^{
+            RemoveObserversLocked();
+            if (!windows) return;
+            NSArray<NSWindow*>* toClose = [windows copy];
+            [windows removeAllObjects];
             for (NSWindow* w in toClose) {
                 [w orderOut:nil];
                 [w close];
             }
+            Logf("Privacy", "Destroyed macOS privacy overlay windows");
         };
         if ([NSThread isMainThread]) block();
         else dispatch_sync(dispatch_get_main_queue(), block);
     }
 
     bool CreateWindows() {
-        DestroyWindows();
-        if (!windows) windows = [[NSMutableArray alloc] init];
-
+        __block bool ok = false;
         dispatch_block_t block = ^{
-            for (NSScreen* screen in [NSScreen screens]) {
-                NSWindow* w = [[NSWindow alloc] initWithContentRect:screen.frame
-                                                          styleMask:NSWindowStyleMaskBorderless
-                                                            backing:NSBackingStoreBuffered
-                                                              defer:NO];
-                [w setTitle:@"OpenRemotePrivacyOverlay"];
-                [w setBackgroundColor:[NSColor colorWithRed:0.02 green:0.03 blue:0.05 alpha:1.0]];
-                [w setOpaque:YES];
-                [w setHasShadow:NO];
-                [w setIgnoresMouseEvents:YES];
-                [w setSharingType:NSWindowSharingNone];
-                [w setLevel:NSScreenSaverWindowLevel];
-                [w setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                         NSWindowCollectionBehaviorStationary |
-                                         NSWindowCollectionBehaviorFullScreenAuxiliary];
+            RemoveObserversLocked();
+            RebuildWindowsOnMain();
+            ok = (windows && windows.count > 0);
 
-                NSTextField* label = [NSTextField labelWithString:@"OpenRemote 隐私屏保护已开启\n物理屏幕已隐藏，远程控制不受影响"];
-                label.textColor = [NSColor colorWithRed:0.42 green:0.52 blue:0.64 alpha:1.0];
-                label.font = [NSFont systemFontOfSize:22 weight:NSFontWeightSemibold];
-                label.alignment = NSTextAlignmentCenter;
-                label.frame = NSMakeRect(0, screen.frame.size.height * 0.45, screen.frame.size.width, 80);
-                [w.contentView addSubview:label];
+            // Watch screen parameter changes (resolution/hot-plug) and rebuild overlays cleanly
+            Impl* selfPtr = this;
+            screen_observer = [[NSNotificationCenter defaultCenter]
+                addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification*) {
+                            if (selfPtr->owner && selfPtr->owner->IsEnabled()) {
+                                Logf("Privacy", "Screen parameters changed; rebuilding privacy overlays");
+                                selfPtr->RebuildWindowsOnMain();
+                            }
+                        }];
 
-                [w orderFrontRegardless];
-                [windows addObject:w];
-            }
+            // Emergency local hotkey Ctrl+Option+Cmd+P so physical Mac owner can always exit blackout
+            hotkey_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                                    handler:^(NSEvent* ev) {
+                NSEventModifierFlags mods = ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+                const NSEventModifierFlags want = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand;
+                if ((mods & want) == want && [[ev.charactersIgnoringModifiers lowercaseString] isEqualToString:@"p"]) {
+                    if (selfPtr->owner && selfPtr->owner->IsEnabled()) {
+                        Logf("Privacy", "Emergency local hotkey Ctrl+Option+Cmd+P pressed; disabling privacy screen");
+                        selfPtr->owner->SetEnabled(false);
+                    }
+                }
+            }];
         };
         if ([NSThread isMainThread]) block();
         else dispatch_sync(dispatch_get_main_queue(), block);
-        return [windows count] > 0;
+        return ok;
     }
 };
 
-PrivacyScreenController::PrivacyScreenController() : impl_(new Impl()) {}
+PrivacyScreenController::PrivacyScreenController() : impl_(new Impl()) {
+    impl_->owner = this;
+}
 
 PrivacyScreenController::~PrivacyScreenController() {
     SetEnabled(false);

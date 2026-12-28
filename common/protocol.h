@@ -35,8 +35,9 @@ enum PacketType : uint8_t {
     PKT_SWITCH_DISPLAY = 24, // Viewer -> Host: request switching capture monitor
     PKT_PRIVACY_SCREEN = 25, // Viewer -> Host: enable/disable privacy screen
     PKT_PRIVACY_STATE  = 26, // Host -> Viewer: actual privacy screen state ack
-    PKT_CURSOR_SHAPE   = 27, // Host -> Viewer: standard cursor shape / visibility for 0ms local hardware cursor
-    PKT_STREAM_META    = 28, // Host -> Viewer: codec/capture/OS/version telemetry for network status popover
+    PKT_CURSOR_SHAPE    = 27, // Host -> Viewer: standard cursor shape / visibility for 0ms local hardware cursor
+    PKT_STREAM_META     = 28, // Host -> Viewer: codec/capture/OS/version telemetry for network status popover
+    PKT_VIRTUAL_DISPLAY = 29, // Viewer -> Host: create/remove macOS CGVirtualDisplay extended screen
 };
 
 enum StdCursorShape : uint8_t {
@@ -181,18 +182,29 @@ struct DisplayInfoWire {
     uint16_t height;
     int16_t  left;
     int16_t  top;
+    uint32_t display_id; // Hardware display ID (macOS CGDirectDisplayID / Windows monitor id)
 };
 
 struct DisplayListPayload {
-    uint8_t count;        // <= kMaxDisplays
-    uint8_t active_index; // currently captured monitor index
-    uint8_t reserved[2];
+    uint8_t  count;             // <= kMaxDisplays
+    uint8_t  active_index;      // currently captured monitor index
+    uint8_t  flags;             // bit0: supports_virtual_display, bit1: virtual_display_active
+    uint8_t  reserved;
+    uint32_t active_display_id; // Hardware display ID of active screen
     DisplayInfoWire displays[kMaxDisplays];
 };
 
 struct SwitchDisplayPayload {
-    uint8_t display_index;
-    uint8_t reserved[3];
+    uint8_t  display_index;
+    uint8_t  reserved[3];
+    uint32_t display_id; // Exact hardware display ID (0 = fallback to display_index)
+};
+
+struct VirtualDisplayPayload {
+    uint8_t  enable; // 1 = create extended virtual display, 0 = destroy virtual display
+    uint8_t  reserved[3];
+    uint16_t width;  // desired width (0 = 1920)
+    uint16_t height; // desired height (0 = 1080)
 };
 
 struct PrivacyScreenPayload {

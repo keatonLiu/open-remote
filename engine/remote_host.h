@@ -13,6 +13,9 @@
 #include "privacy_screen.h"
 #include "protocol.h"
 #include "udp_transport.h"
+#ifdef __APPLE__
+#include "mac_virtual_display.h"
+#endif
 
 namespace openremote {
 
@@ -79,13 +82,20 @@ private:
     PlatformCapturer capturer_;
     PlatformH264Encoder encoder_;
     PrivacyScreenController privacy_screen_;
+#ifdef __APPLE__
+    MacVirtualDisplayController virtual_display_;
+#endif
     ClipboardCallback on_clipboard_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> allow_input_{true};
     std::atomic<bool> force_idr_{true};
     std::atomic<int> pending_display_switch_{-1};
+    std::atomic<uint32_t> pending_display_switch_id_{0};
     std::atomic<int> pending_privacy_cmd_{-1}; // -1=none, 0=off, 1=on
+    std::atomic<int> pending_virtual_disp_cmd_{-1}; // -1=none, 0=destroy, 1=create
+    std::atomic<uint16_t> pending_virtual_w_{1920};
+    std::atomic<uint16_t> pending_virtual_h_{1080};
     std::atomic<uint32_t> target_fps_{60};
     std::atomic<uint32_t> target_bitrate_kbps_{8000};
     std::atomic<uint32_t> max_width_{1920};

@@ -99,4 +99,28 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
     }
 }
 
+void InputInjector::ReleaseAll() {
+    INPUT rel[7]{};
+    int n = 0;
+    if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) {
+        rel[n].type = INPUT_MOUSE; rel[n].mi.dwFlags = MOUSEEVENTF_LEFTUP; ++n;
+    }
+    if (GetAsyncKeyState(VK_RBUTTON) & 0x8000) {
+        rel[n].type = INPUT_MOUSE; rel[n].mi.dwFlags = MOUSEEVENTF_RIGHTUP; ++n;
+    }
+    if (GetAsyncKeyState(VK_MBUTTON) & 0x8000) {
+        rel[n].type = INPUT_MOUSE; rel[n].mi.dwFlags = MOUSEEVENTF_MIDDLEUP; ++n;
+    }
+    WORD mods[4] = {VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN};
+    for (WORD vk : mods) {
+        if (GetAsyncKeyState(vk) & 0x8000) {
+            rel[n].type = INPUT_KEYBOARD;
+            rel[n].ki.wVk = vk;
+            rel[n].ki.dwFlags = KEYEVENTF_KEYUP;
+            ++n;
+        }
+    }
+    if (n > 0) SendInput(static_cast<UINT>(n), rel, sizeof(INPUT));
+}
+
 } // namespace openremote

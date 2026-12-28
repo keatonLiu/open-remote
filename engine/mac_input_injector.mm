@@ -90,13 +90,25 @@ CGEventFlags ModifierFlagForMacKey(int mac_kc) {
 
 CGPoint NormalizedToMacPoint(uint16_t nx, uint16_t ny, const DisplayRect& target) {
     if (target.width > 0 && target.height > 0) {
-        double px = static_cast<double>(target.left) + (static_cast<double>(nx) / 65535.0) * static_cast<double>(target.width);
-        double py = static_cast<double>(target.top)  + (static_cast<double>(ny) / 65535.0) * static_cast<double>(target.height);
+        double px = static_cast<double>(target.left) + (static_cast<double>(nx) / 65535.0) * static_cast<double>(target.width - 1);
+        double py = static_cast<double>(target.top)  + (static_cast<double>(ny) / 65535.0) * static_cast<double>(target.height - 1);
+        // MouseEdgePointCompensator: inset 1pt inside display bounds so macOS WindowServer
+        // never misroutes clicks/drags along the seam of two adjacent displays onto the neighbor!
+        if (target.width > 4 && target.height > 4) {
+            double min_x = static_cast<double>(target.left) + 1.0;
+            double max_x = static_cast<double>(target.left) + static_cast<double>(target.width) - 1.0;
+            double min_y = static_cast<double>(target.top) + 1.0;
+            double max_y = static_cast<double>(target.top) + static_cast<double>(target.height) - 1.0;
+            if (px < min_x) px = min_x;
+            if (px > max_x) px = max_x;
+            if (py < min_y) py = min_y;
+            if (py > max_y) py = max_y;
+        }
         return CGPointMake(px, py);
     }
     CGRect bounds = CGDisplayBounds(CGMainDisplayID());
-    double px = bounds.origin.x + (static_cast<double>(nx) / 65535.0) * bounds.size.width;
-    double py = bounds.origin.y + (static_cast<double>(ny) / 65535.0) * bounds.size.height;
+    double px = bounds.origin.x + (static_cast<double>(nx) / 65535.0) * (bounds.size.width - 1.0);
+    double py = bounds.origin.y + (static_cast<double>(ny) / 65535.0) * (bounds.size.height - 1.0);
     return CGPointMake(px, py);
 }
 
@@ -322,6 +334,54 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
     }
     default:
         break;
+    }
+}
+
+void InputInjector::ReleaseAll() {
+    auto& st = State();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    CGEventSourceRef src = st.EnsureSource();
+    CGPoint pt = st.has_last_pt ? st.last_pt : CGPointMake(0, 0);
+
+    if (st.left_down) {
+        if (CGEventRef e = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, pt, kCGMouseButtonLeft)) {
+            CGEventPost(kCGHIDEventTap, e);
+            CFRelease(e);
+        }
+        st.left_down = false;
+    }
+    if (st.right_down) {
+        if (CGEventRef e = CGEventCreateMouseEvent(src, kCGEventRightMouseUp, pt, kCGMouseButtonRight)) {
+            CGEventPost(kCGHIDEventTap, e);
+            CFRelease(e);
+        }
+        st.right_down = false;
+    }
+    if (st.middle_down) {
+        if (CGEventRef e = CGEventCreateMouseEvent(src, kCGEventOtherMouseUp, pt, kCGMouseButtonCenter)) {
+            CGEventPost(kCGHIDEventTap, e);
+            CFRelease(e);
+        }
+        st.middle_down = false;
+    }
+    if (st.mod_flags != 0) {
+        const struct { CGEventFlags mask; CGKeyCode kc; } kMods[] = {
+            {kCGEventFlagMaskShift,     kVK_Shift},
+            {kCGEventFlagMaskControl,   kVK_Control},
+            {kCGEventFlagMaskAlternate, kVK_Option},
+            {kCGEventFlagMaskCommand,   kVK_Command},
+        };
+        for (const auto& m : kMods) {
+            if (st.mod_flags & m.mask) {
+                if (CGEventRef e = CGEventCreateKeyboardEvent(src, m.kc, false)) {
+                    CGEventSetType(e, kCGEventFlagsChanged);
+                    CGEventSetFlags(e, 0);
+                    CGEventPost(kCGHIDEventTap, e);
+                    CFRelease(e);
+                }
+            }
+        }
+        st.mod_flags = 0;
     }
 }
 

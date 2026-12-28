@@ -29,13 +29,16 @@ public:
 
     bool Initialize(int output_index = 0);
     bool SwitchOutput(int output_index);
+    bool SwitchOutputById(uint32_t display_id, int fallback_index = 0);
     void Shutdown();
 
     bool Capture(CapturedFrame& out_frame, int timeout_ms = 16, bool force_frame = false);
+    bool ConsumeTopologyChanged() { return false; }
 
     std::vector<DisplayRect> EnumerateDisplays() const;
     DisplayRect ActiveDisplayRect() const { return active_rect_; }
     int ActiveOutputIndex() const { return output_index_; }
+    uint32_t ActiveDisplayId() const { return active_rect_.display_id; }
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     bool UsingDxgi() const { return dxgi_ready_; }
