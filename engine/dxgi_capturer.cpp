@@ -82,11 +82,13 @@ bool DxgiScreenCapturer::InitDxgi(int output_index) {
         return false;
     }
 
-    // Locate the global N-th attached desktop output across all adapters (supports multi-GPU / multi-monitor)
+    // Locate the global N-th attached desktop output across all adapters (strictly matching EnumerateDisplays order!)
     Microsoft::WRL::ComPtr<IDXGIAdapter1> chosen_adapter;
     Microsoft::WRL::ComPtr<IDXGIOutput> chosen_output;
+    int chosen_idx = 0;
     int cur = 0;
-    for (UINT ai = 0; ; ++ai) {
+    bool exact_found = false;
+    for (UINT ai = 0; !exact_found; ++ai) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
         if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) break;
         for (UINT oi = 0; ; ++oi) {
@@ -94,23 +96,30 @@ bool DxgiScreenCapturer::InitDxgi(int output_index) {
             if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) break;
             DXGI_OUTPUT_DESC desc{};
             if (SUCCEEDED(output->GetDesc(&desc)) && desc.AttachedToDesktop) {
+                uint32_t rw = static_cast<uint32_t>(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
+                uint32_t rh = static_cast<uint32_t>(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
+                if (rw == 0 || rh == 0) continue;
                 if (cur == output_index || (!chosen_output && cur == 0)) {
                     chosen_adapter = adapter;
                     chosen_output = output;
+                    chosen_idx = cur;
                     active_rect_.left = desc.DesktopCoordinates.left;
                     active_rect_.top = desc.DesktopCoordinates.top;
-                    active_rect_.width = static_cast<uint32_t>(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
-                    active_rect_.height = static_cast<uint32_t>(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
+                    active_rect_.width = rw;
+                    active_rect_.height = rh;
                     active_rect_.is_primary = (active_rect_.left == 0 && active_rect_.top == 0);
-                    if (cur == output_index) break;
+                    if (cur == output_index) {
+                        exact_found = true;
+                        break;
+                    }
                 }
                 ++cur;
             }
         }
-        if (chosen_output && cur == output_index) break;
     }
 
     if (!chosen_adapter || !chosen_output) return false;
+    output_index = chosen_idx;
 
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL obtained{};

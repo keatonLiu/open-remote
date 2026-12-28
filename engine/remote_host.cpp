@@ -49,8 +49,12 @@ bool RemoteHost::ReinitEncoderForCurrentDisplay() {
     enc_w &= ~1u;
     enc_h &= ~1u;
 
-    if (!encoder_.Initialize(enc_w, enc_h, target_fps_.load(), target_bitrate_kbps_.load())) {
-        return false;
+    // Fast-path: if the new display has the exact same encode dimensions as the active encoder,
+    // keep the hardware encoder running (0ms switch!) and simply update active_rect_ + force an IDR keyframe!
+    if (encoder_.Width() != enc_w || encoder_.Height() != enc_h) {
+        if (!encoder_.Initialize(enc_w, enc_h, target_fps_.load(), target_bitrate_kbps_.load())) {
+            return false;
+        }
     }
 
     {
@@ -474,12 +478,32 @@ void RemoteHost::StreamLoop() {
             force_idr_.store(true);
         }
 
-        // Handle pending Multi-Display switch
+        // Handle pending Multi-Display switch (deduplicate redundant switch packets to the active display!)
         int sw_disp = pending_display_switch_.exchange(-1);
-        if (sw_disp >= 0) {
+        if (sw_disp >= 0 && sw_disp != capturer_.ActiveOutputIndex()) {
+            // Immediately clear cached old-display frame & refinement state so old screen NEVER cross-bleeds!
+            last_static_cap.bgra.clear();
+            cap.bgra.clear();
+            refine_passes_left = 0;
+            consecutive_motion_frames = 0;
+            in_fast_motion_mode = false;
+
             if (capturer_.SwitchOutput(sw_disp)) {
                 ReinitEncoderForCurrentDisplay();
                 SendDisplayList();
+                force_idr_.store(true);
+                // Grab & push the first keyframe of the new display immediately (wait up to 120ms for fresh frame)
+                if (capturer_.Capture(cap, 120, true) && !cap.bgra.empty()) {
+                    last_static_cap = cap;
+                    int64_t t0 = NowMs();
+                    bool is_kf = false;
+                    if (encoder_.EncodeBgra(cap.bgra.data(), cap.width, cap.height, cap.stride, true, encoded, is_kf)) {
+                        uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
+                        SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
+                        last_sent_ms = NowMs();
+                        force_idr_.store(false);
+                    }
+                }
             }
         }
 

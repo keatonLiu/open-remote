@@ -25,13 +25,30 @@ struct SharedFrameBox {
     uint32_t height = 0;
     uint64_t ts_us = 0;
     uint64_t seq = 0;
+    uint32_t generation = 0; // Incremented on display switch to reject in-flight old-display callbacks!
     std::vector<uint8_t> bgra;
 };
+
+void ComputeCappedCaptureSize(uint32_t raw_w, uint32_t raw_h, uint32_t& out_w, uint32_t& out_h) {
+    uint32_t w = raw_w;
+    uint32_t h = raw_h;
+    if (w > 1920) {
+        h = static_cast<uint32_t>((static_cast<uint64_t>(h) * 1920) / w);
+        w = 1920;
+    }
+    if (h > 1080) {
+        w = static_cast<uint32_t>((static_cast<uint64_t>(w) * 1080) / h);
+        h = 1080;
+    }
+    out_w = (w & ~1u);
+    out_h = (h & ~1u);
+}
 
 } // namespace
 
 @interface OpenRemoteSCStreamOutput : NSObject <SCStreamOutput>
 @property (nonatomic, assign) SharedFrameBox* frameBox;
+@property (nonatomic, assign) uint32_t expectedGeneration;
 @end
 
 @implementation OpenRemoteSCStreamOutput
@@ -56,15 +73,18 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (src && w > 0 && h > 0) {
         size_t row_bytes = static_cast<size_t>(w) * 4;
         std::lock_guard<std::mutex> lk(self.frameBox->mtx);
-        self.frameBox->width = w;
-        self.frameBox->height = h;
-        self.frameBox->ts_us = NowUs();
-        self.frameBox->bgra.resize(row_bytes * h);
-        for (uint32_t y = 0; y < h; ++y) {
-            std::memcpy(self.frameBox->bgra.data() + y * row_bytes, src + y * stride, row_bytes);
+        // Drop any stale in-flight callback belonging to a previous display before hot-swap finished
+        if (self.frameBox->generation == self.expectedGeneration) {
+            self.frameBox->width = w;
+            self.frameBox->height = h;
+            self.frameBox->ts_us = NowUs();
+            self.frameBox->bgra.resize(row_bytes * h);
+            for (uint32_t y = 0; y < h; ++y) {
+                std::memcpy(self.frameBox->bgra.data() + y * row_bytes, src + y * stride, row_bytes);
+            }
+            self.frameBox->seq++;
+            self.frameBox->cv.notify_all();
         }
-        self.frameBox->seq++;
-        self.frameBox->cv.notify_all();
     }
     CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
 }
@@ -77,6 +97,8 @@ struct MacScreenCapturer::Impl {
     SCStream* stream = nil;
     OpenRemoteSCStreamOutput* output = nil;
     dispatch_queue_t queue = nil;
+    NSArray<SCDisplay*>* cached_displays = nil;
+    NSArray<SCWindow*>* cached_excluded = nil;
     SharedFrameBox box;
     uint64_t last_seq = 0;
 };
@@ -107,6 +129,56 @@ std::vector<DisplayRect> MacScreenCapturer::EnumerateDisplays() const {
     return out;
 }
 
+static SCDisplay* FindSCDisplayForIndex(NSArray<SCDisplay*>* displays, int output_index, int& out_chosen_idx) {
+    if (!displays || displays.count == 0) return nil;
+
+    // Match strictly against CGGetActiveDisplayList order so EnumerateDisplays(), SwitchOutput(),
+    // and CGDisplayBounds() for mouse injection ALWAYS refer to the exact same physical display!
+    CGDirectDisplayID ids[8]{};
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(8, ids, &count) == kCGErrorSuccess && count > 0) {
+        int clamped = (output_index >= 0 && static_cast<uint32_t>(output_index) < count) ? output_index : 0;
+        CGDirectDisplayID target_id = ids[clamped];
+        for (SCDisplay* d in displays) {
+            if (d.displayID == target_id) {
+                out_chosen_idx = clamped;
+                return d;
+            }
+        }
+    }
+
+    NSUInteger idx = (output_index >= 0 && static_cast<NSUInteger>(output_index) < displays.count)
+        ? static_cast<NSUInteger>(output_index) : 0;
+    out_chosen_idx = static_cast<int>(idx);
+    return displays[idx];
+}
+
+static bool RefreshShareableCache(MacScreenCapturer::Impl* impl) {
+    __block NSArray<SCDisplay*>* disps = nil;
+    __block NSArray<SCWindow*>* excl = @[];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+    [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* _Nullable content, NSError* _Nullable error) {
+        if (!error && content && content.displays.count > 0) {
+            disps = content.displays;
+            NSMutableArray<SCWindow*>* list = [NSMutableArray array];
+            for (SCWindow* w in content.windows) {
+                if (w.title && [w.title isEqualToString:@"OpenRemotePrivacyOverlay"]) {
+                    [list addObject:w];
+                }
+            }
+            excl = list;
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    if (!disps || disps.count == 0) return false;
+    impl->cached_displays = disps;
+    impl->cached_excluded = excl;
+    return true;
+}
+
 bool MacScreenCapturer::Initialize(int output_index) {
     Shutdown();
 
@@ -114,71 +186,50 @@ bool MacScreenCapturer::Initialize(int output_index) {
         CGRequestScreenCaptureAccess();
     }
 
-    __block SCDisplay* targetDisplay = nil;
-    __block NSArray<SCWindow*>* excludedWins = @[];
-    __block int chosenIdx = 0;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    if (!RefreshShareableCache(impl_)) return false;
 
-    [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* _Nullable content, NSError* _Nullable error) {
-        if (!error && content && content.displays.count > 0) {
-            NSUInteger idx = (output_index >= 0 && static_cast<NSUInteger>(output_index) < content.displays.count)
-                ? static_cast<NSUInteger>(output_index) : 0;
-            targetDisplay = content.displays[idx];
-            chosenIdx = static_cast<int>(idx);
-
-            // Exclude our own Privacy Screen overlay windows from ScreenCaptureKit!
-            NSMutableArray<SCWindow*>* excl = [NSMutableArray array];
-            for (SCWindow* w in content.windows) {
-                if (w.title && [w.title isEqualToString:@"OpenRemotePrivacyOverlay"]) {
-                    [excl addObject:w];
-                }
-            }
-            excludedWins = excl;
-        }
-        dispatch_semaphore_signal(sem);
-    }];
-
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    int chosenIdx = 0;
+    SCDisplay* targetDisplay = FindSCDisplayForIndex(impl_->cached_displays, output_index, chosenIdx);
     if (!targetDisplay) return false;
 
     output_index_ = chosenIdx;
-    CGRect frame = targetDisplay.frame;
-    active_rect_.left = static_cast<int32_t>(frame.origin.x);
-    active_rect_.top = static_cast<int32_t>(frame.origin.y);
-    active_rect_.width = static_cast<uint32_t>(frame.size.width);
-    active_rect_.height = static_cast<uint32_t>(frame.size.height);
+    // Always use CGDisplayBounds(displayID) so active_rect_ is 100% identical to CGEventCreateMouseEvent space!
+    CGRect bounds = CGDisplayBounds(targetDisplay.displayID);
+    active_rect_.left = static_cast<int32_t>(bounds.origin.x);
+    active_rect_.top = static_cast<int32_t>(bounds.origin.y);
+    active_rect_.width = static_cast<uint32_t>(bounds.size.width);
+    active_rect_.height = static_cast<uint32_t>(bounds.size.height);
     active_rect_.is_primary = (targetDisplay.displayID == CGMainDisplayID());
 
-    // Let Apple Silicon GPU hardware scaler cap capture resolution to <=1920x1080 BEFORE CPU readback.
-    // This eliminates expensive CPU downscaling on Retina displays and cuts capture latency by 10-20ms!
-    uint32_t cap_w = static_cast<uint32_t>(targetDisplay.width);
-    uint32_t cap_h = static_cast<uint32_t>(targetDisplay.height);
-    if (cap_w > 1920) {
-        cap_h = static_cast<uint32_t>((static_cast<uint64_t>(cap_h) * 1920) / cap_w);
-        cap_w = 1920;
-    }
-    if (cap_h > 1080) {
-        cap_w = static_cast<uint32_t>((static_cast<uint64_t>(cap_w) * 1080) / cap_h);
-        cap_h = 1080;
-    }
-    cap_w &= ~1u;
-    cap_h &= ~1u;
-    width_ = cap_w;
-    height_ = cap_h;
+    ComputeCappedCaptureSize(static_cast<uint32_t>(targetDisplay.width),
+                             static_cast<uint32_t>(targetDisplay.height),
+                             width_, height_);
     if (width_ == 0 || height_ == 0) return false;
 
-    SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay excludingWindows:excludedWins];
+    SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay excludingWindows:impl_->cached_excluded];
     SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
     cfg.width = width_;
     cfg.height = height_;
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     cfg.minimumFrameInterval = CMTimeMake(1, 60);
-    cfg.showsCursor = NO; // Use 0ms local hardware cursor on controller to eliminate cursor lag/ghosting
-    cfg.queueDepth = 1;   // Minimum 1-frame depth to eliminate capture queue buffering lag!
+    cfg.showsCursor = NO;
+    cfg.queueDepth = 1;
+
+    uint32_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lk(impl_->box.mtx);
+        impl_->box.bgra.clear();
+        impl_->box.width = 0;
+        impl_->box.height = 0;
+        impl_->box.generation++;
+        gen = impl_->box.generation;
+        impl_->last_seq = impl_->box.seq;
+    }
 
     impl_->queue = dispatch_queue_create("com.openremote.screencapture", DISPATCH_QUEUE_SERIAL);
     impl_->output = [[OpenRemoteSCStreamOutput alloc] init];
     impl_->output.frameBox = &impl_->box;
+    impl_->output.expectedGeneration = gen;
     impl_->stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:nil];
 
     NSError* addErr = nil;
@@ -203,6 +254,78 @@ bool MacScreenCapturer::Initialize(int output_index) {
 }
 
 bool MacScreenCapturer::SwitchOutput(int output_index) {
+    // Fast-path (~15-30ms): hot-swap SCStream's SCContentFilter & SCStreamConfiguration in-place
+    // without tearing down or restarting the stream!
+    if (impl_ && impl_->stream && impl_->output) {
+        if (!impl_->cached_displays || impl_->cached_displays.count == 0 || output_index == output_index_) {
+            RefreshShareableCache(impl_);
+        }
+        int chosenIdx = 0;
+        SCDisplay* targetDisplay = FindSCDisplayForIndex(impl_->cached_displays, output_index, chosenIdx);
+        if (targetDisplay) {
+            uint32_t new_w = 0, new_h = 0;
+            ComputeCappedCaptureSize(static_cast<uint32_t>(targetDisplay.width),
+                                     static_cast<uint32_t>(targetDisplay.height),
+                                     new_w, new_h);
+            if (new_w > 0 && new_h > 0) {
+                // Bump generation & clear old frame BEFORE updating filter so old-display frames are discarded
+                uint32_t next_gen = 0;
+                {
+                    std::lock_guard<std::mutex> lk(impl_->box.mtx);
+                    impl_->box.bgra.clear();
+                    impl_->box.width = 0;
+                    impl_->box.height = 0;
+                    impl_->box.generation++;
+                    next_gen = impl_->box.generation;
+                    impl_->last_seq = impl_->box.seq;
+                }
+
+                SCContentFilter* newFilter = [[SCContentFilter alloc] initWithDisplay:targetDisplay
+                                                                     excludingWindows:(impl_->cached_excluded ? impl_->cached_excluded : @[])];
+                SCStreamConfiguration* newCfg = [[SCStreamConfiguration alloc] init];
+                newCfg.width = new_w;
+                newCfg.height = new_h;
+                newCfg.pixelFormat = kCVPixelFormatType_32BGRA;
+                newCfg.minimumFrameInterval = CMTimeMake(1, 60);
+                newCfg.showsCursor = NO;
+                newCfg.queueDepth = 1;
+
+                __block BOOL ok1 = NO;
+                dispatch_semaphore_t sem1 = dispatch_semaphore_create(0);
+                [impl_->stream updateContentFilter:newFilter completionHandler:^(NSError* _Nullable err) {
+                    ok1 = (err == nil);
+                    dispatch_semaphore_signal(sem1);
+                }];
+                dispatch_semaphore_wait(sem1, dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC));
+
+                __block BOOL ok2 = NO;
+                if (ok1) {
+                    dispatch_semaphore_t sem2 = dispatch_semaphore_create(0);
+                    [impl_->stream updateConfiguration:newCfg completionHandler:^(NSError* _Nullable err) {
+                        ok2 = (err == nil);
+                        dispatch_semaphore_signal(sem2);
+                    }];
+                    dispatch_semaphore_wait(sem2, dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC));
+                }
+
+                if (ok1 && ok2) {
+                    output_index_ = chosenIdx;
+                    width_ = new_w;
+                    height_ = new_h;
+                    CGRect bounds = CGDisplayBounds(targetDisplay.displayID);
+                    active_rect_.left = static_cast<int32_t>(bounds.origin.x);
+                    active_rect_.top = static_cast<int32_t>(bounds.origin.y);
+                    active_rect_.width = static_cast<uint32_t>(bounds.size.width);
+                    active_rect_.height = static_cast<uint32_t>(bounds.size.height);
+                    active_rect_.is_primary = (targetDisplay.displayID == CGMainDisplayID());
+                    impl_->output.expectedGeneration = next_gen;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Fallback to full re-init if hot-swap wasn't possible (e.g. display topology changed)
     return Initialize(output_index);
 }
 
@@ -216,6 +339,14 @@ void MacScreenCapturer::Shutdown() {
         impl_->stream = nil;
         impl_->output = nil;
         impl_->queue = nil;
+    }
+    if (impl_) {
+        std::lock_guard<std::mutex> lk(impl_->box.mtx);
+        impl_->box.bgra.clear();
+        impl_->box.width = 0;
+        impl_->box.height = 0;
+        impl_->box.generation++;
+        impl_->last_seq = impl_->box.seq;
     }
     width_ = 0;
     height_ = 0;
