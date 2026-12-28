@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 # One-click macOS build & DMG packaging script (Apple Silicon arm64 & Intel x86_64)
 # Prerequisites on macOS: Xcode Command Line Tools + Homebrew (auto-installs cmake/ninja/qt@6 if missing)

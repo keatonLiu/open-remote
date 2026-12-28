@@ -61,35 +61,64 @@ jobs:
           path: dist_win/UURemote-Windows-x86_64.zip
 
   build-macos-arm64:
-    name: macOS arm64 (Qt 6.8.3 + VideoToolbox)
-    runs-on: macos-latest
+    name: macOS arm64 (Self-Hosted Apple Silicon)
+    runs-on: [self-hosted, macOS, ARM64]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Qt 6.8.3 qtbase via aqt
+      - name: Prepare Qt 6 & macOS Toolchain
         run: |
-          python3 -m pip install --break-system-packages -q aqtinstall
-          python3 -m aqt install-qt mac desktop 6.8.3 clang_64 -O "$HOME/Qt" --archives qtbase
-          QT_PREFIX="$(dirname "$(dirname "$(find "$HOME/Qt/6.8.3" -maxdepth 3 -name qmake -type f | head -n 1)")")"
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+
+          QT_PREFIX=""
+          if command -v brew >/dev/null 2>&1 && brew --prefix qt@6 >/dev/null 2>&1 && [ -x "$(brew --prefix qt@6)/bin/qmake" ]; then
+            QT_PREFIX="$(brew --prefix qt@6)"
+          elif [ -x "/opt/homebrew/opt/qt@6/bin/qmake" ]; then
+            QT_PREFIX="/opt/homebrew/opt/qt@6"
+          elif [ -d "$HOME/Qt/6.8.3" ]; then
+            QMAKE_BIN="$(find "$HOME/Qt/6.8.3" -maxdepth 3 -name qmake -type f | head -n 1 || true)"
+            if [ -n "$QMAKE_BIN" ]; then
+              QT_PREFIX="$(dirname "$(dirname "$QMAKE_BIN")")"
+            fi
+          fi
+
+          if [ -z "$QT_PREFIX" ]; then
+            echo "Qt 6 not found locally; installing Qt 6.8.3 qtbase via aqt into $HOME/Qt ..."
+            python3 -m venv "$HOME/.uuremote_aqt_venv"
+            "$HOME/.uuremote_aqt_venv/bin/pip" install -q aqtinstall
+            "$HOME/.uuremote_aqt_venv/bin/python" -m aqt install-qt mac desktop 6.8.3 clang_64 -O "$HOME/Qt" --archives qtbase
+            QMAKE_BIN="$(find "$HOME/Qt/6.8.3" -maxdepth 3 -name qmake -type f | head -n 1)"
+            QT_PREFIX="$(dirname "$(dirname "$QMAKE_BIN")")"
+          fi
+
           echo "QT_PREFIX=$QT_PREFIX" >> "$GITHUB_ENV"
           echo "Detected QT_PREFIX=$QT_PREFIX"
-          # macOS 26 SDK removed legacy AGL.framework; strip all AGL references from Qt6 CMake configs
+
+          # macOS 26 SDK removed legacy AGL.framework; strip AGL from writable Qt6 CMake configs if present
           python3 - "$QT_PREFIX" <<'PY'
           import pathlib, re, sys
           root = pathlib.Path(sys.argv[1]) / "lib" / "cmake"
-          for f in root.rglob("*.cmake"):
-              txt = f.read_text(encoding="utf-8", errors="ignore")
-              new = re.sub(r";?-framework[; ]AGL", "", txt)
-              if new != txt:
-                  f.write_text(new, encoding="utf-8")
-                  print("Patched AGL out of:", f)
+          if root.exists():
+              for f in root.rglob("*.cmake"):
+                  try:
+                      txt = f.read_text(encoding="utf-8", errors="ignore")
+                      new = re.sub(r";?-framework[; ]AGL", "", txt)
+                      if new != txt:
+                          f.write_text(new, encoding="utf-8")
+                          print("Patched AGL out of:", f)
+                  except OSError:
+                      pass
           PY
 
       - name: Build macOS arm64 UURemote.app and package DMG
         env:
           OSX_ARCHS: "arm64"
         run: |
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          rm -rf build_macos dist_macos
           chmod +x build_macos.sh
           ./build_macos.sh
 
