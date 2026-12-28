@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+# Ensure Apple's native /usr/bin Mach-O tools (strip, otool, install_name_tool, lipo) take precedence
+# over Homebrew GNU binutils, while keeping /opt/homebrew/bin available for cmake/ninja.
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:${PATH//\/opt\/homebrew\/opt\/binutils\/bin/}"
 
 # One-click macOS build & DMG packaging script (Apple Silicon arm64 & Intel x86_64)
 # Prerequisites on macOS: Xcode Command Line Tools + Homebrew (auto-installs cmake/ninja/qt@6 if missing)
@@ -57,8 +59,19 @@ mkdir -p "$DIST_DIR"
 cp -R "$BUILD_DIR/UURemote.app" "$DIST_DIR/UURemote.app"
 
 "$QT_PREFIX/bin/macdeployqt" "$DIST_DIR/UURemote.app" -verbose=1
-codesign --force --deep --sign - "$DIST_DIR/UURemote.app"
-lipo -info "$DIST_DIR/UURemote.app/Contents/MacOS/UURemote"
+
+# When building single-arch (e.g. arm64), thin bundled Universal Qt frameworks & plugins to reduce DMG size
+if [[ "$OSX_ARCHS" != *";"* ]]; then
+    echo "Thinning bundled Mach-O frameworks/plugins to $OSX_ARCHS..."
+    find "$DIST_DIR/UURemote.app/Contents/Frameworks" "$DIST_DIR/UURemote.app/Contents/PlugIns" -type f 2>/dev/null | while read -r bin; do
+        if /usr/bin/lipo -info "$bin" 2>/dev/null | grep -q "Architectures in the fat file:.*$OSX_ARCHS"; then
+            /usr/bin/lipo -thin "$OSX_ARCHS" "$bin" -output "${bin}.thin" && mv "${bin}.thin" "$bin"
+        fi
+    done
+fi
+
+/usr/bin/codesign --force --deep --sign - "$DIST_DIR/UURemote.app"
+/usr/bin/lipo -info "$DIST_DIR/UURemote.app/Contents/MacOS/UURemote"
 
 echo "=== [4/4] Creating UURemote-macOS-${PKG_ARCH}.dmg ==="
 DMG_STAGE="$DIST_DIR/dmg_stage"
