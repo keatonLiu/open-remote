@@ -29,6 +29,7 @@ public:
     bool Initialize(int output_index = 0);
     bool SwitchOutput(int output_index);
     bool SwitchOutputById(uint32_t display_id, int fallback_index = 0);
+    void SetMaxCaptureSize(uint32_t max_w, uint32_t max_h);
     void RefreshPrivacyFilter();
     bool ConsumeTopologyChanged();
     void Shutdown();

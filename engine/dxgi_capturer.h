@@ -30,6 +30,7 @@ public:
     bool Initialize(int output_index = 0);
     bool SwitchOutput(int output_index);
     bool SwitchOutputById(uint32_t display_id, int fallback_index = 0);
+    void SetMaxCaptureSize(uint32_t, uint32_t) {}
     void Shutdown();
 
     bool Capture(CapturedFrame& out_frame, int timeout_ms = 16, bool force_frame = false);

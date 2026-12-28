@@ -20,14 +20,104 @@
 #include <cmath>
 #include <cstring>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace openremote {
 
 namespace {
 
+#ifdef _WIN32
+// Low-level Windows keyboard hook (matching UU Remote's SetWindowsHookExW(WH_KEYBOARD_LL)):
+// Intercepts Win key & all Win+* shortcuts (Win+A/C/V/Q/W/Space/Tab/E/D...) while VideoWindow has focus
+// so local Windows Explorer never steals Win+A and macOS receives exact Command+A!
+HHOOK g_win_kb_hook = nullptr;
+VideoWindow* g_active_video_win = nullptr;
+VideoCanvasWidget* g_active_canvas = nullptr;
+bool g_win_left_held = false;
+bool g_win_right_held = false;
+
+uint32_t MapWinKeyIfSwapped(uint32_t vk, bool swap_ctrl_win) {
+    if (!swap_ctrl_win) return vk;
+    if (vk == VK_LCONTROL || vk == VK_CONTROL) return VK_LWIN;
+    if (vk == VK_RCONTROL) return VK_RWIN;
+    if (vk == VK_LWIN) return VK_LCONTROL;
+    if (vk == VK_RWIN) return VK_RCONTROL;
+    return vk;
+}
+
+LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && g_active_video_win && g_active_canvas &&
+        g_active_canvas->IsInputEnabled() && g_active_video_win->isActiveWindow()) {
+        const auto* kbd = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        if (kbd && (kbd->flags & LLKHF_INJECTED) == 0) {
+            bool is_down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+            bool is_up = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+            if (is_down || is_up) {
+                uint32_t vk = kbd->vkCode;
+                bool ext = (kbd->flags & LLKHF_EXTENDED) != 0;
+                bool alt_down = (kbd->flags & LLKHF_ALTDOWN) != 0;
+
+                if (vk == VK_LWIN) {
+                    g_win_left_held = is_down;
+                    g_active_canvas->SendHookedKey(vk, kbd->scanCode, ext, is_down);
+                    return 1; // Swallow from local Windows Shell!
+                }
+                if (vk == VK_RWIN) {
+                    g_win_right_held = is_down;
+                    g_active_canvas->SendHookedKey(vk, kbd->scanCode, ext, is_down);
+                    return 1;
+                }
+                // Intercept ANY key pressed/released while Win is held (Win+A, Win+C, Win+V, Win+Space, Win+Tab...)
+                // Never attempt to block Win+L (kernel lock)
+                if ((g_win_left_held || g_win_right_held) && vk != 'L') {
+                    g_active_canvas->SendHookedKey(vk, kbd->scanCode, ext, is_down);
+                    return 1;
+                }
+                // In fullscreen mode, also capture Alt+Tab / Alt+Esc / Alt+Space for the remote desktop
+                if (g_active_video_win->isFullScreen() && alt_down &&
+                    (vk == VK_TAB || vk == VK_ESCAPE || vk == VK_SPACE)) {
+                    g_active_canvas->SendHookedKey(vk, kbd->scanCode, ext, is_down);
+                    return 1;
+                }
+            }
+        }
+    }
+    return CallNextHookEx(g_win_kb_hook, nCode, wParam, lParam);
+}
+
+void InstallWinKeyboardHook(VideoWindow* win, VideoCanvasWidget* canvas) {
+    g_active_video_win = win;
+    g_active_canvas = canvas;
+    g_win_left_held = false;
+    g_win_right_held = false;
+    if (!g_win_kb_hook) {
+        g_win_kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
+    }
+}
+
+void UninstallWinKeyboardHook(VideoWindow* win) {
+    if (g_active_video_win == win) {
+        g_active_video_win = nullptr;
+        g_active_canvas = nullptr;
+        g_win_left_held = false;
+        g_win_right_held = false;
+    }
+    if (!g_active_video_win && g_win_kb_hook) {
+        UnhookWindowsHookEx(g_win_kb_hook);
+        g_win_kb_hook = nullptr;
+    }
+}
+#endif
+
 uint32_t QtKeyToWinVk(const QKeyEvent* event, bool mac_key_map) {
 #ifdef _WIN32
-    (void)mac_key_map;
-    if (event->nativeVirtualKey() != 0) return event->nativeVirtualKey();
+    uint32_t vk = event->nativeVirtualKey();
+    if (vk != 0) return MapWinKeyIfSwapped(vk, mac_key_map);
 #endif
     int k = event->key();
 #ifdef __APPLE__
@@ -324,6 +414,32 @@ void VideoCanvasWidget::wheelEvent(QWheelEvent* event) {
     viewer_->SendInputEvent(ev, false);
 }
 
+void VideoCanvasWidget::SendHookedKey(uint32_t vk, uint32_t scan_code, bool extended, bool down) {
+    if (!input_enabled_ || !viewer_ || vk == 0) return;
+#ifdef _WIN32
+    vk = MapWinKeyIfSwapped(vk, mac_key_map_);
+#endif
+    InputEventPayload ev{};
+    ev.event_type = down ? INPUT_KEY_DOWN : INPUT_KEY_UP;
+    ev.vk_code = vk;
+    ev.scan_code = scan_code;
+    ev.flags = extended ? 0x01u : 0u;
+    viewer_->SendInputEvent(ev, true);
+}
+
+void VideoCanvasWidget::ReleaseGrabbedModifiers() {
+#ifdef _WIN32
+    if (g_win_left_held) {
+        g_win_left_held = false;
+        SendHookedKey(VK_LWIN, 0, true, false);
+    }
+    if (g_win_right_held) {
+        g_win_right_held = false;
+        SendHookedKey(VK_RWIN, 0, true, false);
+    }
+#endif
+}
+
 void VideoCanvasWidget::keyPressEvent(QKeyEvent* event) {
     if (!input_enabled_ || !viewer_) return;
     InputEventPayload ev{};
@@ -394,6 +510,10 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
         if (cc_panel_ && cc_panel_->isVisible()) cc_panel_->hide();
     });
 
+#ifdef _WIN32
+    InstallWinKeyboardHook(this, canvas_);
+#endif
+
     connect(QApplication::clipboard(), &QClipboard::dataChanged, this, &VideoWindow::onLocalClipboardChanged);
 
     viewer_.Start(
@@ -453,6 +573,9 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
 }
 
 VideoWindow::~VideoWindow() {
+#ifdef _WIN32
+    UninstallWinKeyboardHook(this);
+#endif
     stats_timer_.stop();
     viewer_.Stop();
 }
@@ -648,8 +771,13 @@ void VideoWindow::BuildControlCenterPanel() {
     br_row->setSpacing(6);
     bitrate_group_ = new QButtonGroup(cc_panel_);
     bitrate_group_->setExclusive(true);
-    struct BrOpt { const char* name; int kbps; };
-    BrOpt br_opts[] = {{"流畅 4M", 4000}, {"高清 8M", 8000}, {"超清 16M", 16000}, {"蓝光 30M", 30000}};
+    struct BrOpt { const char* name; int kbps; int max_w; int max_h; };
+    BrOpt br_opts[] = {
+        {"流畅 720P",  4000,  1280, 720},
+        {"高清 1080P", 8000,  1920, 1080},
+        {"超清 2K",    16000, 2560, 1440},
+        {"蓝光 4K",    30000, 3840, 2160},
+    };
     for (const auto& o : br_opts) {
         auto* b = new QPushButton(QString::fromUtf8(o.name), cc_panel_);
         b->setProperty("class", "SegBtn");
@@ -717,11 +845,19 @@ void VideoWindow::BuildControlCenterPanel() {
     });
     grid->addWidget(tile_cursor_btn_, 0, 2);
 
+#ifdef _WIN32
+    tile_keymap_btn_ = new QPushButton(QStringLiteral("⌨ Ctrl↔Win"), cc_panel_);
+    tile_keymap_btn_->setToolTip(QStringLiteral("默认 Win 键直接映射为 Mac Command 键（已接管 Win+A/C/V 等组合键）；开启后互换 Ctrl 与 Win/Command"));
+    tile_keymap_btn_->setProperty("class", "TileBtn");
+    tile_keymap_btn_->setCheckable(true);
+    tile_keymap_btn_->setChecked(false);
+#else
     tile_keymap_btn_ = new QPushButton(QStringLiteral("⌨ Cmd↔Ctrl"), cc_panel_);
     tile_keymap_btn_->setToolTip(QStringLiteral("macOS 与 Windows 跨平台快捷键映射（Command 映射为 Ctrl）"));
     tile_keymap_btn_->setProperty("class", "TileBtn");
     tile_keymap_btn_->setCheckable(true);
     tile_keymap_btn_->setChecked(true);
+#endif
     connect(tile_keymap_btn_, &QPushButton::toggled, this, [this](bool on) {
         if (canvas_) canvas_->SetMacKeyMapEnabled(on);
     });
@@ -918,7 +1054,18 @@ void VideoWindow::resizeEvent(QResizeEvent* event) {
     RepositionOverlays();
 }
 
+void VideoWindow::changeEvent(QEvent* event) {
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::ActivationChange && !isActiveWindow()) {
+        if (canvas_) canvas_->ReleaseGrabbedModifiers();
+    }
+}
+
 void VideoWindow::closeEvent(QCloseEvent* event) {
+    if (canvas_) canvas_->ReleaseGrabbedModifiers();
+#ifdef _WIN32
+    UninstallWinKeyboardHook(this);
+#endif
     if (canvas_) {
         QImage snap = canvas_->SnapshotFrame();
         if (!snap.isNull()) {
@@ -975,6 +1122,15 @@ void VideoWindow::onApplyQuality(int bitrate_kbps, int fps) {
     QosConfigPayload cfg{};
     cfg.target_bitrate_kbps = static_cast<uint32_t>(cur_bitrate_kbps_);
     cfg.target_fps = static_cast<uint16_t>(cur_fps_);
+    if (cur_bitrate_kbps_ <= 4500) {
+        cfg.max_width = 1280; cfg.max_height = 720;
+    } else if (cur_bitrate_kbps_ <= 9000) {
+        cfg.max_width = 1920; cfg.max_height = 1080;
+    } else if (cur_bitrate_kbps_ <= 18000) {
+        cfg.max_width = 2560; cfg.max_height = 1440;
+    } else {
+        cfg.max_width = 3840; cfg.max_height = 2160;
+    }
     cfg.fec_enabled = 1;
     viewer_.SendQosConfig(cfg);
 }

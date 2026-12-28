@@ -39,19 +39,36 @@ struct StreamFrameBox {
     std::vector<uint8_t> bgra;
 };
 
-void ComputeCappedCaptureSize(uint32_t raw_w, uint32_t raw_h, uint32_t& out_w, uint32_t& out_h) {
+void ComputeCappedCaptureSize(uint32_t raw_w, uint32_t raw_h, uint32_t max_w, uint32_t max_h,
+                              uint32_t& out_w, uint32_t& out_h) {
     uint32_t w = raw_w;
     uint32_t h = raw_h;
-    if (w > 1920) {
-        h = static_cast<uint32_t>((static_cast<uint64_t>(h) * 1920) / w);
-        w = 1920;
+    if (max_w > 0 && w > max_w) {
+        h = static_cast<uint32_t>((static_cast<uint64_t>(h) * max_w) / w);
+        w = max_w;
     }
-    if (h > 1080) {
-        w = static_cast<uint32_t>((static_cast<uint64_t>(w) * 1080) / h);
-        h = 1080;
+    if (max_h > 0 && h > max_h) {
+        w = static_cast<uint32_t>((static_cast<uint64_t>(w) * max_h) / h);
+        h = max_h;
     }
-    out_w = (w & ~1u);
-    out_h = (h & ~1u);
+    out_w = std::max<uint32_t>(64, w & ~1u);
+    out_h = std::max<uint32_t>(64, h & ~1u);
+}
+
+void QueryPhysicalPixelSize(CGDirectDisplayID did, uint32_t fallback_w, uint32_t fallback_h,
+                            uint32_t& out_pw, uint32_t& out_ph) {
+    out_pw = fallback_w;
+    out_ph = fallback_h;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+    if (mode) {
+        size_t pw = CGDisplayModeGetPixelWidth(mode);
+        size_t ph = CGDisplayModeGetPixelHeight(mode);
+        CGDisplayModeRelease(mode);
+        if (pw > 0 && ph > 0) {
+            out_pw = static_cast<uint32_t>(pw);
+            out_ph = static_cast<uint32_t>(ph);
+        }
+    }
 }
 
 SCStreamConfiguration* MakeStreamConfig(uint32_t cap_w, uint32_t cap_h, int fps) {
@@ -157,6 +174,8 @@ struct MacDisplayInfo {
     SCDisplay* sc_display = nil;
     CGDirectDisplayID display_id = 0;
     DisplayRect rect{};
+    uint32_t phys_w = 0; // Real Retina / 4K physical pixel width
+    uint32_t phys_h = 0; // Real Retina / 4K physical pixel height
     uint32_t cap_w = 0;
     uint32_t cap_h = 0;
 };
@@ -165,6 +184,8 @@ struct MacScreenCapturer::Impl {
     mutable std::mutex mtx;
     std::vector<MacDisplayInfo> displays;
     NSArray<SCWindow*>* cached_excluded = nil;
+    uint32_t max_cap_w = 1920;
+    uint32_t max_cap_h = 1080;
 
     // Single active high-performance SCStream pinned strictly to active_display_id
     // (avoids macOS multi-SCStream IOSurface starvation while guaranteeing zero cross-display bleed!).
@@ -303,7 +324,15 @@ struct MacScreenCapturer::Impl {
             info.sc_display = d;
             info.display_id = did;
             info.rect = r;
-            ComputeCappedCaptureSize(static_cast<uint32_t>(d.width), static_cast<uint32_t>(d.height), info.cap_w, info.cap_h);
+            QueryPhysicalPixelSize(did, static_cast<uint32_t>(d.width), static_cast<uint32_t>(d.height),
+                                   info.phys_w, info.phys_h);
+            uint32_t mw = 1920, mh = 1080;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                mw = max_cap_w;
+                mh = max_cap_h;
+            }
+            ComputeCappedCaptureSize(info.phys_w, info.phys_h, mw, mh, info.cap_w, info.cap_h);
             if (info.cap_w > 0 && info.cap_h > 0) {
                 built.push_back(std::move(info));
             }
@@ -321,7 +350,15 @@ struct MacScreenCapturer::Impl {
             info.rect.height = static_cast<uint32_t>(b.size.height);
             info.rect.is_primary = (d.displayID == main_id);
             info.rect.display_id = static_cast<uint32_t>(d.displayID);
-            ComputeCappedCaptureSize(static_cast<uint32_t>(d.width), static_cast<uint32_t>(d.height), info.cap_w, info.cap_h);
+            QueryPhysicalPixelSize(d.displayID, static_cast<uint32_t>(d.width), static_cast<uint32_t>(d.height),
+                                   info.phys_w, info.phys_h);
+            uint32_t mw = 1920, mh = 1080;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                mw = max_cap_w;
+                mh = max_cap_h;
+            }
+            ComputeCappedCaptureSize(info.phys_w, info.phys_h, mw, mh, info.cap_w, info.cap_h);
             built.push_back(std::move(info));
         }
 
@@ -546,6 +583,48 @@ bool MacScreenCapturer::SwitchOutputById(uint32_t display_id, int fallback_index
         return impl_->StartStreamForTarget(display_id, fallback_index, output_index_, width_, height_, active_rect_);
     }
     return false;
+}
+
+void MacScreenCapturer::SetMaxCaptureSize(uint32_t max_w, uint32_t max_h) {
+    if (!impl_) return;
+    uint32_t eff_w = (max_w > 0) ? max_w : 3840;
+    uint32_t eff_h = (max_h > 0) ? max_h : 2160;
+    SCStream* st = nil;
+    uint32_t new_w = 0, new_h = 0;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mtx);
+        impl_->max_cap_w = eff_w;
+        impl_->max_cap_h = eff_h;
+        for (auto& d : impl_->displays) {
+            ComputeCappedCaptureSize(d.phys_w, d.phys_h, eff_w, eff_h, d.cap_w, d.cap_h);
+            if (static_cast<uint32_t>(d.display_id) == impl_->active_display_id) {
+                new_w = d.cap_w;
+                new_h = d.cap_h;
+                st = impl_->active_stream;
+            }
+        }
+    }
+    if (st && new_w > 0 && new_h > 0 && (new_w != width_ || new_h != height_)) {
+        SCStreamConfiguration* cfg = MakeStreamConfig(new_w, new_h, 60);
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [st updateConfiguration:cfg completionHandler:^(NSError* _Nullable err) {
+            if (err) {
+                openremote::Logf("MacCap", "SetMaxCaptureSize updateConfiguration err=%s", err.localizedDescription.UTF8String);
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
+        {
+            std::lock_guard<std::mutex> lk(impl_->mtx);
+            if (impl_->active_box) {
+                std::lock_guard<std::mutex> blk(impl_->active_box->mtx);
+                impl_->active_box->consumed_seq = impl_->active_box->seq;
+            }
+        }
+        width_ = new_w;
+        height_ = new_h;
+        Logf("MacCap", "Updated active SCStream resolution -> %ux%u (cap=%ux%u)", new_w, new_h, eff_w, eff_h);
+    }
 }
 
 void MacScreenCapturer::RefreshPrivacyFilter() {

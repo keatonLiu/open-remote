@@ -108,7 +108,11 @@ void RemoteViewer::SendClipboard(const std::string& utf8_text) {
 
 void RemoteViewer::SendQosConfig(const QosConfigPayload& cfg) {
     if (!running_.load() || !transport_) return;
-    transport_->SendAppPacket(PKT_QOS_CONFIG, FLAG_NONE, &cfg, sizeof(cfg), pkt_seq_.fetch_add(1));
+    uint32_t seq = pkt_seq_.fetch_add(1);
+    Logf("Viewer", "TX PKT_QOS_CONFIG bitrate=%ukbps fps=%u max=%ux%u seq=%u",
+         cfg.target_bitrate_kbps, cfg.target_fps, cfg.max_width, cfg.max_height, seq);
+    transport_->SendAppPacket(PKT_QOS_CONFIG, FLAG_NONE, &cfg, sizeof(cfg), seq);
+    transport_->SendAppPacket(PKT_QOS_CONFIG, FLAG_NONE, &cfg, sizeof(cfg), seq);
 }
 
 void RemoteViewer::SwitchDisplay(uint8_t display_index, uint32_t display_id) {

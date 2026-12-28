@@ -96,6 +96,9 @@ private:
     std::atomic<int> pending_virtual_disp_cmd_{-1}; // -1=none, 0=destroy, 1=create
     std::atomic<uint16_t> pending_virtual_w_{1920};
     std::atomic<uint16_t> pending_virtual_h_{1080};
+    std::atomic<bool> pending_qos_update_{false};
+    std::mutex qos_mtx_;
+    QosConfigPayload pending_qos_{};
     std::atomic<uint32_t> target_fps_{60};
     std::atomic<uint32_t> target_bitrate_kbps_{8000};
     std::atomic<uint32_t> max_width_{1920};

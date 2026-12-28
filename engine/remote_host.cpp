@@ -98,7 +98,9 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
     pending_display_switch_id_.store(0);
     pending_privacy_cmd_.store(cfg.initial_privacy_screen ? 1 : -1);
     pending_virtual_disp_cmd_.store(-1);
+    pending_qos_update_.store(false);
 
+    capturer_.SetMaxCaptureSize(cfg.max_width, cfg.max_height);
     if (!capturer_.Initialize(0)) {
         return false;
     }
@@ -378,15 +380,13 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
         if (len >= sizeof(QosConfigPayload)) {
             QosConfigPayload qc{};
             std::memcpy(&qc, payload, sizeof(qc));
-            if (qc.target_bitrate_kbps >= 500) {
-                target_bitrate_kbps_.store(qc.target_bitrate_kbps);
-                encoder_.UpdateBitrate(qc.target_bitrate_kbps);
+            {
+                std::lock_guard<std::mutex> lk(qos_mtx_);
+                pending_qos_ = qc;
             }
-            if (qc.target_fps >= 10 && qc.target_fps <= 120) {
-                target_fps_.store(qc.target_fps);
-            }
-            fec_enabled_.store(qc.fec_enabled != 0);
-            force_idr_.store(true);
+            pending_qos_update_.store(true);
+            Logf("Host", "RX PKT_QOS_CONFIG bitrate=%ukbps fps=%u max=%ux%u fec=%u",
+                 qc.target_bitrate_kbps, qc.target_fps, qc.max_width, qc.max_height, qc.fec_enabled);
         }
         break;
     }
@@ -528,6 +528,58 @@ void RemoteHost::StreamLoop() {
             ReinitEncoderForCurrentDisplay();
             SendDisplayList();
             force_idr_.store(true);
+        }
+
+        // Handle pending QoS (quality / resolution / bitrate / FPS) update cleanly on stream thread
+        if (pending_qos_update_.exchange(false)) {
+            QosConfigPayload qc{};
+            {
+                std::lock_guard<std::mutex> lk(qos_mtx_);
+                qc = pending_qos_;
+            }
+            if (qc.target_bitrate_kbps >= 500) {
+                target_bitrate_kbps_.store(std::min<uint32_t>(60000, qc.target_bitrate_kbps));
+            }
+            if (qc.target_fps >= 10 && qc.target_fps <= 120) {
+                target_fps_.store(qc.target_fps);
+            }
+            if (qc.max_width > 0 && qc.max_height > 0) {
+                max_width_.store(qc.max_width);
+                max_height_.store(qc.max_height);
+            }
+            fec_enabled_.store(qc.fec_enabled != 0);
+
+            uint32_t new_kbps = target_bitrate_kbps_.load();
+            uint32_t new_quality = (new_kbps <= 4500) ? 52 : (new_kbps <= 9000) ? 72 : (new_kbps <= 18000) ? 86 : 95;
+
+            capturer_.SetMaxCaptureSize(max_width_.load(), max_height_.load());
+            ReinitEncoderForCurrentDisplay();
+            encoder_.SetDynamicRate(new_kbps, new_quality);
+            Logf("Host", "Applied QoS: bitrate=%ukbps fps=%u max=%ux%u -> enc=%ux%u quality=%u",
+                 new_kbps, target_fps_.load(), max_width_.load(), max_height_.load(),
+                 encoder_.Width(), encoder_.Height(), new_quality);
+
+            last_static_cap.bgra.clear();
+            refine_passes_left = 0;
+            in_fast_motion_mode = false;
+            {
+                std::lock_guard<std::mutex> lk(cache_mtx_);
+                sent_cache_.clear();
+            }
+            force_idr_.store(true);
+
+            // Push an immediate IDR keyframe at the new resolution & quality even if screen is static!
+            if (capturer_.Capture(cap, 200, true) && !cap.bgra.empty()) {
+                last_static_cap = cap;
+                int64_t t0 = NowMs();
+                bool is_kf = false;
+                if (encoder_.EncodeBgra(cap.bgra.data(), cap.width, cap.height, cap.stride, true, encoded, is_kf)) {
+                    uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
+                    SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
+                    last_sent_ms = NowMs();
+                    force_idr_.store(false);
+                }
+            }
         }
 
         // Handle pending macOS Virtual Display create/destroy command
@@ -684,7 +736,8 @@ void RemoteHost::StreamLoop() {
                 refine_passes_left--;
                 next_refine_ms = NowMs() + (refine_passes_left == 2 ? 70 : 95);
                 if (refine_passes_left == 0) {
-                    encoder_.SetDynamicRate(base_kbps, 72);
+                    uint32_t base_q = (base_kbps <= 4500) ? 52 : (base_kbps <= 9000) ? 72 : (base_kbps <= 18000) ? 86 : 95;
+                    encoder_.SetDynamicRate(base_kbps, base_q);
                 }
             }
         }

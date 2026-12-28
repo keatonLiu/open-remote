@@ -45,9 +45,13 @@ public:
     void UpdateFrameFromRaw(const uint8_t* bgra, uint32_t width, uint32_t height);
     QImage SnapshotFrame() const;
     void SetInputEnabled(bool enabled) { input_enabled_ = enabled; }
+    bool IsInputEnabled() const { return input_enabled_; }
     void SetMacKeyMapEnabled(bool enabled) { mac_key_map_ = enabled; }
+    bool IsMacKeyMapEnabled() const { return mac_key_map_; }
     void SetLocalCursorEnabled(bool enabled);
     void ApplyRemoteCursorShape(const CursorShapePayload& cp);
+    void SendHookedKey(uint32_t vk, uint32_t scan_code, bool extended, bool down);
+    void ReleaseGrabbedModifiers();
 
 signals:
     void canvasClicked();
@@ -70,7 +74,11 @@ private:
     QImage frame_;
     std::atomic<bool> paint_pending_{false};
     bool input_enabled_ = true;
-    bool mac_key_map_ = true;
+#ifdef _WIN32
+    bool mac_key_map_ = false; // Windows default: physical Win -> macOS Command, Ctrl -> Control (optional Ctrl<->Win swap)
+#else
+    bool mac_key_map_ = true;  // macOS default: physical Command -> Windows Ctrl
+#endif
     bool local_cursor_enabled_ = true;
 };
 
@@ -97,6 +105,7 @@ signals:
 protected:
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void changeEvent(QEvent* event) override;
 
 private slots:
     void onStatsTick();
