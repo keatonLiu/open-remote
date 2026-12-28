@@ -24,6 +24,7 @@ struct HostSessionConfig {
     uint32_t target_bitrate_kbps = 8000;
     uint32_t max_width = 1920;
     uint32_t max_height = 1080;
+    uint8_t  codec_type = CODEC_H264; // 1 = H.264, 2 = H.265 (HEVC)
     bool fec_enabled = true;
     bool allow_input = true;
     bool initial_privacy_screen = false;
@@ -107,6 +108,7 @@ private:
     std::atomic<uint32_t> target_bitrate_kbps_{8000};
     std::atomic<uint32_t> max_width_{1920};
     std::atomic<uint32_t> max_height_{1080};
+    std::atomic<uint8_t>  target_codec_{CODEC_H264};
     std::atomic<bool> fec_enabled_{true};
     std::atomic<int64_t> last_idr_req_ms_{0};
 

@@ -85,14 +85,26 @@ int main(int argc, char** argv) {
         return 4;
     }
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    std::this_thread::sleep_for(std::chrono::milliseconds(900));
+    if (RemoteViewer::IsHevcSupported()) {
+        QosConfigPayload q{};
+        q.target_bitrate_kbps = 8000;
+        q.target_fps = 30;
+        q.max_width = 1280;
+        q.max_height = 720;
+        q.fec_enabled = 1;
+        q.codec_type = CODEC_H265;
+        viewer.SendQosConfig(q);
+    }
     viewer.SendClipboard("CLIP_V2H_OK");
     host.SendClipboard("CLIP_H2V_OK");
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1800));
 
     auto vst = viewer.GetStats();
     std::cout << "[RESULT] mode=" << static_cast<int>(vst.transport.mode)
               << " rtt=" << vst.transport.rtt_ms << "ms"
+              << " codec=" << (vst.active_codec == CODEC_H265 ? "H265" : "H264")
+              << " hw_dec=" << (vst.is_hw_decoder ? 1 : 0)
               << " frames=" << decoded_frames.load() << " (" << dec_w.load() << "x" << dec_h.load() << ")"
               << " displays=" << display_count.load()
               << " clip_v2h=" << clip_host_got.load()

@@ -206,9 +206,24 @@ void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
     uint32_t out_w = 0, out_h = 0;
     int64_t t0 = NowMs();
     bool decoded = false;
+    uint8_t active_codec = CODEC_H264;
+    bool hw_dec = false;
     {
         std::lock_guard<std::mutex> lk(dec_mtx_);
-        if (fa.width > 0 && fa.height > 0 && (fa.width != last_in_w_ || fa.height != last_in_h_)) {
+        uint8_t incoming_codec = (fa.codec_id == CODEC_H265) ? CODEC_H265 : CODEC_H264;
+        if (incoming_codec != decoder_.CodecType()) {
+            uint32_t init_w = fa.width ? fa.width : 1920;
+            uint32_t init_h = fa.height ? fa.height : 1080;
+            Logf("Viewer", "Switching decoder codec %u -> %u (%ux%u)",
+                 decoder_.CodecType(), incoming_codec, init_w, init_h);
+            decoder_.Initialize(init_w, init_h, incoming_codec);
+            last_in_w_ = fa.width;
+            last_in_h_ = fa.height;
+            if (!fa.is_keyframe) {
+                RequestKeyFrame();
+                return;
+            }
+        } else if (fa.width > 0 && fa.height > 0 && (fa.width != last_in_w_ || fa.height != last_in_h_)) {
             if (last_in_w_ != 0) {
                 decoder_.ResetForStreamChange();
             }
@@ -216,13 +231,18 @@ void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
             last_in_h_ = fa.height;
         }
         decoded = decoder_.DecodeAnnexB(annexb.data(), annexb.size(), decode_bgra_, out_w, out_h, fa.is_keyframe);
+        active_codec = decoder_.CodecType();
+        hw_dec = decoder_.IsHardware();
     }
     double dec_ms = static_cast<double>(std::max<int64_t>(0, NowMs() - t0));
 
     if (decoded && out_w > 0 && out_h > 0) {
-        if (stats_.width != out_w || stats_.height != out_h) {
-            Logf("Viewer", "Decoded stream size changed: %ux%u -> %ux%u (frame_id=%u kf=%d)",
-                 stats_.width, stats_.height, out_w, out_h, fa.frame_id, fa.is_keyframe ? 1 : 0);
+        if (stats_.width != out_w || stats_.height != out_h || stats_.active_codec != active_codec) {
+            Logf("Viewer", "Decoded stream changed: %ux%u -> %ux%u codec=%s (%s) frame_id=%u kf=%d",
+                 stats_.width, stats_.height, out_w, out_h,
+                 active_codec == CODEC_H265 ? "H265" : "H264",
+                 hw_dec ? "HW" : "SW",
+                 fa.frame_id, fa.is_keyframe ? 1 : 0);
         }
         if (on_frame_) {
             on_frame_(decode_bgra_.data(), out_w, out_h);
@@ -232,6 +252,8 @@ void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
         stat_bytes_ += total_len;
         stats_.width = out_w;
         stats_.height = out_h;
+        stats_.active_codec = active_codec;
+        stats_.is_hw_decoder = hw_dec;
         stats_.encode_ms = fa.encode_ms;
         stats_.decode_ms = dec_ms;
         double half_rtt = transport_ ? (transport_->GetStats().rtt_ms * 0.5) : 0.0;
@@ -345,6 +367,7 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
                 fa.width = fh.width;
                 fa.height = fh.height;
                 fa.encode_ms = fh.encode_ms;
+                fa.codec_id = static_cast<uint8_t>(fh.codec_id ? fh.codec_id : CODEC_H264);
                 fa.is_keyframe = (hdr.flags & FLAG_KEYFRAME) != 0;
                 fa.first_rx_ms = NowMs();
                 fa.frags.resize(fh.frag_count);
@@ -413,6 +436,7 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
                 fa.width = fech.width;
                 fa.height = fech.height;
                 fa.encode_ms = fech.encode_ms;
+                fa.codec_id = static_cast<uint8_t>(fech.codec_id ? fech.codec_id : CODEC_H264);
                 fa.is_keyframe = (hdr.flags & FLAG_KEYFRAME) != 0;
                 fa.first_rx_ms = NowMs();
                 fa.frags.resize(fech.frag_count);

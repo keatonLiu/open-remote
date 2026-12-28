@@ -57,12 +57,14 @@ bool RemoteHost::ReinitEncoderForCurrentDisplay() {
     enc_w &= ~1u;
     enc_h &= ~1u;
 
-    // Fast-path: if the new display has the exact same encode dimensions as the active encoder,
+    // Fast-path: if the new display has the exact same encode dimensions & codec as the active encoder,
     // keep the hardware encoder running (0ms switch!) and simply update active_rect_ + force an IDR keyframe!
-    if (encoder_.Width() != enc_w || encoder_.Height() != enc_h) {
-        if (!encoder_.Initialize(enc_w, enc_h, target_fps_.load(), target_bitrate_kbps_.load())) {
+    uint8_t want_codec = target_codec_.load();
+    if (encoder_.Width() != enc_w || encoder_.Height() != enc_h || encoder_.CodecType() != want_codec) {
+        if (!encoder_.Initialize(enc_w, enc_h, target_fps_.load(), target_bitrate_kbps_.load(), want_codec)) {
             return false;
         }
+        target_codec_.store(encoder_.CodecType());
     }
 
     {
@@ -95,6 +97,7 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
     target_bitrate_kbps_.store(std::max<uint32_t>(1000, std::min<uint32_t>(60000, cfg.target_bitrate_kbps)));
     max_width_.store(cfg.max_width);
     max_height_.store(cfg.max_height);
+    target_codec_.store((cfg.codec_type == CODEC_H265) ? CODEC_H265 : CODEC_H264);
     fec_enabled_.store(cfg.fec_enabled);
     allow_input_.store(cfg.allow_input);
     force_idr_.store(true);
@@ -210,7 +213,7 @@ void RemoteHost::SendStreamMeta() {
     if (!transport_) return;
     StreamMetaPayload meta{};
     meta.is_hw_encoder = encoder_.IsHardware() ? 1 : 0;
-    meta.codec_type = 1; // H264
+    meta.codec_type = encoder_.CodecType(); // 1=H264, 2=H265
 #ifdef _WIN32
     meta.capture_type = capturer_.UsingDxgi() ? CAPTURE_DXGI : CAPTURE_GDI;
     std::strncpy(meta.host_os, "Windows 64-bit", sizeof(meta.host_os) - 1);
@@ -423,8 +426,8 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
                 pending_qos_ = qc;
             }
             pending_qos_update_.store(true);
-            Logf("Host", "RX PKT_QOS_CONFIG bitrate=%ukbps fps=%u max=%ux%u fec=%u",
-                 qc.target_bitrate_kbps, qc.target_fps, qc.max_width, qc.max_height, qc.fec_enabled);
+            Logf("Host", "RX PKT_QOS_CONFIG bitrate=%ukbps fps=%u max=%ux%u fec=%u codec=%u",
+                 qc.target_bitrate_kbps, qc.target_fps, qc.max_width, qc.max_height, qc.fec_enabled, qc.codec_type);
         }
         break;
     }
@@ -473,7 +476,7 @@ void RemoteHost::SendEncodedFrame(
         fh.frame_size = static_cast<uint32_t>(annexb.size());
         fh.capture_ts_us = capture_ts_us;
         fh.encode_ms = encode_ms;
-        fh.codec_id = 1;
+        fh.codec_id = encoder_.CodecType();
 
         std::vector<uint8_t> pkt(sizeof(VideoFragHeader) + clen);
         std::memcpy(pkt.data(), &fh, sizeof(VideoFragHeader));
@@ -511,7 +514,7 @@ void RemoteHost::SendEncodedFrame(
                 fech.frame_size = static_cast<uint32_t>(annexb.size());
                 fech.capture_ts_us = capture_ts_us;
                 fech.encode_ms = encode_ms;
-                fech.codec_id = 1;
+                fech.codec_id = encoder_.CodecType();
 
                 std::vector<uint8_t> fpkt(sizeof(VideoFecHeader) + sizeof(uint16_t) + parity.parity_data.size());
                 std::memcpy(fpkt.data(), &fech, sizeof(VideoFecHeader));
@@ -585,17 +588,22 @@ void RemoteHost::StreamLoop() {
                 max_width_.store(qc.max_width);
                 max_height_.store(qc.max_height);
             }
+            if (qc.codec_type == CODEC_H264 || qc.codec_type == CODEC_H265) {
+                target_codec_.store(qc.codec_type);
+            }
             fec_enabled_.store(qc.fec_enabled != 0);
 
             uint32_t new_kbps = target_bitrate_kbps_.load();
-            uint32_t new_quality = (new_kbps <= 4500) ? 52 : (new_kbps <= 9000) ? 72 : (new_kbps <= 18000) ? 86 : 95;
+            uint32_t new_quality = (new_kbps <= 4500) ? 56 : (new_kbps <= 9000) ? 74 : (new_kbps <= 18000) ? 86 : 94;
 
             capturer_.SetMaxCaptureSize(max_width_.load(), max_height_.load());
             ReinitEncoderForCurrentDisplay();
             encoder_.SetDynamicRate(new_kbps, new_quality);
-            Logf("Host", "Applied QoS: bitrate=%ukbps fps=%u max=%ux%u -> enc=%ux%u quality=%u",
-                 new_kbps, target_fps_.load(), max_width_.load(), max_height_.load(),
-                 encoder_.Width(), encoder_.Height(), new_quality);
+            SendDisplayList();
+            SendStreamMeta();
+            Logf("Host", "Applied QoS: bitrate=%ukbps fps=%u max=%ux%u codec=%u -> enc=%ux%u (%s) quality=%u",
+                 new_kbps, target_fps_.load(), max_width_.load(), max_height_.load(), encoder_.CodecType(),
+                 encoder_.Width(), encoder_.Height(), encoder_.EncoderName().c_str(), new_quality);
 
             last_static_cap.bgra.clear();
             refine_passes_left = 0;

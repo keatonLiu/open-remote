@@ -64,7 +64,7 @@ struct NalUnit {
     uint8_t type = 0;
 };
 
-std::vector<NalUnit> SplitAnnexB(const uint8_t* data, size_t len) {
+std::vector<NalUnit> SplitAnnexB(const uint8_t* data, size_t len, bool is_hevc) {
     std::vector<size_t> starts;
     std::vector<size_t> sc_lens;
     for (size_t i = 0; i + 3 < len; ++i) {
@@ -88,7 +88,7 @@ std::vector<NalUnit> SplitAnnexB(const uint8_t* data, size_t len) {
             NalUnit u;
             u.ptr = data + nal_start;
             u.len = nal_end - nal_start;
-            u.type = u.ptr[0] & 0x1F;
+            u.type = is_hevc ? ((u.ptr[0] >> 1) & 0x3F) : (u.ptr[0] & 0x1F);
             out.push_back(u);
         }
     }
@@ -102,6 +102,7 @@ std::vector<NalUnit> SplitAnnexB(const uint8_t* data, size_t len) {
 struct MacH264Encoder::Impl {
     VTCompressionSessionRef session = nullptr;
     CVPixelBufferPoolRef pixel_pool = nullptr;
+    bool is_hevc = false;
     std::vector<uint8_t> out_buf;
     bool out_kf = false;
     bool got_frame = false;
@@ -124,18 +125,32 @@ struct MacH264Encoder::Impl {
         }
         self->out_kf = is_kf;
 
-        // Prepend SPS & PPS in Annex-B format on keyframes
+        // Prepend VPS/SPS/PPS (HEVC) or SPS/PPS (H.264) in Annex-B format on keyframes
         if (is_kf) {
             CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
             if (fmt) {
                 size_t param_count = 0;
-                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, nullptr, nullptr, &param_count, nullptr);
-                for (size_t i = 0; i < param_count; ++i) {
-                    const uint8_t* pset = nullptr;
-                    size_t psize = 0;
-                    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &pset, &psize, nullptr, nullptr) == noErr && pset && psize > 0) {
-                        self->out_buf.insert(self->out_buf.end(), kStartCode, kStartCode + 4);
-                        self->out_buf.insert(self->out_buf.end(), pset, pset + psize);
+                if (self->is_hevc) {
+                    if (@available(macOS 10.13, *)) {
+                        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, nullptr, nullptr, &param_count, nullptr);
+                        for (size_t i = 0; i < param_count; ++i) {
+                            const uint8_t* pset = nullptr;
+                            size_t psize = 0;
+                            if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &pset, &psize, nullptr, nullptr) == noErr && pset && psize > 0) {
+                                self->out_buf.insert(self->out_buf.end(), kStartCode, kStartCode + 4);
+                                self->out_buf.insert(self->out_buf.end(), pset, pset + psize);
+                            }
+                        }
+                    }
+                } else {
+                    CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, nullptr, nullptr, &param_count, nullptr);
+                    for (size_t i = 0; i < param_count; ++i) {
+                        const uint8_t* pset = nullptr;
+                        size_t psize = 0;
+                        if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &pset, &psize, nullptr, nullptr) == noErr && pset && psize > 0) {
+                            self->out_buf.insert(self->out_buf.end(), kStartCode, kStartCode + 4);
+                            self->out_buf.insert(self->out_buf.end(), pset, pset + psize);
+                        }
                     }
                 }
             }
@@ -185,35 +200,57 @@ void MacH264Encoder::Shutdown() {
     frame_index_ = 0;
 }
 
-bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps) {
+bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps, uint8_t codec_type) {
     Shutdown();
     width_ = (width & ~1u);
     height_ = (height & ~1u);
     if (width_ < 64 || height_ < 64) return false;
     fps_ = std::max<uint32_t>(10, std::min<uint32_t>(120, fps));
     bitrate_kbps_ = std::max<uint32_t>(500, std::min<uint32_t>(80000, bitrate_kbps));
+    codec_type_ = (codec_type == 2) ? 2 : 1;
+    impl_->is_hevc = (codec_type_ == 2);
 
+    CMVideoCodecType vt_codec = impl_->is_hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     OSStatus st = VTCompressionSessionCreate(
         kCFAllocatorDefault,
         static_cast<int32_t>(width_),
         static_cast<int32_t>(height_),
-        kCMVideoCodecType_H264,
+        vt_codec,
         nullptr,
         nullptr,
         kCFAllocatorDefault,
         &Impl::OutputCallback,
         impl_,
         &impl_->session);
+    if ((st != noErr || !impl_->session) && impl_->is_hevc) {
+        // Automatic fallback to H.264 if hardware HEVC session creation fails
+        codec_type_ = 1;
+        impl_->is_hevc = false;
+        st = VTCompressionSessionCreate(
+            kCFAllocatorDefault,
+            static_cast<int32_t>(width_),
+            static_cast<int32_t>(height_),
+            kCMVideoCodecType_H264,
+            nullptr,
+            nullptr,
+            kCFAllocatorDefault,
+            &Impl::OutputCallback,
+            impl_,
+            &impl_->session);
+    }
     if (st != noErr || !impl_->session) return false;
 
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     // Keep hardware RDO quality high on Apple Silicon (~5-8ms encode, dramatically sharper desktop text!)
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanFalse);
-    // High Profile (CABAC + 8x8 DCT) with AllowFrameReordering=false gives ~30% sharper text at identical bitrate;
-    // Windows decoder rewrites SPS VUI bitstream_restriction (max_num_reorder_frames=0) for 0-frame lag!
-    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel);
-    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
+    if (impl_->is_hevc) {
+        VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
+    } else {
+        // High Profile (CABAC + 8x8 DCT) with AllowFrameReordering=false gives ~30% sharper text at identical bitrate
+        VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel);
+        VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
+    }
 
     // Explicitly lock BT.709 color pipeline so vivid desktop sRGB colors match Windows BT.709 decoder 1:1
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
@@ -348,6 +385,8 @@ bool MacH264Encoder::EncodeBgra(
 struct MacH264Decoder::Impl {
     VTDecompressionSessionRef session = nullptr;
     CMVideoFormatDescriptionRef fmt = nullptr;
+    bool is_hevc = false;
+    std::vector<uint8_t> vps;
     std::vector<uint8_t> sps;
     std::vector<uint8_t> pps;
 
@@ -397,13 +436,26 @@ struct MacH264Decoder::Impl {
 
     bool EnsureSession() {
         if (session && fmt) return true;
-        if (sps.empty() || pps.empty()) return false;
-
-        const uint8_t* param_ptrs[2] = {sps.data(), pps.data()};
-        size_t param_sizes[2] = {sps.size(), pps.size()};
-        if (CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                kCFAllocatorDefault, 2, param_ptrs, param_sizes, 4, &fmt) != noErr || !fmt) {
-            return false;
+        if (is_hevc) {
+            if (vps.empty() || sps.empty() || pps.empty()) return false;
+            if (@available(macOS 10.13, *)) {
+                const uint8_t* param_ptrs[3] = {vps.data(), sps.data(), pps.data()};
+                size_t param_sizes[3] = {vps.size(), sps.size(), pps.size()};
+                if (CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        kCFAllocatorDefault, 3, param_ptrs, param_sizes, 4, nullptr, &fmt) != noErr || !fmt) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else {
+            if (sps.empty() || pps.empty()) return false;
+            const uint8_t* param_ptrs[2] = {sps.data(), pps.data()};
+            size_t param_sizes[2] = {sps.size(), pps.size()};
+            if (CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    kCFAllocatorDefault, 2, param_ptrs, param_sizes, 4, &fmt) != noErr || !fmt) {
+                return false;
+            }
         }
 
         uint32_t pix_fmt = kCVPixelFormatType_32BGRA;
@@ -436,14 +488,17 @@ MacH264Decoder::~MacH264Decoder() {
     delete impl_;
 }
 
-bool MacH264Decoder::Initialize(uint32_t /*init_width*/, uint32_t /*init_height*/) {
+bool MacH264Decoder::Initialize(uint32_t /*init_width*/, uint32_t /*init_height*/, uint8_t codec_type) {
     Shutdown();
-    return true; // Session lazily initialized upon first SPS/PPS
+    codec_type_ = (codec_type == 2) ? 2 : 1;
+    if (impl_) impl_->is_hevc = (codec_type_ == 2);
+    return true; // Session lazily initialized upon first parameter sets
 }
 
 void MacH264Decoder::Shutdown() {
     if (impl_) {
         impl_->ResetSession();
+        impl_->vps.clear();
         impl_->sps.clear();
         impl_->pps.clear();
     }
@@ -457,27 +512,51 @@ bool MacH264Decoder::DecodeAnnexB(
 {
     if (!impl_ || !data || len == 0) return false;
 
-    auto nals = SplitAnnexB(data, len);
+    auto nals = SplitAnnexB(data, len, impl_->is_hevc);
     bool params_changed = false;
     std::vector<uint8_t> avcc;
     avcc.reserve(len + 32);
 
     for (const auto& n : nals) {
-        if (n.type == 7) { // SPS
-            if (impl_->sps.size() != n.len || std::memcmp(impl_->sps.data(), n.ptr, n.len) != 0) {
-                impl_->sps.assign(n.ptr, n.ptr + n.len);
-                params_changed = true;
+        if (impl_->is_hevc) {
+            if (n.type == 32) { // VPS
+                if (impl_->vps.size() != n.len || std::memcmp(impl_->vps.data(), n.ptr, n.len) != 0) {
+                    impl_->vps.assign(n.ptr, n.ptr + n.len);
+                    params_changed = true;
+                }
+            } else if (n.type == 33) { // SPS
+                if (impl_->sps.size() != n.len || std::memcmp(impl_->sps.data(), n.ptr, n.len) != 0) {
+                    impl_->sps.assign(n.ptr, n.ptr + n.len);
+                    params_changed = true;
+                }
+            } else if (n.type == 34) { // PPS
+                if (impl_->pps.size() != n.len || std::memcmp(impl_->pps.data(), n.ptr, n.len) != 0) {
+                    impl_->pps.assign(n.ptr, n.ptr + n.len);
+                    params_changed = true;
+                }
+            } else if (n.type <= 21) { // VCL slice (TRAIL / IDR / CRA)
+                uint32_t be_len = CFSwapInt32HostToBig(static_cast<uint32_t>(n.len));
+                const uint8_t* lp = reinterpret_cast<const uint8_t*>(&be_len);
+                avcc.insert(avcc.end(), lp, lp + 4);
+                avcc.insert(avcc.end(), n.ptr, n.ptr + n.len);
             }
-        } else if (n.type == 8) { // PPS
-            if (impl_->pps.size() != n.len || std::memcmp(impl_->pps.data(), n.ptr, n.len) != 0) {
-                impl_->pps.assign(n.ptr, n.ptr + n.len);
-                params_changed = true;
+        } else {
+            if (n.type == 7) { // SPS
+                if (impl_->sps.size() != n.len || std::memcmp(impl_->sps.data(), n.ptr, n.len) != 0) {
+                    impl_->sps.assign(n.ptr, n.ptr + n.len);
+                    params_changed = true;
+                }
+            } else if (n.type == 8) { // PPS
+                if (impl_->pps.size() != n.len || std::memcmp(impl_->pps.data(), n.ptr, n.len) != 0) {
+                    impl_->pps.assign(n.ptr, n.ptr + n.len);
+                    params_changed = true;
+                }
+            } else if (n.type == 1 || n.type == 5) { // Slice / IDR
+                uint32_t be_len = CFSwapInt32HostToBig(static_cast<uint32_t>(n.len));
+                const uint8_t* lp = reinterpret_cast<const uint8_t*>(&be_len);
+                avcc.insert(avcc.end(), lp, lp + 4);
+                avcc.insert(avcc.end(), n.ptr, n.ptr + n.len);
             }
-        } else if (n.type == 1 || n.type == 5) { // Slice / IDR
-            uint32_t be_len = CFSwapInt32HostToBig(static_cast<uint32_t>(n.len));
-            const uint8_t* lp = reinterpret_cast<const uint8_t*>(&be_len);
-            avcc.insert(avcc.end(), lp, lp + 4);
-            avcc.insert(avcc.end(), n.ptr, n.ptr + n.len);
         }
     }
 

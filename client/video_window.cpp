@@ -15,6 +15,7 @@
 #include <QPainterPath>
 #include <QPixmap>
 #include <QResizeEvent>
+#include <QSettings>
 #include <QSizeGrip>
 #include <QSysInfo>
 #include <QToolTip>
@@ -1053,9 +1054,20 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
       remote_pub_ip_(QString::fromStdString(peer.pub_ip)),
       cur_bitrate_kbps_(init_bitrate_kbps),
       cur_fps_(init_fps),
+      cur_codec_(CODEC_H264),
       auto_clipboard_(auto_clipboard),
       view_only_(view_only)
 {
+    {
+        QSettings st("OpenRemote", "OpenRemote");
+        int def_codec = RemoteViewer::IsHevcSupported() ? static_cast<int>(CODEC_H265) : static_cast<int>(CODEC_H264);
+        int pref = st.value("prefer_codec", def_codec).toInt();
+        if (pref == static_cast<int>(CODEC_H265) && RemoteViewer::IsHevcSupported()) {
+            cur_codec_ = CODEC_H265;
+        } else {
+            cur_codec_ = CODEC_H264;
+        }
+    }
     QString title = target_alias_.isEmpty()
         ? QStringLiteral("OpenRemote - 设备 %1").arg(target_id_)
         : QStringLiteral("OpenRemote - %1 (%2)").arg(target_alias_, target_id_);
@@ -1472,6 +1484,40 @@ void VideoWindow::BuildControlCenterPanel() {
     }
     lay->addLayout(fps_row);
 
+    // Codec selector (H.265 HEVC vs H.264)
+    auto* codec_lbl = new QLabel(QStringLiteral("编码模式"), cc_panel_);
+    codec_lbl->setProperty("class", "SectionTitle");
+    lay->addWidget(codec_lbl);
+
+    auto* codec_row = new QHBoxLayout();
+    codec_row->setSpacing(6);
+    codec_group_ = new QButtonGroup(cc_panel_);
+    codec_group_->setExclusive(true);
+    const bool hevc_ok = RemoteViewer::IsHevcSupported();
+    struct CodecOpt { const char* name; uint8_t id; bool enabled; const char* tip; };
+    CodecOpt codec_opts[] = {
+        {"H.265 (推荐)", CODEC_H265, hevc_ok,
+         hevc_ok ? "硬件 HEVC 编码，同码率下文字锐度提升约 30%" : "当前系统未安装 HEVC 视频扩展，自动使用 H.264"},
+        {"H.264 (兼容)", CODEC_H264, true, "通用 H.264 High Profile 编码"},
+    };
+    for (const auto& c : codec_opts) {
+        auto* b = new QPushButton(QString::fromUtf8(c.name), cc_panel_);
+        b->setProperty("class", "SegBtn");
+        b->setCheckable(true);
+        b->setEnabled(c.enabled);
+        b->setToolTip(QString::fromUtf8(c.tip));
+        if (c.id == cur_codec_) b->setChecked(true);
+        codec_group_->addButton(b, c.id);
+        connect(b, &QPushButton::clicked, this, [this, cid = c.id]() {
+            cur_codec_ = cid;
+            QSettings st("OpenRemote", "OpenRemote");
+            st.setValue("prefer_codec", static_cast<int>(cur_codec_));
+            onApplyQuality(cur_bitrate_kbps_, cur_fps_);
+        });
+        codec_row->addWidget(b);
+    }
+    lay->addLayout(codec_row);
+
     // Quick Action & Peripheral Grid (4x2)
     auto* fn_lbl = new QLabel(QStringLiteral("外设与快捷控制"), cc_panel_);
     fn_lbl->setProperty("class", "SectionTitle");
@@ -1806,6 +1852,7 @@ void VideoWindow::onApplyQuality(int bitrate_kbps, int fps) {
         cfg.max_width = 3840; cfg.max_height = 2160;
     }
     cfg.fec_enabled = 1;
+    cfg.codec_type = cur_codec_;
     viewer_.SendQosConfig(cfg);
     emit qualityChanged(cur_bitrate_kbps_, cur_fps_);
 }
@@ -1825,6 +1872,12 @@ void VideoWindow::onStatsTick() {
     bool connected = (st.transport.mode == LinkMode::P2P_LAN ||
                       st.transport.mode == LinkMode::P2P_WAN ||
                       st.transport.mode == LinkMode::RELAY);
+
+    // Once connected, immediately sync preferred codec (H.265/H.264) & quality preset to host!
+    if (connected && !initial_qos_sent_) {
+        initial_qos_sent_ = true;
+        onApplyQuality(cur_bitrate_kbps_, cur_fps_);
+    }
 
     // Format HH:MM:SS session elapsed timer (matches screenshot 00:09:23)
     qint64 secs = session_clock_.elapsed() / 1000;
@@ -1862,17 +1915,20 @@ void VideoWindow::onStatsTick() {
     if (!active_ip.isEmpty()) pop_host_ip_val_->setText(active_ip);
     else if (!remote_pub_ip_.isEmpty()) pop_host_ip_val_->setText(remote_pub_ip_);
 
+    uint8_t disp_codec = (st.active_codec == CODEC_H265 || (has_stream_meta_ && stream_meta_.codec_type == CODEC_H265))
+        ? CODEC_H265 : CODEC_H264;
+    QString dec_str = st.is_hw_decoder ? QStringLiteral("硬解") : QStringLiteral("软解");
     if (has_stream_meta_) {
-        QString enc_hw = stream_meta_.is_hw_encoder ? QStringLiteral("硬编/硬解") : QStringLiteral("软编/硬解");
-        pop_codec_hw_val_->setText(enc_hw);
-        pop_codec_mode_val_->setText(stream_meta_.codec_type == 2 ? QStringLiteral("H265") : QStringLiteral("H264"));
+        QString enc_str = stream_meta_.is_hw_encoder ? QStringLiteral("硬编") : QStringLiteral("软编");
+        pop_codec_hw_val_->setText(QStringLiteral("%1/%2").arg(enc_str, dec_str));
+        pop_codec_mode_val_->setText(disp_codec == CODEC_H265 ? QStringLiteral("H265") : QStringLiteral("H264"));
         QString cap = QStringLiteral("DXGI");
         if (stream_meta_.capture_type == CAPTURE_GDI) cap = QStringLiteral("GDI");
         else if (stream_meta_.capture_type == CAPTURE_SCK) cap = QStringLiteral("SCK");
         pop_capture_val_->setText(cap);
     } else {
-        pop_codec_hw_val_->setText(QStringLiteral("硬编/硬解"));
-        pop_codec_mode_val_->setText(QStringLiteral("H264"));
+        pop_codec_hw_val_->setText(QStringLiteral("硬编/%1").arg(dec_str));
+        pop_codec_mode_val_->setText(disp_codec == CODEC_H265 ? QStringLiteral("H265") : QStringLiteral("H264"));
         pop_capture_val_->setText(QStringLiteral("DXGI / SCK"));
     }
 

@@ -62,6 +62,12 @@ enum CaptureMethodId : uint8_t {
     CAPTURE_SCK  = 3, // macOS ScreenCaptureKit
 };
 
+enum VideoCodecId : uint8_t {
+    CODEC_AUTO = 0,
+    CODEC_H264 = 1,
+    CODEC_H265 = 2,
+};
+
 enum PacketFlags : uint8_t {
     FLAG_NONE      = 0x00,
     FLAG_VIA_RELAY = 0x01,
@@ -173,7 +179,7 @@ struct QosConfigPayload {
     uint16_t max_width;   // 0 = native
     uint16_t max_height;  // 0 = native
     uint8_t  fec_enabled; // 1 = enabled
-    uint8_t  reserved;
+    uint8_t  codec_type;  // 0 = unchanged, 1 = H.264, 2 = H.265 (HEVC)
 };
 
 struct DisplayInfoWire {

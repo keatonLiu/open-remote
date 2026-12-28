@@ -192,6 +192,8 @@ private:
 
     int cur_bitrate_kbps_ = 30000;
     int cur_fps_ = 60;
+    uint8_t cur_codec_ = CODEC_H264;
+    bool initial_qos_sent_ = false;
     bool auto_clipboard_ = true;
     bool view_only_ = false;
     bool ignore_next_clip_ = false;
@@ -234,6 +236,7 @@ private:
     QHBoxLayout* display_btn_layout_ = nullptr;
     QButtonGroup* bitrate_group_ = nullptr;
     QButtonGroup* fps_group_ = nullptr;
+    QButtonGroup* codec_group_ = nullptr;
     QPushButton* tile_privacy_btn_ = nullptr;
     QPushButton* tile_clipboard_btn_ = nullptr;
     QPushButton* tile_cursor_btn_ = nullptr;

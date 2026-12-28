@@ -1,4 +1,5 @@
 #include "mf_h264_codec.h"
+#include "logger.h"
 
 #include <codecapi.h>
 #include <mferror.h>
@@ -34,15 +35,20 @@ inline uint8_t ClampU8(int v) {
     return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
-bool ContainsIdrNal(const uint8_t* data, size_t len) {
+bool ContainsIdrNal(const uint8_t* data, size_t len, bool is_hevc) {
     for (size_t i = 0; i + 4 < len; ++i) {
         if (data[i] == 0 && data[i + 1] == 0) {
             size_t nal_pos = 0;
             if (data[i + 2] == 1) nal_pos = i + 3;
             else if (data[i + 2] == 0 && data[i + 3] == 1) nal_pos = i + 4;
             if (nal_pos > 0 && nal_pos < len) {
-                uint8_t nal_type = data[nal_pos] & 0x1F;
-                if (nal_type == 5) return true; // IDR slice
+                if (is_hevc) {
+                    uint8_t nal_type = (data[nal_pos] >> 1) & 0x3F;
+                    if (nal_type >= 16 && nal_type <= 21) return true; // HEVC BLA/IDR/CRA
+                } else {
+                    uint8_t nal_type = data[nal_pos] & 0x1F;
+                    if (nal_type == 5) return true; // H.264 IDR slice
+                }
             }
         }
     }
@@ -222,20 +228,19 @@ void ConvertBgraToNv12(
     });
 }
 
-void ConvertNv12ToBgra(
-    const uint8_t* nv12, uint32_t width, uint32_t height, uint32_t y_stride,
+void ConvertNv12PlanesToBgra(
+    const uint8_t* y_plane, const uint8_t* uv_plane,
+    uint32_t width, uint32_t height, uint32_t y_stride, uint32_t uv_stride,
     uint8_t* bgra_out)
 {
-    const uint8_t* y_plane = nv12;
-    const uint8_t* uv_plane = nv12 + static_cast<size_t>(y_stride) * height;
-
-    StripPool::Instance().Run(height, [&](uint32_t y_begin, uint32_t y_end) {
+    uint32_t even_h = height & ~1u;
+    StripPool::Instance().Run(even_h, [&](uint32_t y_begin, uint32_t y_end) {
         for (uint32_t y = y_begin; y < y_end; ++y) {
             const uint8_t* y_row = y_plane + static_cast<size_t>(y) * y_stride;
-            const uint8_t* uv_row = uv_plane + static_cast<size_t>(y >> 1) * y_stride;
+            const uint8_t* uv_row = uv_plane + static_cast<size_t>(y >> 1) * uv_stride;
             uint8_t* dst = bgra_out + static_cast<size_t>(y) * width * 4;
 
-            for (uint32_t x = 0; x < width; x += 2) {
+            for (uint32_t x = 0; x + 1 < width; x += 2) {
                 // ITU-R BT.709 Limited Range -> BGRA (matches macOS VideoToolbox & Windows HD BT.709 1:1!)
                 int d = static_cast<int>(uv_row[x]) - 128;
                 int e = static_cast<int>(uv_row[x + 1]) - 128;
@@ -261,6 +266,15 @@ void ConvertNv12ToBgra(
             }
         }
     });
+}
+
+void ConvertNv12ToBgra(
+    const uint8_t* nv12, uint32_t width, uint32_t height, uint32_t y_stride,
+    uint8_t* bgra_out)
+{
+    const uint8_t* y_plane = nv12;
+    const uint8_t* uv_plane = nv12 + static_cast<size_t>(y_stride) * height;
+    ConvertNv12PlanesToBgra(y_plane, uv_plane, width, height, y_stride, y_stride, bgra_out);
 }
 
 // ======================= MfH264Encoder =======================
@@ -290,7 +304,27 @@ void MfH264Encoder::Shutdown() {
     is_hardware_ = false;
 }
 
-bool MfH264Encoder::CreateEncoderMft(bool try_hardware) {
+bool MfH264Encoder::IsHevcEncoderAvailable() {
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    EnsureMediaFoundation();
+    MFT_REGISTER_TYPE_INFO out_info = {MFMediaType_Video, MFVideoFormat_HEVC};
+    IMFActivate** activates = nullptr;
+    UINT32 count = 0;
+    HRESULT hr = MFTEnumEx(
+        MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        nullptr, &out_info, &activates, &count);
+    bool avail = SUCCEEDED(hr) && count > 0;
+    if (activates) {
+        for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+        CoTaskMemFree(activates);
+    }
+    cached = avail ? 1 : 0;
+    return avail;
+}
+
+bool MfH264Encoder::CreateEncoderMft(bool try_hardware, bool want_hevc) {
     mft_.Reset();
     event_gen_.Reset();
     codec_api_.Reset();
@@ -320,10 +354,10 @@ bool MfH264Encoder::CreateEncoderMft(bool try_hardware) {
         }
     }
 
-    MFT_REGISTER_TYPE_INFO out_info = {MFMediaType_Video, MFVideoFormat_H264};
+    MFT_REGISTER_TYPE_INFO out_info = {MFMediaType_Video, want_hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264};
     UINT32 flags = try_hardware
         ? (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER)
-        : (MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
+        : (MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER);
 
     IMFActivate** activates = nullptr;
     UINT32 count = 0;
@@ -379,7 +413,7 @@ bool MfH264Encoder::CreateEncoderMft(bool try_hardware) {
         CoTaskMemFree(activates);
     }
 
-    if (!mft_ && !try_hardware) {
+    if (!mft_ && !try_hardware && !want_hevc) {
         hr = CoCreateInstance(CLSID_CMSH264EncoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft_));
         if (SUCCEEDED(hr) && mft_) {
             encoder_name_ = "Microsoft H.264 Low-Latency MFT";
@@ -395,7 +429,7 @@ bool MfH264Encoder::CreateEncoderMft(bool try_hardware) {
     return false;
 }
 
-bool MfH264Encoder::ConfigureTypes(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps) {
+bool MfH264Encoder::ConfigureTypes(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps, bool want_hevc) {
     // Set ultra-low latency codec parameters before media types
     if (codec_api_) {
         VARIANT v{};
@@ -424,14 +458,14 @@ bool MfH264Encoder::ConfigureTypes(uint32_t width, uint32_t height, uint32_t fps
         codec_api_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
     }
 
-    // 1. Set Output Type (H.264 High Profile for CABAC + 8x8 DCT sharpness, fallback to Base)
+    // 1. Set Output Type (H.265 Main or H.264 High Profile, BT.709)
     Microsoft::WRL::ComPtr<IMFMediaType> out_type;
     if (FAILED(MFCreateMediaType(&out_type))) return false;
     out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    out_type->SetGUID(MF_MT_SUBTYPE, want_hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264);
     out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_kbps * 1000u);
     out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+    out_type->SetUINT32(MF_MT_MPEG2_PROFILE, want_hevc ? eAVEncH265VProfile_Main_420_8 : eAVEncH264VProfile_High);
     out_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
     out_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
     out_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
@@ -440,7 +474,11 @@ bool MfH264Encoder::ConfigureTypes(uint32_t width, uint32_t height, uint32_t fps
     MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps, 1);
     MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     if (FAILED(mft_->SetOutputType(0, out_type.Get(), 0))) {
-        out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
+        if (want_hevc) {
+            out_type->DeleteItem(MF_MT_MPEG2_PROFILE);
+        } else {
+            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
+        }
         if (FAILED(mft_->SetOutputType(0, out_type.Get(), 0))) return false;
     }
 
@@ -473,7 +511,7 @@ bool MfH264Encoder::ConfigureTypes(uint32_t width, uint32_t height, uint32_t fps
     return true;
 }
 
-bool MfH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps) {
+bool MfH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps, uint8_t codec_type) {
     Shutdown();
     width_ = (width & ~1u);
     height_ = (height & ~1u);
@@ -482,12 +520,32 @@ bool MfH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, ui
     bitrate_kbps_ = std::max<uint32_t>(500, std::min<uint32_t>(80000, bitrate_kbps));
     nv12_scratch_.resize(static_cast<size_t>(width_) * height_ * 3 / 2);
 
-    // 1. Prefer GPU Hardware MFT (NVENC / Intel QSV / AMD AMF, typically 1-3ms/frame!)
-    if (CreateEncoderMft(true) && ConfigureTypes(width_, height_, fps_, bitrate_kbps_)) {
+    if (codec_type == 2) {
+        codec_type_ = 2;
+        if (CreateEncoderMft(true, true) && ConfigureTypes(width_, height_, fps_, bitrate_kbps_, true)) {
+            Logf("MFEnc", "Initialized HW H.265 encoder: %s (%ux%u @ %ufps %ukbps)",
+                 encoder_name_.c_str(), width_, height_, fps_, bitrate_kbps_);
+            return true;
+        }
+        if (CreateEncoderMft(false, true) && ConfigureTypes(width_, height_, fps_, bitrate_kbps_, true)) {
+            Logf("MFEnc", "Initialized SW H.265 encoder: %s (%ux%u @ %ufps %ukbps)",
+                 encoder_name_.c_str(), width_, height_, fps_, bitrate_kbps_);
+            return true;
+        }
+        Logf("MFEnc", "H.265 encoder unavailable/failed; falling back to H.264");
+    }
+
+    codec_type_ = 1;
+    // 1. Prefer GPU Hardware H.264 MFT (NVENC / Intel QSV / AMD AMF, typically 1-3ms/frame!)
+    if (CreateEncoderMft(true, false) && ConfigureTypes(width_, height_, fps_, bitrate_kbps_, false)) {
+        Logf("MFEnc", "Initialized HW H.264 encoder: %s (%ux%u @ %ufps %ukbps)",
+             encoder_name_.c_str(), width_, height_, fps_, bitrate_kbps_);
         return true;
     }
     // 2. Fallback to Microsoft Low-Latency Software H.264 MFT
-    if (CreateEncoderMft(false) && ConfigureTypes(width_, height_, fps_, bitrate_kbps_)) {
+    if (CreateEncoderMft(false, false) && ConfigureTypes(width_, height_, fps_, bitrate_kbps_, false)) {
+        Logf("MFEnc", "Initialized SW H.264 encoder: %s (%ux%u @ %ufps %ukbps)",
+             encoder_name_.c_str(), width_, height_, fps_, bitrate_kbps_);
         return true;
     }
     Shutdown();
@@ -560,7 +618,7 @@ bool MfH264Encoder::DrainOutput(std::vector<uint8_t>& out_annexb, bool& out_is_k
                     size_t prev = out_annexb.size();
                     out_annexb.resize(prev + cur_len);
                     std::memcpy(out_annexb.data() + prev, ptr, cur_len);
-                    if (!out_is_keyframe && ContainsIdrNal(ptr, cur_len)) {
+                    if (!out_is_keyframe && ContainsIdrNal(ptr, cur_len, codec_type_ == 2)) {
                         out_is_keyframe = true;
                     }
                     contig->Unlock();
@@ -669,9 +727,39 @@ void MfH264Decoder::Shutdown() {
         mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     }
     mft_.Reset();
+    staging_tex_.Reset();
+    dxgi_mgr_.Reset();
+    d3d_ctx_.Reset();
+    d3d_dev_.Reset();
+    staging_w_ = 0;
+    staging_h_ = 0;
     width_ = 0;
     height_ = 0;
+    vis_width_ = 0;
+    vis_height_ = 0;
     stride_ = 0;
+    is_hardware_ = false;
+}
+
+bool MfH264Decoder::IsHevcDecoderAvailable() {
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    EnsureMediaFoundation();
+    MFT_REGISTER_TYPE_INFO in_info = {MFMediaType_Video, MFVideoFormat_HEVC};
+    MFT_REGISTER_TYPE_INFO out_info = {MFMediaType_Video, MFVideoFormat_NV12};
+    IMFActivate** activates = nullptr;
+    UINT32 count = 0;
+    HRESULT hr = MFTEnumEx(
+        MFT_CATEGORY_VIDEO_DECODER,
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        &in_info, &out_info, &activates, &count);
+    bool avail = SUCCEEDED(hr) && count > 0;
+    if (activates) {
+        for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+        CoTaskMemFree(activates);
+    }
+    cached = avail ? 1 : 0;
+    return avail;
 }
 
 bool MfH264Decoder::ConfigureOutputType() {
@@ -688,6 +776,16 @@ bool MfH264Decoder::ConfigureOutputType() {
                 if (w > 0 && h > 0) {
                     width_ = w;
                     height_ = h;
+                }
+                vis_width_ = width_;
+                vis_height_ = height_;
+                // Honor visible display aperture (e.g. 1920x1080 inside 1920x1088 coded NV12 surface!)
+                MFVideoArea area{};
+                UINT32 area_sz = 0;
+                if (SUCCEEDED(mt->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), &area_sz)) &&
+                    area_sz == sizeof(area) && area.Area.cx > 0 && area.Area.cy > 0) {
+                    vis_width_ = std::min<uint32_t>(width_, static_cast<uint32_t>(area.Area.cx));
+                    vis_height_ = std::min<uint32_t>(height_, static_cast<uint32_t>(area.Area.cy));
                 }
                 UINT32 st = 0;
                 if (SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &st)) && st >= width_) {
@@ -707,16 +805,90 @@ bool MfH264Decoder::ConfigureOutputType() {
     return false;
 }
 
-bool MfH264Decoder::Initialize(uint32_t init_width, uint32_t init_height) {
+bool MfH264Decoder::Initialize(uint32_t init_width, uint32_t init_height, uint8_t codec_type) {
     Shutdown();
-    HRESULT hr = CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft_));
-    if (FAILED(hr) || !mft_) return false;
+    codec_type_ = (codec_type == 2) ? 2 : 1;
+    std::string dec_name = "Microsoft H.264 Decoder MFT";
 
+    if (codec_type_ == 2) {
+        MFT_REGISTER_TYPE_INFO in_info = {MFMediaType_Video, MFVideoFormat_HEVC};
+        MFT_REGISTER_TYPE_INFO out_info = {MFMediaType_Video, MFVideoFormat_NV12};
+        IMFActivate** activates = nullptr;
+        UINT32 count = 0;
+        HRESULT ehr = MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            &in_info, &out_info, &activates, &count);
+        if (SUCCEEDED(ehr) && count > 0) {
+            for (UINT32 i = 0; i < count; ++i) {
+                Microsoft::WRL::ComPtr<IMFTransform> cand;
+                if (SUCCEEDED(activates[i]->ActivateObject(IID_PPV_ARGS(&cand))) && cand) {
+                    Microsoft::WRL::ComPtr<IMFAttributes> a;
+                    UINT32 is_async = 0;
+                    if (SUCCEEDED(cand->GetAttributes(&a)) && a &&
+                        SUCCEEDED(a->GetUINT32(MF_TRANSFORM_ASYNC, &is_async)) && is_async) {
+                        activates[i]->ShutdownObject();
+                        continue; // Prefer synchronous MFT (Microsoft HEVC Video Extension)
+                    }
+                    WCHAR* fname = nullptr;
+                    UINT32 flen = 0;
+                    if (SUCCEEDED(activates[i]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &fname, &flen)) && fname) {
+                        char narrow[256] = {};
+                        WideCharToMultiByte(CP_UTF8, 0, fname, -1, narrow, sizeof(narrow) - 1, nullptr, nullptr);
+                        dec_name = narrow;
+                        CoTaskMemFree(fname);
+                    }
+                    mft_ = cand;
+                    break;
+                }
+            }
+            for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+            CoTaskMemFree(activates);
+        }
+        if (!mft_) {
+            Logf("MFDec", "No Windows HEVC Decoder MFT found; falling back to H.264");
+            codec_type_ = 1;
+        }
+    }
+
+    if (!mft_) {
+        HRESULT hr = CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft_));
+        if (FAILED(hr) || !mft_) return false;
+    }
+
+    // Bind D3D11 DXVA device manager when decoder MFT is D3D11-aware for true GPU hardware decoding!
     Microsoft::WRL::ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(mft_->GetAttributes(&attrs)) && attrs) {
         attrs->SetUINT32(CODECAPI_AVLowLatencyMode, 1);
         attrs->SetUINT32(MF_LOW_LATENCY, 1);
+
+        UINT32 d3d11_aware = 0;
+        if (SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware)) && d3d11_aware) {
+            D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+            D3D_FEATURE_LEVEL obtained{};
+            if (SUCCEEDED(D3D11CreateDevice(
+                    nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                    D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    levels, 2, D3D11_SDK_VERSION, &d3d_dev_, &obtained, &d3d_ctx_)) &&
+                d3d_dev_ && d3d_ctx_) {
+                Microsoft::WRL::ComPtr<ID3D10Multithread> mt;
+                if (SUCCEEDED(d3d_dev_.As(&mt)) && mt) mt->SetMultithreadProtected(TRUE);
+                UINT reset_token = 0;
+                if (SUCCEEDED(MFCreateDXGIDeviceManager(&reset_token, &dxgi_mgr_)) && dxgi_mgr_) {
+                    dxgi_mgr_->ResetDevice(d3d_dev_.Get(), reset_token);
+                    if (SUCCEEDED(mft_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
+                                                       reinterpret_cast<ULONG_PTR>(dxgi_mgr_.Get())))) {
+                        is_hardware_ = true;
+                    } else {
+                        dxgi_mgr_.Reset();
+                        d3d_ctx_.Reset();
+                        d3d_dev_.Reset();
+                    }
+                }
+            }
+        }
     }
+
     Microsoft::WRL::ComPtr<ICodecAPI> api;
     if (SUCCEEDED(mft_.As(&api)) && api) {
         VARIANT v{};
@@ -724,9 +896,7 @@ bool MfH264Decoder::Initialize(uint32_t init_width, uint32_t init_height) {
         v.boolVal = VARIANT_TRUE;
         api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
 
-        // CRITICAL: Microsoft's H.264 MFT defaults to multi-threaded frame-parallel decoding
-        // which buffers 4 frames when Apple VideoToolbox omits SPS VUI bitstream_restriction!
-        // Setting worker threads = 1 forces true 0-frame immediate output on every IDR & P-frame.
+        // Force worker threads = 1 for true 0-frame immediate output on every IDR & P-frame
         VARIANT wt{};
         wt.vt = VT_UI4;
         wt.ulVal = 1;
@@ -736,17 +906,28 @@ bool MfH264Decoder::Initialize(uint32_t init_width, uint32_t init_height) {
     Microsoft::WRL::ComPtr<IMFMediaType> in_type;
     if (FAILED(MFCreateMediaType(&in_type))) return false;
     in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    in_type->SetGUID(MF_MT_SUBTYPE, (codec_type_ == 2) ? MFVideoFormat_HEVC : MFVideoFormat_H264);
     MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, init_width, init_height);
-    if (FAILED(mft_->SetInputType(0, in_type.Get(), 0))) return false;
+    if (FAILED(mft_->SetInputType(0, in_type.Get(), 0))) {
+        Shutdown();
+        return false;
+    }
 
     width_ = init_width;
     height_ = init_height;
+    vis_width_ = init_width;
+    vis_height_ = init_height;
     stride_ = init_width;
-    if (!ConfigureOutputType()) return false;
+    if (!ConfigureOutputType()) {
+        Shutdown();
+        return false;
+    }
 
     mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    Logf("MFDec", "Initialized %s %s decoder: %s (%ux%u vis=%ux%u)",
+         is_hardware_ ? "HW(D3D11)" : "SW", codec_type_ == 2 ? "H.265" : "H.264",
+         dec_name.c_str(), width_, height_, vis_width_, vis_height_);
     return true;
 }
 
@@ -963,6 +1144,97 @@ bool MaybeRewriteAnnexBSps(const uint8_t* data, size_t len, std::vector<uint8_t>
     return true;
 }
 
+bool MfH264Decoder::ExtractSampleToBgra(IMFSample* out_sample, std::vector<uint8_t>& out_bgra,
+                                        uint32_t& out_width, uint32_t& out_height) {
+    if (!out_sample || width_ == 0 || height_ == 0) return false;
+    const uint32_t vw = (vis_width_ > 0 && vis_width_ <= width_) ? vis_width_ : width_;
+    const uint32_t vh = (vis_height_ > 0 && vis_height_ <= height_) ? vis_height_ : height_;
+
+    // Fast path 1: GPU D3D11 NV12 surface (IMFDXGIBuffer) -> copy to reusable staging texture
+    Microsoft::WRL::ComPtr<IMFMediaBuffer> first_buf;
+    if (SUCCEEDED(out_sample->GetBufferByIndex(0, &first_buf)) && first_buf) {
+        Microsoft::WRL::ComPtr<IMFDXGIBuffer> dxgi_buf;
+        if (d3d_dev_ && d3d_ctx_ && SUCCEEDED(first_buf.As(&dxgi_buf)) && dxgi_buf) {
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> gpu_tex;
+            UINT subres = 0;
+            if (SUCCEEDED(dxgi_buf->GetResource(IID_PPV_ARGS(&gpu_tex))) && gpu_tex &&
+                SUCCEEDED(dxgi_buf->GetSubresourceIndex(&subres))) {
+                D3D11_TEXTURE2D_DESC td{};
+                gpu_tex->GetDesc(&td);
+                if (!staging_tex_ || staging_w_ != td.Width || staging_h_ != td.Height) {
+                    staging_tex_.Reset();
+                    D3D11_TEXTURE2D_DESC sd{};
+                    sd.Width = td.Width;
+                    sd.Height = td.Height;
+                    sd.MipLevels = 1;
+                    sd.ArraySize = 1;
+                    sd.Format = td.Format; // DXGI_FORMAT_NV12
+                    sd.SampleDesc.Count = 1;
+                    sd.Usage = D3D11_USAGE_STAGING;
+                    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                    if (SUCCEEDED(d3d_dev_->CreateTexture2D(&sd, nullptr, &staging_tex_))) {
+                        staging_w_ = td.Width;
+                        staging_h_ = td.Height;
+                    }
+                }
+                if (staging_tex_) {
+                    d3d_ctx_->CopySubresourceRegion(staging_tex_.Get(), 0, 0, 0, 0, gpu_tex.Get(), subres, nullptr);
+                    D3D11_MAPPED_SUBRESOURCE mapped{};
+                    if (SUCCEEDED(d3d_ctx_->Map(staging_tex_.Get(), 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+                        const uint8_t* y_ptr = reinterpret_cast<const uint8_t*>(mapped.pData);
+                        const uint8_t* uv_ptr = y_ptr + static_cast<size_t>(mapped.RowPitch) * td.Height;
+                        uint32_t out_w = std::min<uint32_t>(vw, td.Width);
+                        uint32_t out_h = std::min<uint32_t>(vh, td.Height);
+                        out_bgra.resize(static_cast<size_t>(out_w) * out_h * 4);
+                        ConvertNv12PlanesToBgra(y_ptr, uv_ptr, out_w, out_h, mapped.RowPitch, mapped.RowPitch, out_bgra.data());
+                        d3d_ctx_->Unmap(staging_tex_.Get(), 0);
+                        out_width = out_w;
+                        out_height = out_h;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Path 2: System-memory contiguous NV12 buffer (IMF2DBuffer or Lock)
+    Microsoft::WRL::ComPtr<IMFMediaBuffer> contig;
+    if (SUCCEEDED(out_sample->ConvertToContiguousBuffer(&contig)) && contig) {
+        Microsoft::WRL::ComPtr<IMF2DBuffer> buf2d;
+        if (SUCCEEDED(contig.As(&buf2d)) && buf2d) {
+            BYTE* scan0 = nullptr;
+            LONG pitch = 0;
+            if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0 && pitch > 0) {
+                uint32_t p = static_cast<uint32_t>(pitch);
+                const uint8_t* uv_ptr = scan0 + static_cast<size_t>(p) * height_;
+                out_bgra.resize(static_cast<size_t>(vw) * vh * 4);
+                ConvertNv12PlanesToBgra(scan0, uv_ptr, vw, vh, p, p, out_bgra.data());
+                buf2d->Unlock2D();
+                out_width = vw;
+                out_height = vh;
+                return true;
+            }
+        }
+        BYTE* ptr = nullptr;
+        DWORD max_len = 0, cur_len = 0;
+        if (SUCCEEDED(contig->Lock(&ptr, &max_len, &cur_len))) {
+            uint32_t expected = stride_ * height_ * 3 / 2;
+            bool ok = false;
+            if (cur_len >= expected) {
+                const uint8_t* uv_ptr = ptr + static_cast<size_t>(stride_) * height_;
+                out_bgra.resize(static_cast<size_t>(vw) * vh * 4);
+                ConvertNv12PlanesToBgra(ptr, uv_ptr, vw, vh, stride_, stride_, out_bgra.data());
+                out_width = vw;
+                out_height = vh;
+                ok = true;
+            }
+            contig->Unlock();
+            if (ok) return true;
+        }
+    }
+    return false;
+}
+
 bool MfH264Decoder::DecodeAnnexB(
     const uint8_t* data, size_t len,
     std::vector<uint8_t>& out_bgra,
@@ -974,7 +1246,8 @@ bool MfH264Decoder::DecodeAnnexB(
     std::vector<uint8_t> rewritten;
     const uint8_t* feed_ptr = data;
     size_t feed_len = len;
-    if (is_keyframe && MaybeRewriteAnnexBSps(data, len, rewritten)) {
+    // Only apply H.264 SPS VUI zero-reorder rewrite on H.264 bitstreams (NEVER on H.265!)
+    if (codec_type_ == 1 && is_keyframe && MaybeRewriteAnnexBSps(data, len, rewritten)) {
         feed_ptr = rewritten.data();
         feed_len = rewritten.size();
     }
@@ -1028,21 +1301,8 @@ bool MfH264Decoder::DecodeAnnexB(
 
             IMFSample* out_sample = odb.pSample;
             if (out_sample) {
-                Microsoft::WRL::ComPtr<IMFMediaBuffer> contig;
-                if (SUCCEEDED(out_sample->ConvertToContiguousBuffer(&contig)) && contig) {
-                    BYTE* ptr = nullptr;
-                    DWORD max_len = 0, cur_len = 0;
-                    if (SUCCEEDED(contig->Lock(&ptr, &max_len, &cur_len))) {
-                        uint32_t expected = stride_ * height_ * 3 / 2;
-                        if (cur_len >= expected && width_ > 0 && height_ > 0) {
-                            out_bgra.resize(static_cast<size_t>(width_) * height_ * 4);
-                            ConvertNv12ToBgra(ptr, width_, height_, stride_, out_bgra.data());
-                            out_width = width_;
-                            out_height = height_;
-                            got_any = true;
-                        }
-                        contig->Unlock();
-                    }
+                if (ExtractSampleToBgra(out_sample, out_bgra, out_width, out_height)) {
+                    got_any = true;
                 }
                 if (output_provides_samples_) out_sample->Release();
             }

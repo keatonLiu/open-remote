@@ -26,6 +26,8 @@ struct ViewerRuntimeStats {
     double decode_ms = 0.0;
     double frame_delay_ms = 0.0;
     double loss_rate_pct = 0.0;
+    uint8_t active_codec = CODEC_H264;
+    bool is_hw_decoder = false;
     uint64_t fec_recovered_frags = 0;
     uint64_t nack_sent = 0;
     uint64_t dropped_frames = 0;
@@ -64,6 +66,7 @@ public:
     void RequestKeyFrame();
 
     ViewerRuntimeStats GetStats() const;
+    static bool IsHevcSupported() { return PlatformH264Decoder::IsHevcDecoderAvailable(); }
 
 private:
     struct FrameAssembly {
@@ -73,6 +76,7 @@ private:
         uint16_t width = 0;
         uint16_t height = 0;
         uint16_t encode_ms = 0;
+        uint8_t codec_id = CODEC_H264;
         bool is_keyframe = false;
         int64_t first_rx_ms = 0;
         int64_t last_nack_ms = 0;
