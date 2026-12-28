@@ -101,6 +101,32 @@ struct MacScreenCapturer::Impl {
     NSArray<SCWindow*>* cached_excluded = nil;
     SharedFrameBox box;
     uint64_t last_seq = 0;
+
+    bool RefreshShareableCache() {
+        __block NSArray<SCDisplay*>* disps = nil;
+        __block NSArray<SCWindow*>* excl = @[];
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+        [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* _Nullable content, NSError* _Nullable error) {
+            if (!error && content && content.displays.count > 0) {
+                disps = content.displays;
+                NSMutableArray<SCWindow*>* list = [NSMutableArray array];
+                for (SCWindow* w in content.windows) {
+                    if (w.title && [w.title isEqualToString:@"OpenRemotePrivacyOverlay"]) {
+                        [list addObject:w];
+                    }
+                }
+                excl = list;
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        if (!disps || disps.count == 0) return false;
+        cached_displays = disps;
+        cached_excluded = excl;
+        return true;
+    }
 };
 
 MacScreenCapturer::MacScreenCapturer() : impl_(new Impl()) {}
@@ -153,32 +179,6 @@ static SCDisplay* FindSCDisplayForIndex(NSArray<SCDisplay*>* displays, int outpu
     return displays[idx];
 }
 
-static bool RefreshShareableCache(MacScreenCapturer::Impl* impl) {
-    __block NSArray<SCDisplay*>* disps = nil;
-    __block NSArray<SCWindow*>* excl = @[];
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
-    [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* _Nullable content, NSError* _Nullable error) {
-        if (!error && content && content.displays.count > 0) {
-            disps = content.displays;
-            NSMutableArray<SCWindow*>* list = [NSMutableArray array];
-            for (SCWindow* w in content.windows) {
-                if (w.title && [w.title isEqualToString:@"OpenRemotePrivacyOverlay"]) {
-                    [list addObject:w];
-                }
-            }
-            excl = list;
-        }
-        dispatch_semaphore_signal(sem);
-    }];
-
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
-    if (!disps || disps.count == 0) return false;
-    impl->cached_displays = disps;
-    impl->cached_excluded = excl;
-    return true;
-}
-
 bool MacScreenCapturer::Initialize(int output_index) {
     Shutdown();
 
@@ -186,7 +186,7 @@ bool MacScreenCapturer::Initialize(int output_index) {
         CGRequestScreenCaptureAccess();
     }
 
-    if (!RefreshShareableCache(impl_)) return false;
+    if (!impl_->RefreshShareableCache()) return false;
 
     int chosenIdx = 0;
     SCDisplay* targetDisplay = FindSCDisplayForIndex(impl_->cached_displays, output_index, chosenIdx);
@@ -258,7 +258,7 @@ bool MacScreenCapturer::SwitchOutput(int output_index) {
     // without tearing down or restarting the stream!
     if (impl_ && impl_->stream && impl_->output) {
         if (!impl_->cached_displays || impl_->cached_displays.count == 0 || output_index == output_index_) {
-            RefreshShareableCache(impl_);
+            impl_->RefreshShareableCache();
         }
         int chosenIdx = 0;
         SCDisplay* targetDisplay = FindSCDisplayForIndex(impl_->cached_displays, output_index, chosenIdx);
