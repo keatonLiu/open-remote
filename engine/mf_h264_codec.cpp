@@ -710,6 +710,14 @@ bool MfH264Decoder::Initialize(uint32_t init_width, uint32_t init_height) {
         v.vt = VT_BOOL;
         v.boolVal = VARIANT_TRUE;
         api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+
+        // CRITICAL: Microsoft's H.264 MFT defaults to multi-threaded frame-parallel decoding
+        // which buffers 4 frames when Apple VideoToolbox omits SPS VUI bitstream_restriction!
+        // Setting worker threads = 1 forces true 0-frame immediate output on every IDR & P-frame.
+        VARIANT wt{};
+        wt.vt = VT_UI4;
+        wt.ulVal = 1;
+        api->SetValue(&CODECAPI_AVDecNumWorkerThreads, &wt);
     }
 
     Microsoft::WRL::ComPtr<IMFMediaType> in_type;
@@ -735,6 +743,208 @@ void MfH264Decoder::ResetForStreamChange() {
     }
 }
 
+// Rewrites an H.264 SPS NAL unit (without start code) when vui_parameters_present_flag == 0
+// (e.g. Apple VideoToolbox) to inject bitstream_restriction (max_num_reorder_frames=0, max_dec_frame_buffering=1)
+// so Windows CLSID_CMSH264DecoderMFT outputs EVERY keyframe & P-frame with 0-frame lag!
+std::vector<uint8_t> RewriteSpsNalZeroReorder(const uint8_t* nal, size_t len) {
+    if (!nal || len < 5 || (nal[0] & 0x1F) != 7) {
+        return std::vector<uint8_t>(nal, nal + len);
+    }
+    // Strip emulation-prevention bytes (00 00 03 -> 00 00) into RBSP
+    std::vector<uint8_t> rbsp;
+    rbsp.reserve(len);
+    for (size_t i = 1; i < len; ++i) {
+        if (i >= 3 && nal[i - 2] == 0 && nal[i - 1] == 0 && nal[i] == 3) {
+            continue;
+        }
+        rbsp.push_back(nal[i]);
+    }
+    if (rbsp.size() < 4) return std::vector<uint8_t>(nal, nal + len);
+
+    // Parse SPS bit-by-bit up to vui_parameters_present_flag so we never corrupt an existing VUI
+    struct BitReader {
+        const std::vector<uint8_t>& buf;
+        size_t bit_pos = 0;
+        bool ok = true;
+        uint32_t readBits(int n) {
+            uint32_t v = 0;
+            for (int i = 0; i < n; ++i) {
+                if (bit_pos >= buf.size() * 8) { ok = false; return 0; }
+                uint8_t b = (buf[bit_pos >> 3] >> (7 - (bit_pos & 7))) & 1u;
+                v = (v << 1) | b;
+                bit_pos++;
+            }
+            return v;
+        }
+        uint32_t readUE() {
+            int zeros = 0;
+            while (ok && readBits(1) == 0) {
+                zeros++;
+                if (zeros > 31) { ok = false; return 0; }
+            }
+            if (!ok || zeros == 0) return 0;
+            return ((1u << zeros) - 1u) + readBits(zeros);
+        }
+        int32_t readSE() {
+            uint32_t u = readUE();
+            return (u & 1u) ? static_cast<int32_t>((u + 1u) / 2u) : -static_cast<int32_t>(u / 2u);
+        }
+    };
+
+    BitReader br{rbsp};
+    uint32_t profile_idc = br.readBits(8);
+    br.readBits(8); // constraint_set flags
+    br.readBits(8); // level_idc
+    br.readUE();    // seq_parameter_set_id
+
+    if (profile_idc == 100 || profile_idc == 110 || profile_idc == 122 ||
+        profile_idc == 244 || profile_idc == 44  || profile_idc == 83  ||
+        profile_idc == 86  || profile_idc == 118 || profile_idc == 128 || profile_idc == 138) {
+        uint32_t chroma = br.readUE();
+        if (chroma == 3) br.readBits(1);
+        br.readUE(); // bit_depth_luma_minus8
+        br.readUE(); // bit_depth_chroma_minus8
+        br.readBits(1); // qpprime_y_zero_transform_bypass_flag
+        if (br.readBits(1)) { // seq_scaling_matrix_present_flag
+            int cnt = (chroma != 3) ? 8 : 12;
+            for (int i = 0; i < cnt && br.ok; ++i) {
+                if (br.readBits(1)) {
+                    int sz = (i < 6) ? 16 : 64;
+                    int last_scale = 8, next_scale = 8;
+                    for (int j = 0; j < sz && br.ok; ++j) {
+                        if (next_scale != 0) {
+                            int32_t delta = br.readSE();
+                            next_scale = (last_scale + delta + 256) % 256;
+                        }
+                        last_scale = (next_scale == 0) ? last_scale : next_scale;
+                    }
+                }
+            }
+        }
+    }
+
+    br.readUE(); // log2_max_frame_num_minus4
+    uint32_t poc_type = br.readUE();
+    if (poc_type == 0) {
+        br.readUE(); // log2_max_pic_order_cnt_lsb_minus4
+    } else if (poc_type == 1) {
+        br.readBits(1);
+        br.readSE();
+        br.readSE();
+        uint32_t nref = br.readUE();
+        for (uint32_t i = 0; i < nref && br.ok; ++i) br.readSE();
+    }
+    br.readUE();    // max_num_ref_frames
+    br.readBits(1); // gaps_in_frame_num_value_allowed_flag
+    br.readUE();    // pic_width_in_mbs_minus1
+    br.readUE();    // pic_height_in_map_units_minus1
+    if (!br.readBits(1)) br.readBits(1); // frame_mbs_only_flag -> mb_adaptive_frame_field_flag
+    br.readBits(1); // direct_8x8_inference_flag
+    if (br.readBits(1)) { // frame_cropping_flag
+        br.readUE(); br.readUE(); br.readUE(); br.readUE();
+    }
+
+    size_t vui_bit_pos = br.bit_pos;
+    uint32_t vui_present = br.readBits(1);
+    if (!br.ok || vui_present != 0) {
+        return std::vector<uint8_t>(nal, nal + len);
+    }
+
+    // Set constraint_set1_flag for Baseline (66) so decoder knows stream is Constrained Baseline
+    if (profile_idc == 66) rbsp[1] |= 0x40;
+
+    // Rebuild RBSP bits: copy [0..vui_bit_pos), append VUI with max_num_reorder_frames=0 & max_dec_frame_buffering=1, then stop bit
+    std::vector<uint8_t> new_rbsp;
+    uint8_t cur_byte = 0;
+    int bit_in_byte = 0;
+    auto push_bit = [&](uint8_t b) {
+        cur_byte = static_cast<uint8_t>((cur_byte << 1) | (b & 1u));
+        if (++bit_in_byte == 8) {
+            new_rbsp.push_back(cur_byte);
+            cur_byte = 0;
+            bit_in_byte = 0;
+        }
+    };
+    auto push_str = [&](const char* s) {
+        for (; *s; ++s) push_bit(*s == '1' ? 1 : 0);
+    };
+
+    for (size_t i = 0; i < vui_bit_pos; ++i) {
+        push_bit((rbsp[i >> 3] >> (7 - (i & 7))) & 1u);
+    }
+    // vui=1, 8 optional flags=0, bitstream_restriction=1, mv_over_pic=1, max_bytes=ue(0)='1', max_bits=ue(0)='1',
+    // log2_mv_h=ue(11)='0001100', log2_mv_v=ue(11)='0001100', max_num_reorder_frames=ue(0)='1', max_dec_frame_buffering=ue(1)='010'
+    push_str("1000000001111000110000011001010");
+    push_bit(1); // rbsp_stop_one_bit
+    while (bit_in_byte != 0) push_bit(0);
+
+    // Re-insert emulation prevention bytes (00 00 03)
+    std::vector<uint8_t> out;
+    out.reserve(new_rbsp.size() + 8);
+    out.push_back(nal[0]);
+    int zeros = 0;
+    for (uint8_t b : new_rbsp) {
+        if (zeros == 2 && b <= 3) {
+            out.push_back(0x03);
+            zeros = 0;
+        }
+        out.push_back(b);
+        zeros = (b == 0) ? (zeros + 1) : 0;
+    }
+    return out;
+}
+
+bool MaybeRewriteAnnexBSps(const uint8_t* data, size_t len, std::vector<uint8_t>& out) {
+    // Fast scan: only rewrite buffers that contain an SPS NAL (type 7)
+    bool has_sps = false;
+    for (size_t i = 0; i + 4 < len; ++i) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 && (data[i + 4] & 0x1F) == 7) {
+            has_sps = true;
+            break;
+        }
+    }
+    if (!has_sps) return false;
+
+    out.clear();
+    out.reserve(len + 16);
+    size_t pos = 0;
+    while (pos < len) {
+        size_t sc = len;
+        size_t sc_len = 0;
+        for (size_t i = pos; i + 3 < len; ++i) {
+            if (data[i] == 0 && data[i + 1] == 0) {
+                if (data[i + 2] == 1) { sc = i; sc_len = 3; break; }
+                if (i + 3 < len && data[i + 2] == 0 && data[i + 3] == 1) { sc = i; sc_len = 4; break; }
+            }
+        }
+        if (sc >= len) {
+            out.insert(out.end(), data + pos, data + len);
+            break;
+        }
+        if (sc > pos) {
+            out.insert(out.end(), data + pos, data + sc);
+        }
+        size_t nal_start = sc + sc_len;
+        size_t nal_end = len;
+        for (size_t i = nal_start; i + 3 < len; ++i) {
+            if (data[i] == 0 && data[i + 1] == 0 &&
+                (data[i + 2] == 1 || (i + 3 < len && data[i + 2] == 0 && data[i + 3] == 1))) {
+                nal_end = i;
+                break;
+            }
+        }
+        out.insert(out.end(), data + sc, data + nal_start);
+        if (nal_start < nal_end && (data[nal_start] & 0x1F) == 7) {
+            auto rw = RewriteSpsNalZeroReorder(data + nal_start, nal_end - nal_start);
+            out.insert(out.end(), rw.begin(), rw.end());
+        } else {
+            out.insert(out.end(), data + nal_start, data + nal_end);
+        }
+        pos = nal_end;
+    }
+    return true;
+}
+
 bool MfH264Decoder::DecodeAnnexB(
     const uint8_t* data, size_t len,
     std::vector<uint8_t>& out_bgra,
@@ -743,19 +953,30 @@ bool MfH264Decoder::DecodeAnnexB(
 {
     if (!mft_ || !data || len == 0) return false;
 
+    std::vector<uint8_t> rewritten;
+    const uint8_t* feed_ptr = data;
+    size_t feed_len = len;
+    if (is_keyframe && MaybeRewriteAnnexBSps(data, len, rewritten)) {
+        feed_ptr = rewritten.data();
+        feed_len = rewritten.size();
+    }
+
     Microsoft::WRL::ComPtr<IMFSample> in_sample;
     Microsoft::WRL::ComPtr<IMFMediaBuffer> in_buf;
-    if (FAILED(MFCreateSample(&in_sample)) || FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(len), &in_buf))) {
+    if (FAILED(MFCreateSample(&in_sample)) || FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(feed_len), &in_buf))) {
         return false;
     }
 
     BYTE* dst = nullptr;
     if (FAILED(in_buf->Lock(&dst, nullptr, nullptr))) return false;
-    std::memcpy(dst, data, len);
+    std::memcpy(dst, feed_ptr, feed_len);
     in_buf->Unlock();
-    in_buf->SetCurrentLength(static_cast<DWORD>(len));
+    in_buf->SetCurrentLength(static_cast<DWORD>(feed_len));
     in_sample->AddBuffer(in_buf.Get());
     in_sample->SetSampleTime(static_cast<LONGLONG>(sample_index_++) * 166666LL);
+    if (is_keyframe) {
+        in_sample->SetUINT32(MFSampleExtension_CleanPoint, 1);
+    }
 
     HRESULT hr = mft_->ProcessInput(0, in_sample.Get(), 0);
     if (FAILED(hr) && hr != MF_E_NOTACCEPTING) return false;

@@ -580,8 +580,8 @@ void RemoteHost::StreamLoop() {
                 ReinitEncoderForCurrentDisplay();
                 SendDisplayList();
                 force_idr_.store(true);
-                // Pre-warmed SCStream delivers the new display's warm frame in <1ms!
-                if (capturer_.Capture(cap, 120, true) && !cap.bgra.empty()) {
+                // Grab & push the first keyframe of the new display immediately (wait up to 250ms for fresh SCStream frame)
+                if (capturer_.Capture(cap, 250, true) && !cap.bgra.empty()) {
                     last_static_cap = cap;
                     int64_t t0 = NowMs();
                     bool is_kf = false;
