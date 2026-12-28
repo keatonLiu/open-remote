@@ -522,6 +522,12 @@ QCheckBox {
 }
 
 /* ==================== Video Top Docked Bar + Latency Popover + Control Center ==================== */
+#VideoChromeBar {
+    background-color: #E6EAF1;
+    border: none;
+    border-bottom: 1px solid #D1D8E4;
+}
+
 #FloatingHubBar {
     background-color: #E6EAF1;
     border: 1px solid #D1D8E4;

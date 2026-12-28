@@ -13,6 +13,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QResizeEvent>
+#include <QSizeGrip>
 #include <QSysInfo>
 #include <QToolTip>
 #include <QVBoxLayout>
@@ -30,6 +31,55 @@
 #endif
 
 namespace openremote {
+
+// Draggable Chrome-style frameless window top bar for VideoWindow (no OS titlebar/statusbar!)
+class VideoChromeTopBar : public QFrame {
+public:
+    explicit VideoChromeTopBar(QWidget* parent = nullptr) : QFrame(parent) {
+        setObjectName("VideoChromeBar");
+        setFixedHeight(38);
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton && window()) {
+            dragging_ = true;
+            drag_offset_ = e->globalPosition().toPoint() - window()->frameGeometry().topLeft();
+            e->accept();
+            return;
+        }
+        QFrame::mousePressEvent(e);
+    }
+    void mouseMoveEvent(QMouseEvent* e) override {
+        if (dragging_ && (e->buttons() & Qt::LeftButton) && window()) {
+            if (window()->isMaximized() || window()->isFullScreen()) {
+                window()->showNormal();
+                drag_offset_ = QPoint(window()->width() / 2, 18);
+            }
+            window()->move(e->globalPosition().toPoint() - drag_offset_);
+            e->accept();
+            return;
+        }
+        QFrame::mouseMoveEvent(e);
+    }
+    void mouseReleaseEvent(QMouseEvent* e) override {
+        dragging_ = false;
+        QFrame::mouseReleaseEvent(e);
+    }
+    void mouseDoubleClickEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton && window()) {
+            if (window()->isMaximized()) window()->showNormal();
+            else window()->showMaximized();
+            e->accept();
+            return;
+        }
+        QFrame::mouseDoubleClickEvent(e);
+    }
+
+private:
+    bool dragging_ = false;
+    QPoint drag_offset_;
+};
 
 namespace {
 
@@ -733,14 +783,29 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
     if (view_only_) title += QStringLiteral(" [观看模式]");
     setWindowTitle(title);
     setWindowIcon(CreateAppIcon());
-    resize(1340, 820);
+    // Frameless Chrome-tab window: no OS titlebar or statusbar!
+    setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowMinMaxButtonsHint | Qt::WindowSystemMenuHint);
+    resize(1360, 840);
     session_clock_.start();
 
-    canvas_ = new VideoCanvasWidget(&viewer_, this);
+    auto* shell = new QWidget(this);
+    shell->setStyleSheet("background-color:#0E121A;");
+    auto* shell_lay = new QVBoxLayout(shell);
+    shell_lay->setContentsMargins(0, 0, 0, 0);
+    shell_lay->setSpacing(0);
+
+    canvas_ = new VideoCanvasWidget(&viewer_, shell);
     canvas_->SetInputEnabled(!view_only_);
-    setCentralWidget(canvas_);
 
     BuildFloatingTopBar();
+    shell_lay->addWidget(hub_bar_);
+    shell_lay->addWidget(canvas_, 1);
+    setCentralWidget(shell);
+
+    size_grip_ = new QSizeGrip(canvas_);
+    size_grip_->setFixedSize(16, 16);
+    size_grip_->setStyleSheet("background:transparent;");
+
     BuildLatencyPopover();
     BuildControlCenterPanel();
     RepositionOverlays();
@@ -819,12 +884,10 @@ VideoWindow::~VideoWindow() {
 }
 
 void VideoWindow::BuildFloatingTopBar() {
-    hub_bar_ = new QFrame(canvas_);
-    hub_bar_->setObjectName("FloatingHubBar");
-    hub_bar_->setAutoFillBackground(false);
+    hub_bar_ = new VideoChromeTopBar(this);
     auto* hb = new QHBoxLayout(hub_bar_);
-    // Bottom margin = 0 so Chrome-style active tab flares seamlessly into the bar bottom edge!
-    hb->setContentsMargins(10, 4, 10, 0);
+    // Flush bottom (0px) so Chrome-style active tab flares seamlessly into the bottom edge!
+    hb->setContentsMargins(8, 4, 0, 0);
     hb->setSpacing(6);
 
     // Chrome-style browser screen tab bar (monitor icon + index + hardware model name + "+" button)
@@ -848,29 +911,32 @@ void VideoWindow::BuildFloatingTopBar() {
     });
     hb->addWidget(screen_tab_bar_, 0, Qt::AlignBottom);
 
-    // Right-side controls wrapper (vertically centered inside the bar)
+    // Flexible empty Chrome-tab-strip drag area
+    hb->addStretch(1);
+
+    // Right-side controls wrapper (signal capsule + 控制 + fullscreen + native ─ □ ✕)
     auto* right_wrap = new QWidget(hub_bar_);
     right_wrap->setStyleSheet("background:transparent;");
     auto* rb = new QHBoxLayout(right_wrap);
-    rb->setContentsMargins(2, 0, 0, 4);
-    rb->setSpacing(6);
+    rb->setContentsMargins(0, 0, 0, 4);
+    rb->setSpacing(4);
 
     // Signal strength + live session duration capsule (click anywhere on bars or time to toggle Latency Popover!)
-    auto* sig_pill = new QFrame(right_wrap);
-    sig_pill->setObjectName("SignalTimerPill");
-    auto* sig_lay = new QHBoxLayout(sig_pill);
+    sig_pill_ = new QFrame(right_wrap);
+    sig_pill_->setObjectName("SignalTimerPill");
+    auto* sig_lay = new QHBoxLayout(sig_pill_);
     sig_lay->setContentsMargins(8, 3, 8, 3);
     sig_lay->setSpacing(6);
-    top_signal_bars_ = new SignalBarsWidget(sig_pill);
+    top_signal_bars_ = new SignalBarsWidget(sig_pill_);
     connect(top_signal_bars_, &SignalBarsWidget::clicked, this, &VideoWindow::onToggleLatencyPopover);
     sig_lay->addWidget(top_signal_bars_);
-    signal_capsule_btn_ = new QPushButton(QStringLiteral("00:00:00"), sig_pill);
+    signal_capsule_btn_ = new QPushButton(QStringLiteral("00:00:00"), sig_pill_);
     signal_capsule_btn_->setStyleSheet("background:transparent; color:#334155; border:none; padding:0px; font-family:Consolas,'SF Mono',monospace; font-size:12px; font-weight:600;");
     signal_capsule_btn_->setCursor(Qt::PointingHandCursor);
     signal_capsule_btn_->setToolTip(QStringLiteral("点击查看网络延时与编解码详情"));
     connect(signal_capsule_btn_, &QPushButton::clicked, this, &VideoWindow::onToggleLatencyPopover);
     sig_lay->addWidget(signal_capsule_btn_);
-    rb->addWidget(sig_pill);
+    rb->addWidget(sig_pill_);
 
     // Control Center trigger button (matching screenshot "控制")
     hub_cc_btn_ = new QPushButton(QStringLiteral("⚙ 控制"), right_wrap);
@@ -881,21 +947,45 @@ void VideoWindow::BuildFloatingTopBar() {
     auto* quick_fs = new QPushButton(QStringLiteral("⛶"), right_wrap);
     quick_fs->setToolTip(QStringLiteral("全屏切换"));
     quick_fs->setProperty("class", "HubBtn");
-    quick_fs->setFixedWidth(28);
+    quick_fs->setFixedSize(30, 28);
     connect(quick_fs, &QPushButton::clicked, this, &VideoWindow::onToggleFullscreen);
     rb->addWidget(quick_fs);
 
-    auto* quick_close = new QPushButton(QStringLiteral("✕"), right_wrap);
-    quick_close->setToolTip(QStringLiteral("断开连接"));
-    quick_close->setStyleSheet("background-color:rgba(244,63,94,0.14); color:#E11D48; border:none; border-radius:11px; padding:4px 7px; font-weight:700;");
-    quick_close->setFixedWidth(28);
-    connect(quick_close, &QPushButton::clicked, this, &VideoWindow::close);
-    rb->addWidget(quick_close);
+    auto* sep = new QFrame(right_wrap);
+    sep->setFixedSize(1, 16);
+    sep->setStyleSheet("background-color:#CBD3E0; border:none;");
+    rb->addWidget(sep);
+
+    auto* win_min = new QPushButton(QStringLiteral("─"), right_wrap);
+    win_min->setProperty("class", "WinCtrlBtn");
+    win_min->setFixedSize(38, 34);
+    win_min->setToolTip(QStringLiteral("最小化"));
+    connect(win_min, &QPushButton::clicked, this, &QWidget::showMinimized);
+    rb->addWidget(win_min);
+
+    win_max_btn_ = new QPushButton(QStringLiteral("□"), right_wrap);
+    win_max_btn_->setProperty("class", "WinCtrlBtn");
+    win_max_btn_->setFixedSize(38, 34);
+    win_max_btn_->setToolTip(QStringLiteral("最大化 / 还原"));
+    connect(win_max_btn_, &QPushButton::clicked, this, [this]() {
+        if (isFullScreen() || isMaximized()) {
+            showNormal();
+            win_max_btn_->setText(QStringLiteral("□"));
+        } else {
+            showMaximized();
+            win_max_btn_->setText(QStringLiteral("❐"));
+        }
+    });
+    rb->addWidget(win_max_btn_);
+
+    auto* win_close = new QPushButton(QStringLiteral("✕"), right_wrap);
+    win_close->setProperty("class", "WinCloseBtn");
+    win_close->setFixedSize(42, 34);
+    win_close->setToolTip(QStringLiteral("断开连接"));
+    connect(win_close, &QPushButton::clicked, this, &VideoWindow::close);
+    rb->addWidget(win_close);
 
     hb->addWidget(right_wrap, 0, Qt::AlignVCenter);
-
-    hub_bar_->adjustSize();
-    hub_bar_->show();
 }
 
 void VideoWindow::BuildLatencyPopover() {
@@ -1161,25 +1251,34 @@ void VideoWindow::BuildControlCenterPanel() {
 }
 
 void VideoWindow::RepositionOverlays() {
-    if (!canvas_ || !hub_bar_) return;
-    hub_bar_->adjustSize();
-    int margin_r = 16;
-    // Dock cleanly at top-center (matching screenshot top floating bar)
-    int hx = std::max(8, (canvas_->width() - hub_bar_->width()) / 2);
-    hub_bar_->move(hx, 0);
-    hub_bar_->raise();
+    if (!canvas_) return;
+    int margin_r = 14;
+    int pop_y = 8;
 
-    int pop_y = hub_bar_->height() + 8;
+    if (size_grip_) {
+        size_grip_->move(canvas_->width() - size_grip_->width(), canvas_->height() - size_grip_->height());
+        size_grip_->raise();
+    }
 
     if (latency_popover_) {
         latency_popover_->adjustSize();
-        int lx = std::max(8, std::min(hx + 24, canvas_->width() - latency_popover_->width() - margin_r));
+        int anchor_x = canvas_->width() - latency_popover_->width() - margin_r;
+        if (sig_pill_) {
+            QPoint p = sig_pill_->mapTo(this, QPoint(0, 0));
+            anchor_x = p.x() - (latency_popover_->width() - sig_pill_->width()) / 2;
+        }
+        int lx = std::max(8, std::min(anchor_x, canvas_->width() - latency_popover_->width() - margin_r));
         latency_popover_->move(lx, pop_y);
         latency_popover_->raise();
     }
     if (cc_panel_) {
         cc_panel_->adjustSize();
-        int cx = std::max(8, std::min(hx + hub_bar_->width() - cc_panel_->width(), canvas_->width() - cc_panel_->width() - margin_r));
+        int anchor_x = canvas_->width() - cc_panel_->width() - margin_r;
+        if (hub_cc_btn_) {
+            QPoint p = hub_cc_btn_->mapTo(this, QPoint(hub_cc_btn_->width(), 0));
+            anchor_x = p.x() - cc_panel_->width();
+        }
+        int cx = std::max(8, std::min(anchor_x, canvas_->width() - cc_panel_->width() - margin_r));
         cc_panel_->move(cx, pop_y);
         cc_panel_->raise();
     }
@@ -1313,6 +1412,8 @@ void VideoWindow::changeEvent(QEvent* event) {
     QMainWindow::changeEvent(event);
     if (event->type() == QEvent::ActivationChange && !isActiveWindow()) {
         if (canvas_) canvas_->ReleaseGrabbedModifiers();
+    } else if (event->type() == QEvent::WindowStateChange && win_max_btn_) {
+        win_max_btn_->setText((isMaximized() || isFullScreen()) ? QStringLiteral("❐") : QStringLiteral("□"));
     }
 }
 

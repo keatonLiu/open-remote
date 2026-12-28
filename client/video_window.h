@@ -199,12 +199,15 @@ private:
 
     VideoCanvasWidget* canvas_ = nullptr;
 
-    // 1. Top Floating Bar (Chrome-style Screen Tabs + Signal Bars + Duration + Control Center)
+    // 1. Frameless Chrome-Style Top Bar (Screen Tabs + Signal Bars + Duration + Control Center + Window Controls)
     QFrame* hub_bar_ = nullptr;
     ScreenTabBarWidget* screen_tab_bar_ = nullptr;
+    QFrame* sig_pill_ = nullptr;
     SignalBarsWidget* top_signal_bars_ = nullptr;
     QPushButton* signal_capsule_btn_ = nullptr;
     QPushButton* hub_cc_btn_ = nullptr;
+    QPushButton* win_max_btn_ = nullptr;
+    QWidget* size_grip_ = nullptr;
 
     // 2. Screenshot-Matched Latency Detail Popover
     QFrame* latency_popover_ = nullptr;

@@ -246,11 +246,21 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
         }
         return;
     }
-    if (hdr.type == PKT_DISPLAY_LIST && len >= sizeof(DisplayListPayload)) {
+    if (hdr.type == PKT_DISPLAY_LIST) {
         if (on_displays_) {
             DisplayListPayload dl{};
-            std::memcpy(&dl, payload, sizeof(dl));
-            on_displays_(dl);
+            if (len >= sizeof(DisplayListPayload)) {
+                std::memcpy(&dl, payload, sizeof(dl));
+                on_displays_(dl);
+            } else if (len >= 8 + kMaxDisplays * 14) {
+                // Backward-compatible parse for hosts without DisplayInfoWire::name[32] (120-byte legacy payload)
+                std::memcpy(&dl.count, payload, 8);
+                uint8_t cnt = std::min<uint8_t>(dl.count, kMaxDisplays);
+                for (uint8_t i = 0; i < cnt; ++i) {
+                    std::memcpy(&dl.displays[i], payload + 8 + i * 14, 14);
+                }
+                on_displays_(dl);
+            }
         }
         return;
     }
