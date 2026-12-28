@@ -74,19 +74,22 @@ void QueryPhysicalPixelSize(CGDirectDisplayID did, uint32_t fallback_w, uint32_t
 
 std::string QueryMacDisplayName(CGDirectDisplayID did) {
     @autoreleasepool {
-        for (NSScreen* scr in [NSScreen screens]) {
-            NSNumber* num = [scr.deviceDescription objectForKey:@"NSScreenNumber"];
-            if (num && static_cast<CGDirectDisplayID>([num unsignedIntValue]) == did) {
-                if (@available(macOS 10.15, *)) {
-                    NSString* ln = [scr localizedName];
-                    if (ln && ln.length > 0) {
-                        return std::string([ln UTF8String]);
+        @try {
+            for (NSScreen* scr in [NSScreen screens]) {
+                NSNumber* num = [scr.deviceDescription objectForKey:@"NSScreenNumber"];
+                if (num && static_cast<CGDirectDisplayID>([num unsignedIntValue]) == did) {
+                    if (@available(macOS 10.15, *)) {
+                        NSString* ln = [scr localizedName];
+                        if (ln && ln.length > 0) {
+                            return std::string([ln UTF8String]);
+                        }
                     }
                 }
             }
+        } @catch (...) {
         }
     }
-    return CGDisplayIsBuiltin(did) ? "Built-in Display" : ("Display " + std::to_string(did));
+    return CGDisplayIsBuiltin(did) ? "Built-in Retina" : ("Display " + std::to_string(did));
 }
 
 SCStreamConfiguration* MakeStreamConfig(uint32_t cap_w, uint32_t cap_h, int fps) {
@@ -391,9 +394,9 @@ struct MacScreenCapturer::Impl {
 
         for (size_t i = 0; i < built.size(); ++i) {
             const auto& e = built[i];
-            Logf("MacCap", "  disp[%zu] (Tab %zu) id=%u primary=%d rect=(%d,%d,%ux%u) cap=%ux%u",
+            Logf("MacCap", "  disp[%zu] (Tab %zu) id=%u primary=%d name=\"%s\" rect=(%d,%d,%ux%u) cap=%ux%u",
                  i, i + 1, static_cast<unsigned>(e.display_id), e.rect.is_primary ? 1 : 0,
-                 e.rect.left, e.rect.top, e.rect.width, e.rect.height, e.cap_w, e.cap_h);
+                 e.rect.name.c_str(), e.rect.left, e.rect.top, e.rect.width, e.rect.height, e.cap_w, e.cap_h);
         }
 
         {

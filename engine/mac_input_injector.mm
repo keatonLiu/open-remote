@@ -3,6 +3,7 @@
 
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
+#import <IOKit/hidsystem/IOLLEvent.h>
 
 #include <chrono>
 #include <cmath>
@@ -74,19 +75,76 @@ int WinVkToMacKeyCode(uint32_t vk) {
     }
 }
 
-CGEventFlags ModifierFlagForMacKey(int mac_kc) {
+bool IsMacArrowOrNavKey(int mac_kc) {
     switch (mac_kc) {
-    case kVK_Shift:
-    case kVK_RightShift:   return kCGEventFlagMaskShift;
-    case kVK_Control:
-    case kVK_RightControl: return kCGEventFlagMaskControl;
-    case kVK_Option:
-    case kVK_RightOption:  return kCGEventFlagMaskAlternate;
-    case kVK_Command:
-    case kVK_RightCommand: return kCGEventFlagMaskCommand;
-    default:               return 0;
+    case kVK_LeftArrow:
+    case kVK_RightArrow:
+    case kVK_UpArrow:
+    case kVK_DownArrow:
+    case kVK_Home:
+    case kVK_End:
+    case kVK_PageUp:
+    case kVK_PageDown:
+    case kVK_ForwardDelete:
+        return true;
+    default:
+        return false;
     }
 }
+
+struct ModState {
+    bool l_shift = false;
+    bool r_shift = false;
+    bool l_ctrl  = false;
+    bool r_ctrl  = false;
+    bool l_alt   = false;
+    bool r_alt   = false;
+    bool l_cmd   = false;
+    bool r_cmd   = false;
+
+    bool SetFromMacKey(int mac_kc, bool down) {
+        switch (mac_kc) {
+        case kVK_Shift:        l_shift = down; return true;
+        case kVK_RightShift:   r_shift = down; return true;
+        case kVK_Control:      l_ctrl  = down; return true;
+        case kVK_RightControl: r_ctrl  = down; return true;
+        case kVK_Option:       l_alt   = down; return true;
+        case kVK_RightOption:  r_alt   = down; return true;
+        case kVK_Command:      l_cmd   = down; return true;
+        case kVK_RightCommand: r_cmd   = down; return true;
+        default:               return false;
+        }
+    }
+
+    CGEventFlags Flags() const {
+        CGEventFlags f = kCGEventFlagMaskNonCoalesced;
+        if (l_shift || r_shift) {
+            f |= kCGEventFlagMaskShift;
+            if (l_shift) f |= NX_DEVICELSHIFTKEYMASK;
+            if (r_shift) f |= NX_DEVICERSHIFTKEYMASK;
+        }
+        if (l_ctrl || r_ctrl) {
+            f |= kCGEventFlagMaskControl;
+            if (l_ctrl) f |= NX_DEVICELCTLKEYMASK;
+            if (r_ctrl) f |= NX_DEVICERCTLKEYMASK;
+        }
+        if (l_alt || r_alt) {
+            f |= kCGEventFlagMaskAlternate;
+            if (l_alt) f |= NX_DEVICELALTKEYMASK;
+            if (r_alt) f |= NX_DEVICERALTKEYMASK;
+        }
+        if (l_cmd || r_cmd) {
+            f |= kCGEventFlagMaskCommand;
+            if (l_cmd) f |= NX_DEVICELCMDKEYMASK;
+            if (r_cmd) f |= NX_DEVICERCMDKEYMASK;
+        }
+        return f;
+    }
+
+    bool AnyHeld() const {
+        return l_shift || r_shift || l_ctrl || r_ctrl || l_alt || r_alt || l_cmd || r_cmd;
+    }
+};
 
 CGPoint NormalizedToMacPoint(uint16_t nx, uint16_t ny, const DisplayRect& target) {
     if (target.width > 0 && target.height > 0) {
@@ -124,11 +182,15 @@ struct MacInputState {
     uint8_t last_down_btn = 0;
     CGPoint last_down_pt = CGPointMake(0, 0);
     int64_t click_state = 1;
-    CGEventFlags mod_flags = 0;
+    ModState mods;
 
     CGEventSourceRef EnsureSource() {
         if (!source) {
-            source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+            // Use Private state so local physical macOS modifier keys never clobber our synthetic flags!
+            source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+            if (!source) {
+                source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+            }
         }
         return source;
     }
@@ -176,8 +238,8 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
             if (st.left_down || st.right_down || st.middle_down) {
                 CGEventSetIntegerValueField(e, kCGMouseEventClickState, st.click_state);
             }
-            if (st.mod_flags != 0) {
-                CGEventSetFlags(e, st.mod_flags);
+            if (st.mods.AnyHeld()) {
+                CGEventSetFlags(e, st.mods.Flags());
             }
             CGEventPost(kCGHIDEventTap, e);
             CFRelease(e);
@@ -234,8 +296,8 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
         if (e) {
             CGEventSetIntegerValueField(e, kCGMouseEventClickState, st.click_state);
             CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, btn_num);
-            if (st.mod_flags != 0) {
-                CGEventSetFlags(e, st.mod_flags);
+            if (st.mods.AnyHeld()) {
+                CGEventSetFlags(e, st.mods.Flags());
             }
             CGEventPost(kCGHIDEventTap, e);
             CFRelease(e);
@@ -268,8 +330,8 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
         if (e) {
             CGEventSetIntegerValueField(e, kCGMouseEventClickState, st.click_state);
             CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, btn_num);
-            if (st.mod_flags != 0) {
-                CGEventSetFlags(e, st.mod_flags);
+            if (st.mods.AnyHeld()) {
+                CGEventSetFlags(e, st.mods.Flags());
             }
             CGEventPost(kCGHIDEventTap, e);
             CFRelease(e);
@@ -284,8 +346,8 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
             if (st.has_last_pt) {
                 CGEventSetLocation(e, st.last_pt);
             }
-            if (st.mod_flags != 0) {
-                CGEventSetFlags(e, st.mod_flags);
+            if (st.mods.AnyHeld()) {
+                CGEventSetFlags(e, st.mods.Flags());
             }
             CGEventPost(kCGHIDEventTap, e);
             CFRelease(e);
@@ -298,21 +360,29 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
         if (mac_kc < 0) break;
         bool down = (ev.event_type == INPUT_KEY_DOWN);
 
-        CGEventFlags mod_bit = ModifierFlagForMacKey(mac_kc);
-        if (mod_bit != 0) {
-            if (down) st.mod_flags |= mod_bit;
-            else st.mod_flags &= ~mod_bit;
+        if (st.mods.SetFromMacKey(mac_kc, down)) {
+            CGEventFlags flags = st.mods.Flags();
+            Logf("MacInput", "ModKey vk=0x%02X mac_kc=%d down=%d flags=0x%llx",
+                 ev.vk_code, mac_kc, down ? 1 : 0, static_cast<unsigned long long>(flags));
             CGEventRef e = CGEventCreateKeyboardEvent(src, static_cast<CGKeyCode>(mac_kc), down);
             if (e) {
                 CGEventSetType(e, kCGEventFlagsChanged);
-                CGEventSetFlags(e, st.mod_flags);
+                CGEventSetFlags(e, flags);
                 CGEventPost(kCGHIDEventTap, e);
                 CFRelease(e);
             }
         } else {
+            CGEventFlags flags = st.mods.Flags();
+            if (IsMacArrowOrNavKey(mac_kc)) {
+                flags |= (kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn);
+            }
+            if (st.mods.AnyHeld()) {
+                Logf("MacInput", "ComboKey vk=0x%02X mac_kc=%d down=%d flags=0x%llx",
+                     ev.vk_code, mac_kc, down ? 1 : 0, static_cast<unsigned long long>(flags));
+            }
             CGEventRef e = CGEventCreateKeyboardEvent(src, static_cast<CGKeyCode>(mac_kc), down);
             if (e) {
-                CGEventSetFlags(e, st.mod_flags);
+                CGEventSetFlags(e, flags);
                 CGEventPost(kCGHIDEventTap, e);
                 CFRelease(e);
             }
@@ -364,24 +434,28 @@ void InputInjector::ReleaseAll() {
         }
         st.middle_down = false;
     }
-    if (st.mod_flags != 0) {
-        const struct { CGEventFlags mask; CGKeyCode kc; } kMods[] = {
-            {kCGEventFlagMaskShift,     kVK_Shift},
-            {kCGEventFlagMaskControl,   kVK_Control},
-            {kCGEventFlagMaskAlternate, kVK_Option},
-            {kCGEventFlagMaskCommand,   kVK_Command},
+    if (st.mods.AnyHeld()) {
+        const struct { bool* flag; CGKeyCode kc; } kMods[] = {
+            {&st.mods.l_shift, kVK_Shift},
+            {&st.mods.r_shift, kVK_RightShift},
+            {&st.mods.l_ctrl,  kVK_Control},
+            {&st.mods.r_ctrl,  kVK_RightControl},
+            {&st.mods.l_alt,   kVK_Option},
+            {&st.mods.r_alt,   kVK_RightOption},
+            {&st.mods.l_cmd,   kVK_Command},
+            {&st.mods.r_cmd,   kVK_RightCommand},
         };
         for (const auto& m : kMods) {
-            if (st.mod_flags & m.mask) {
+            if (*m.flag) {
+                *m.flag = false;
                 if (CGEventRef e = CGEventCreateKeyboardEvent(src, m.kc, false)) {
                     CGEventSetType(e, kCGEventFlagsChanged);
-                    CGEventSetFlags(e, 0);
+                    CGEventSetFlags(e, st.mods.Flags());
                     CGEventPost(kCGHIDEventTap, e);
                     CFRelease(e);
                 }
             }
         }
-        st.mod_flags = 0;
     }
 }
 

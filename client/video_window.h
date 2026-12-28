@@ -38,6 +38,7 @@ public:
 
     void SetDisplays(const QList<TabItem>& tabs, int active_index, bool show_plus, bool virtual_active);
     void SetActiveIndex(int active_index);
+    void SetMaxAvailableWidth(int max_w);
     QSize sizeHint() const override;
 
 signals:
@@ -60,6 +61,7 @@ private:
     QList<int> tab_widths_;
     int active_index_ = 0;
     int hover_hit_ = -1;
+    int max_avail_width_ = 960;
     bool show_plus_ = false;
     bool virtual_active_ = false;
 };

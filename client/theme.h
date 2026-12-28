@@ -522,14 +522,17 @@ QCheckBox {
 }
 
 /* ==================== Video Top Docked Bar + Latency Popover + Control Center ==================== */
+#VideoShell {
+    background-color: #0E121A;
+}
+
 #VideoChromeBar {
-    background-color: #E6EAF1;
+    background-color: #E5E9F0;
     border: none;
-    border-bottom: 1px solid #D1D8E4;
 }
 
 #FloatingHubBar {
-    background-color: #E6EAF1;
+    background-color: #E5E9F0;
     border: 1px solid #D1D8E4;
     border-top: none;
     border-bottom-left-radius: 12px;
@@ -538,7 +541,7 @@ QCheckBox {
 
 #LatencyPopover, #ControlCenterPanel {
     background-color: #FFFFFF;
-    border: 1px solid #D8E0EC;
+    border: 1px solid #DCE3EE;
     border-radius: 14px;
 }
 
@@ -564,27 +567,66 @@ QPushButton[class="TabScrBtn"]:checked {
 }
 
 QFrame#SignalTimerPill {
-    background-color: rgba(215, 222, 233, 195);
-    border-radius: 10px;
+    background-color: transparent;
+    border-radius: 7px;
 }
 
 QFrame#SignalTimerPill:hover {
-    background-color: #CED7E6;
+    background-color: #D7DDE8;
+}
+
+QFrame#SignalBadge {
+    background-color: #B8C0CC;
+    border-radius: 6px;
 }
 
 QPushButton[class="HubBtn"] {
     background-color: transparent;
-    color: #2E3646;
+    color: #1F2329;
     border: none;
-    border-radius: 9px;
-    padding: 5px 10px;
-    font-size: 12px;
-    font-weight: 600;
+    border-radius: 7px;
+    padding: 4px 10px;
+    font-size: 13px;
+    font-weight: 500;
 }
 
 QPushButton[class="HubBtn"]:hover {
-    background-color: #DFE7F3;
-    color: #1D63DB;
+    background-color: #D7DDE8;
+    color: #111827;
+}
+
+QPushButton[class="HubIconBtn"] {
+    background-color: transparent;
+    color: #374151;
+    border: none;
+    border-radius: 7px;
+    padding: 0px;
+}
+
+QPushButton[class="HubIconBtn"]:hover {
+    background-color: #D7DDE8;
+}
+
+QPushButton[class="VideoWinBtn"] {
+    background-color: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 0px;
+}
+
+QPushButton[class="VideoWinBtn"]:hover {
+    background-color: #D5DCE8;
+}
+
+QPushButton[class="VideoWinCloseBtn"] {
+    background-color: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 0px;
+}
+
+QPushButton[class="VideoWinCloseBtn"]:hover {
+    background-color: #E81123;
 }
 
 QPushButton[class="SegBtn"] {

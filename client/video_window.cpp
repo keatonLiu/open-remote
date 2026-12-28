@@ -6,12 +6,14 @@
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QFormLayout>
+#include <QGraphicsDropShadowEffect>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPixmap>
 #include <QResizeEvent>
 #include <QSizeGrip>
 #include <QSysInfo>
@@ -41,6 +43,13 @@ public:
     }
 
 protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.fillRect(rect(), QColor(0xE5, 0xE9, 0xF0));
+        // Subtle 1px bottom hairline; active white ScreenTab paints flush over it seamlessly!
+        p.setPen(QColor(0xD2, 0xD8, 0xE2));
+        p.drawLine(0, height() - 1, width(), height() - 1);
+    }
     void mousePressEvent(QMouseEvent* e) override {
         if (e->button() == Qt::LeftButton && window()) {
             dragging_ = true;
@@ -84,14 +93,21 @@ private:
 namespace {
 
 #ifdef _WIN32
-// Low-level Windows keyboard hook (matching UU Remote's SetWindowsHookExW(WH_KEYBOARD_LL)):
-// Intercepts Win key & all Win+* shortcuts (Win+A/C/V/Q/W/Space/Tab/E/D...) while VideoWindow has focus
-// so local Windows Explorer never steals Win+A and macOS receives exact Command+A!
+// Low-level Windows keyboard hook:
+// Intercepts Win/Win+*, Ctrl/Ctrl+* (bypassing Windows IME & Qt focus/Tab stealing!),
+// Tab/Shift+Tab, and fullscreen Alt+Tab while VideoWindow is active so macOS/Windows hosts
+// receive exact hardware virtual keys (Win -> macOS Command, Ctrl -> macOS Control)!
 HHOOK g_win_kb_hook = nullptr;
 VideoWindow* g_active_video_win = nullptr;
 VideoCanvasWidget* g_active_canvas = nullptr;
 bool g_win_left_held = false;
 bool g_win_right_held = false;
+bool g_ctrl_left_held = false;
+bool g_ctrl_right_held = false;
+bool g_alt_left_held = false;
+bool g_alt_right_held = false;
+bool g_shift_left_held = false;
+bool g_shift_right_held = false;
 
 uint32_t MapWinKeyIfSwapped(uint32_t vk, bool swap_ctrl_win) {
     if (!swap_ctrl_win) return vk;
@@ -112,7 +128,13 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
             if (is_down || is_up) {
                 uint32_t vk = kbd->vkCode;
                 bool ext = (kbd->flags & LLKHF_EXTENDED) != 0;
-                bool alt_down = (kbd->flags & LLKHF_ALTDOWN) != 0;
+                bool alt_down = (kbd->flags & LLKHF_ALTDOWN) != 0 || g_alt_left_held || g_alt_right_held;
+
+                // Track passive Shift/Alt state accurately
+                if (vk == VK_LSHIFT) g_shift_left_held = is_down;
+                else if (vk == VK_RSHIFT) g_shift_right_held = is_down;
+                else if (vk == VK_LMENU) g_alt_left_held = is_down;
+                else if (vk == VK_RMENU) g_alt_right_held = is_down;
 
                 if (vk == VK_LWIN) {
                     g_win_left_held = is_down;
@@ -124,9 +146,28 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                     g_active_canvas->SendHookedKey(vk, kbd->scanCode, ext, is_down);
                     return 1;
                 }
-                // Intercept ANY key pressed/released while Win is held (Win+A, Win+C, Win+V, Win+Space, Win+Tab...)
-                // Never attempt to block Win+L (kernel lock)
+                if (vk == VK_LCONTROL) {
+                    g_ctrl_left_held = is_down;
+                    g_active_canvas->SendHookedKey(vk, kbd->scanCode, ext, is_down);
+                    return 1; // Bypass Windows IME & Qt focus!
+                }
+                if (vk == VK_RCONTROL) {
+                    g_ctrl_right_held = is_down;
+                    g_active_canvas->SendHookedKey(vk, kbd->scanCode, ext, is_down);
+                    return 1;
+                }
+                // Intercept ANY key pressed/released while Win is held (except Win+L kernel lock)
                 if ((g_win_left_held || g_win_right_held) && vk != 'L') {
+                    g_active_canvas->SendHookedKey(vk, kbd->scanCode, ext, is_down);
+                    return 1;
+                }
+                // Intercept ANY key pressed/released while Ctrl is held (except Ctrl+Alt+Delete)
+                if ((g_ctrl_left_held || g_ctrl_right_held) && !(alt_down && vk == VK_DELETE)) {
+                    g_active_canvas->SendHookedKey(vk, kbd->scanCode, ext, is_down);
+                    return 1;
+                }
+                // Prevent Qt from stealing bare Tab / Shift+Tab for widget focus navigation
+                if (vk == VK_TAB && !alt_down) {
                     g_active_canvas->SendHookedKey(vk, kbd->scanCode, ext, is_down);
                     return 1;
                 }
@@ -145,8 +186,10 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 void InstallWinKeyboardHook(VideoWindow* win, VideoCanvasWidget* canvas) {
     g_active_video_win = win;
     g_active_canvas = canvas;
-    g_win_left_held = false;
-    g_win_right_held = false;
+    g_win_left_held = g_win_right_held = false;
+    g_ctrl_left_held = g_ctrl_right_held = false;
+    g_alt_left_held = g_alt_right_held = false;
+    g_shift_left_held = g_shift_right_held = false;
     if (!g_win_kb_hook) {
         g_win_kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
     }
@@ -156,8 +199,10 @@ void UninstallWinKeyboardHook(VideoWindow* win) {
     if (g_active_video_win == win) {
         g_active_video_win = nullptr;
         g_active_canvas = nullptr;
-        g_win_left_held = false;
-        g_win_right_held = false;
+        g_win_left_held = g_win_right_held = false;
+        g_ctrl_left_held = g_ctrl_right_held = false;
+        g_alt_left_held = g_alt_right_held = false;
+        g_shift_left_held = g_shift_right_held = false;
     }
     if (!g_active_video_win && g_win_kb_hook) {
         UnhookWindowsHookEx(g_win_kb_hook);
@@ -248,6 +293,125 @@ QFrame* MakeDivider(QWidget* parent) {
     return line;
 }
 
+void ApplyPopoverShadow(QWidget* w) {
+    auto* shadow = new QGraphicsDropShadowEffect(w);
+    shadow->setBlurRadius(26);
+    shadow->setOffset(0, 6);
+    shadow->setColor(QColor(15, 23, 42, 48));
+    w->setGraphicsEffect(shadow);
+}
+
+enum class TopIconKind {
+    ControlSliders,
+    Fullscreen,
+    WinMin,
+    WinMax,
+    WinRestore,
+    WinClose,
+};
+
+QIcon MakeTopBarIcon(TopIconKind kind, const QColor& color, int sz = 16) {
+    const int dpr = 2;
+    QPixmap pm(sz * dpr, sz * dpr);
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    QPen pen(color, 1.45, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    p.setPen(pen);
+    p.setBrush(Qt::NoBrush);
+
+    switch (kind) {
+    case TopIconKind::ControlSliders: {
+        // Crisp 2-capsule toggle console icon matching top toolbar "控制"
+        p.drawRoundedRect(QRectF(1.5, 2.0, 13.0, 5.2), 2.6, 2.6);
+        p.setBrush(color);
+        p.setPen(Qt::NoPen);
+        p.drawEllipse(QPointF(5.0, 4.6), 1.5, 1.5);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(QRectF(1.5, 9.0, 13.0, 5.2), 2.6, 2.6);
+        p.setBrush(color);
+        p.setPen(Qt::NoPen);
+        p.drawEllipse(QPointF(11.0, 11.6), 1.5, 1.5);
+        break;
+    }
+    case TopIconKind::Fullscreen: {
+        const qreal m = 2.5, e = sz - 2.5, l = 3.8;
+        p.drawLine(QPointF(m, m + l), QPointF(m, m)); p.drawLine(QPointF(m, m), QPointF(m + l, m));
+        p.drawLine(QPointF(e - l, m), QPointF(e, m)); p.drawLine(QPointF(e, m), QPointF(e, m + l));
+        p.drawLine(QPointF(m, e - l), QPointF(m, e)); p.drawLine(QPointF(m, e), QPointF(m + l, e));
+        p.drawLine(QPointF(e - l, e), QPointF(e, e)); p.drawLine(QPointF(e, e), QPointF(e, e - l));
+        break;
+    }
+    case TopIconKind::WinMin: {
+        const qreal y = sz * 0.52;
+        p.drawLine(QPointF(3.0, y), QPointF(sz - 3.0, y));
+        break;
+    }
+    case TopIconKind::WinMax: {
+        p.drawRoundedRect(QRectF(3.0, 3.0, sz - 6.0, sz - 6.0), 1.5, 1.5);
+        break;
+    }
+    case TopIconKind::WinRestore: {
+        p.drawRoundedRect(QRectF(2.5, 4.5, sz - 7.5, sz - 7.5), 1.3, 1.3);
+        QPainterPath back;
+        back.moveTo(4.8, 4.5);
+        back.lineTo(4.8, 2.5);
+        back.lineTo(sz - 2.5, 2.5);
+        back.lineTo(sz - 2.5, sz - 5.2);
+        back.lineTo(sz - 5.0, sz - 5.2);
+        p.drawPath(back);
+        break;
+    }
+    case TopIconKind::WinClose: {
+        const qreal m = 3.2;
+        p.drawLine(QPointF(m, m), QPointF(sz - m, sz - m));
+        p.drawLine(QPointF(sz - m, m), QPointF(m, sz - m));
+        break;
+    }
+    }
+    return QIcon(pm);
+}
+
+// Window close button whose vector X turns crisp white when hovered over #E81123 red
+class HoverIconCloseBtn : public QPushButton {
+public:
+    explicit HoverIconCloseBtn(QWidget* parent = nullptr)
+        : QPushButton(parent),
+          normal_icon_(MakeTopBarIcon(TopIconKind::WinClose, QColor(0x3A, 0x43, 0x52), 14)),
+          hover_icon_(MakeTopBarIcon(TopIconKind::WinClose, QColor(0xFF, 0xFF, 0xFF), 14)) {
+        setProperty("class", "VideoWinCloseBtn");
+        setFocusPolicy(Qt::NoFocus);
+        setFixedSize(44, 38);
+        setIcon(normal_icon_);
+        setIconSize(QSize(14, 14));
+    }
+
+protected:
+    void enterEvent(QEnterEvent* e) override {
+        setIcon(hover_icon_);
+        QPushButton::enterEvent(e);
+    }
+    void leaveEvent(QEvent* e) override {
+        setIcon(normal_icon_);
+        QPushButton::leaveEvent(e);
+    }
+
+private:
+    QIcon normal_icon_;
+    QIcon hover_icon_;
+};
+
+QString FormatParenthesisModel(const ScreenTabBarWidget::TabItem& t) {
+    QString m = t.model_name.trimmed();
+    if (!m.isEmpty()) return m;
+    if (t.is_primary) return QStringLiteral("主屏");
+    if (t.width > 0 && t.height > 0) return QStringLiteral("%1×%2").arg(t.width).arg(t.height);
+    return QString();
+}
+
 } // namespace
 
 // ======================= ScreenTabBarWidget =======================
@@ -255,7 +419,8 @@ QFrame* MakeDivider(QWidget* parent) {
 ScreenTabBarWidget::ScreenTabBarWidget(QWidget* parent) : QWidget(parent) {
     setMouseTracking(true);
     setCursor(Qt::PointingHandCursor);
-    setFixedHeight(34);
+    setFocusPolicy(Qt::NoFocus);
+    setFixedHeight(38);
     setStyleSheet("background:transparent;");
 
     TabItem def{};
@@ -289,34 +454,62 @@ void ScreenTabBarWidget::SetActiveIndex(int active_index) {
     update();
 }
 
+void ScreenTabBarWidget::SetMaxAvailableWidth(int max_w) {
+    int clamped = std::max(140, max_w);
+    if (clamped == max_avail_width_) return;
+    max_avail_width_ = clamped;
+    RecomputeLayout();
+    updateGeometry();
+    update();
+}
+
 void ScreenTabBarWidget::RecomputeLayout() {
     tab_widths_.clear();
-    QFont f = font();
-    f.setPointSize(9);
-    f.setWeight(QFont::DemiBold);
-    QFontMetrics fm(f);
+    QFont titleFont = font();
+    titleFont.setPixelSize(12);
+    titleFont.setWeight(QFont::DemiBold);
+    QFontMetrics titleFm(titleFont);
 
+    QFont modelFont = font();
+    modelFont.setPixelSize(11);
+    modelFont.setWeight(QFont::Normal);
+    QFontMetrics modelFm(modelFont);
+
+    int total_desired = 0;
     for (int i = 0; i < tabs_.size(); ++i) {
         const auto& t = tabs_[i];
-        QString label = t.model_name.isEmpty()
-            ? (t.is_primary ? QStringLiteral("%1 主屏").arg(i + 1) : QStringLiteral("%1 屏幕").arg(i + 1))
-            : QStringLiteral("%1 %2").arg(i + 1).arg(t.model_name);
-        int text_w = std::min(118, fm.horizontalAdvance(label));
-        int w = std::clamp(14 + 18 + 6 + text_w + 14, 72, 166);
+        QString titlePart = QStringLiteral("显示屏%1").arg(i + 1);
+        QString modelRaw = FormatParenthesisModel(t);
+        int text_w = titleFm.horizontalAdvance(titlePart);
+        if (!modelRaw.isEmpty()) {
+            text_w += std::min(110, modelFm.horizontalAdvance(QStringLiteral(" (%1)").arg(modelRaw)));
+        }
+        // Left pad(14) + icon(16) + gap(7) + text + right pad(14)
+        int w = std::clamp(14 + 16 + 7 + text_w + 14, 108, 214);
         tab_widths_.append(w);
+        total_desired += w;
+    }
+
+    int chrome_extra = 14 + (show_plus_ ? 34 : 0);
+    int budget = std::max(120, max_avail_width_ - chrome_extra);
+    if (total_desired > budget && !tab_widths_.isEmpty()) {
+        double scale = static_cast<double>(budget) / static_cast<double>(total_desired);
+        for (int i = 0; i < tab_widths_.size(); ++i) {
+            tab_widths_[i] = std::max(54, static_cast<int>(std::floor(tab_widths_[i] * scale)));
+        }
     }
     setFixedWidth(sizeHint().width());
 }
 
 QSize ScreenTabBarWidget::sizeHint() const {
-    int total = 10; // left + right flare margin
+    int total = 14; // left + right concave flare margin
     for (int w : tab_widths_) total += w;
     if (show_plus_) total += 34;
-    return QSize(std::max(80, total), 34);
+    return QSize(std::max(84, total), 38);
 }
 
 QRect ScreenTabBarWidget::TabRectAt(int idx) const {
-    int x = 5;
+    int x = 7;
     for (int i = 0; i < idx && i < tab_widths_.size(); ++i) {
         x += tab_widths_[i];
     }
@@ -326,9 +519,9 @@ QRect ScreenTabBarWidget::TabRectAt(int idx) const {
 
 QRect ScreenTabBarWidget::PlusRect() const {
     if (!show_plus_) return QRect();
-    int x = 5;
+    int x = 7;
     for (int w : tab_widths_) x += w;
-    return QRect(x + 2, 4, 28, height() - 8);
+    return QRect(x + 4, 6, 28, height() - 12);
 }
 
 int ScreenTabBarWidget::HitTest(const QPoint& pos) const {
@@ -345,12 +538,14 @@ void ScreenTabBarWidget::mouseMoveEvent(QMouseEvent* event) {
         hover_hit_ = hit;
         if (hit >= 0 && hit < tabs_.size()) {
             const auto& t = tabs_[hit];
-            QString name = t.model_name.isEmpty() ? QStringLiteral("显示器") : t.model_name;
+            QString name = FormatParenthesisModel(t);
+            if (name.isEmpty()) name = QStringLiteral("显示器");
             QString tip = (t.width > 0 && t.height > 0)
-                ? QStringLiteral("屏幕 %1%2 · %3 · %4×%5 @ (%6, %7)")
-                      .arg(hit + 1).arg(t.is_primary ? QStringLiteral(" (主屏)") : QString())
-                      .arg(name).arg(t.width).arg(t.height).arg(t.left).arg(t.top)
-                : QStringLiteral("屏幕 %1 · %2").arg(hit + 1).arg(name);
+                ? QStringLiteral("显示屏 %1 (%2)%3 · %4×%5 @ (%6, %7)")
+                      .arg(hit + 1).arg(name)
+                      .arg(t.is_primary ? QStringLiteral(" · 主屏") : QString())
+                      .arg(t.width).arg(t.height).arg(t.left).arg(t.top)
+                : QStringLiteral("显示屏 %1 (%2)").arg(hit + 1).arg(name);
             setToolTip(tip);
         } else if (hit == -2) {
             setToolTip(virtual_active_
@@ -391,25 +586,31 @@ void ScreenTabBarWidget::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing, true);
 
     const int h = height();
+    const qreal topY = 5.0;
+    const qreal botY = static_cast<qreal>(h);
     const qreal topR = 9.0;
-    const qreal flareR = 8.0;
+    const qreal flareR = 9.0;
 
     // 1. Hairline vertical dividers between inactive adjacent tabs (Chrome / screenshot style)
-    p.setPen(QPen(QColor(200, 208, 220), 1.0));
+    p.setPen(QPen(QColor(0xC5, 0xCD, 0xD9), 1.0));
     for (int i = 0; i < tabs_.size() - 1; ++i) {
         if (i == active_index_ || (i + 1) == active_index_) continue;
         if (i == hover_hit_ || (i + 1) == hover_hit_) continue;
         QRect r = TabRectAt(i);
-        p.drawLine(r.right(), 9, r.right(), h - 9);
+        p.drawLine(r.right(), 12, r.right(), h - 12);
     }
     if (show_plus_ && !tabs_.isEmpty() && active_index_ != tabs_.size() - 1 && hover_hit_ != tabs_.size() - 1) {
         QRect lastR = TabRectAt(tabs_.size() - 1);
-        p.drawLine(lastR.right(), 9, lastR.right(), h - 9);
+        p.drawLine(lastR.right() + 1, 12, lastR.right() + 1, h - 12);
     }
 
     // 2. Draw each screen tab
-    QFont tf = font();
-    tf.setPointSize(9);
+    QFont titleFont = font();
+    titleFont.setPixelSize(12);
+    QFont modelFont = font();
+    modelFont.setPixelSize(11);
+    modelFont.setWeight(QFont::Normal);
+
     for (int i = 0; i < tabs_.size(); ++i) {
         const auto& t = tabs_[i];
         QRect r = TabRectAt(i);
@@ -417,74 +618,126 @@ void ScreenTabBarWidget::paintEvent(QPaintEvent*) {
         bool hovered = (i == hover_hit_);
 
         if (active) {
-            // Chrome-style white browser tab with rounded top corners & concave bottom flares
-            qreal x1 = r.left() + 2.0;
-            qreal x2 = r.right() - 2.0;
-            qreal y1 = 2.0;
-            qreal y2 = static_cast<qreal>(h);
+            // Pure white Chrome-style active tab with rounded top corners & smooth concave bottom flares
+            // reaching all the way to y = height() so it seamlessly merges over the bar hairline!
+            qreal x1 = r.left() + 1.0;
+            qreal x2 = r.right() - 1.0;
 
             QPainterPath path;
-            path.moveTo(x1 - flareR, y2);
-            path.quadTo(x1, y2, x1, y2 - flareR);
-            path.lineTo(x1, y1 + topR);
-            path.quadTo(x1, y1, x1 + topR, y1);
-            path.lineTo(x2 - topR, y1);
-            path.quadTo(x2, y1, x2, y1 + topR);
-            path.lineTo(x2, y2 - flareR);
-            path.quadTo(x2, y2, x2 + flareR, y2);
+            path.moveTo(x1 - flareR, botY);
+            path.quadTo(x1, botY, x1, botY - flareR);
+            path.lineTo(x1, topY + topR);
+            path.quadTo(x1, topY, x1 + topR, topY);
+            path.lineTo(x2 - topR, topY);
+            path.quadTo(x2, topY, x2, topY + topR);
+            path.lineTo(x2, botY - flareR);
+            path.quadTo(x2, botY, x2 + flareR, botY);
             path.closeSubpath();
 
             p.setPen(Qt::NoPen);
             p.setBrush(QColor(255, 255, 255));
             p.drawPath(path);
+
+            // Crisp ultra-subtle top/side outline on the white tab
+            QPainterPath edge;
+            edge.moveTo(x1 - flareR + 0.5, botY - 0.5);
+            edge.quadTo(x1, botY - 0.5, x1, botY - flareR);
+            edge.lineTo(x1, topY + topR);
+            edge.quadTo(x1, topY + 0.5, x1 + topR, topY + 0.5);
+            edge.lineTo(x2 - topR, topY + 0.5);
+            edge.quadTo(x2, topY + 0.5, x2, topY + topR);
+            edge.lineTo(x2, botY - flareR);
+            edge.quadTo(x2, botY - 0.5, x2 + flareR - 0.5, botY - 0.5);
+            p.setPen(QPen(QColor(208, 215, 226, 175), 0.9));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(edge);
         } else if (hovered) {
             p.setPen(Qt::NoPen);
-            p.setBrush(QColor(255, 255, 255, 130));
-            p.drawRoundedRect(r.adjusted(3, 4, -3, -4), 7.0, 7.0);
+            p.setBrush(QColor(255, 255, 255, 145));
+            p.drawRoundedRect(r.adjusted(4, 6, -4, -6), 7.0, 7.0);
         }
 
-        // Crisp vector monitor icon (portrait shape for vertical displays, landscape for horizontal!)
-        QColor fg = active ? QColor(24, 29, 38) : QColor(78, 89, 105);
-        bool portrait = (t.height > t.width && t.width > 0);
-        qreal iconW = portrait ? 11.0 : 16.0;
-        qreal iconH = portrait ? 15.0 : 12.0;
-        qreal ix = r.left() + 12.0 + (16.0 - iconW) * 0.5;
-        qreal iy = (h - iconH) * 0.5 - (portrait ? 0.0 : 0.5);
+        // Content center Y (visually centered inside active tab y=5..38 -> center ~21.5)
+        const qreal cy = active ? (topY + (botY - topY) * 0.5) : (h * 0.5);
+        const QColor fg = active ? QColor(0x1D, 0x23, 0x2E) : QColor(0x45, 0x4F, 0x5E);
+        const QColor muted = active ? QColor(0x6B, 0x74, 0x85) : QColor(0x78, 0x82, 0x94);
 
-        p.setPen(QPen(fg, 1.55, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        // Crisp monitor outline icon with integrated bottom bezel bar (matches reference screenshot!)
+        const bool portrait = (t.height > t.width && t.width > 0);
+        const qreal iconW = portrait ? 11.0 : 16.0;
+        const qreal iconH = portrait ? 15.0 : 12.0;
+        const bool compactIconOnly = (r.width() < 70);
+        const qreal ix = compactIconOnly
+            ? (r.left() + (r.width() - iconW) * 0.5)
+            : (r.left() + 13.0 + (16.0 - iconW) * 0.5);
+        const qreal iy = cy - iconH * 0.5;
+
+        p.setPen(QPen(fg, 1.45, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.setBrush(Qt::NoBrush);
-        p.drawRoundedRect(QRectF(ix, iy, iconW, iconH), 2.2, 2.2);
-        // Subtle bottom chin/stand line matching screenshot icon
-        p.drawLine(QPointF(ix + iconW * 0.28, iy + iconH + 2.2),
-                   QPointF(ix + iconW * 0.72, iy + iconH + 2.2));
+        p.drawRoundedRect(QRectF(ix, iy, iconW, iconH), 2.1, 2.1);
+        // Integrated thick bottom bezel strip inside the monitor frame
+        p.setPen(Qt::NoPen);
+        p.setBrush(fg);
+        p.drawRoundedRect(QRectF(ix + 1.0, iy + iconH - 2.4, iconW - 2.0, 2.0), 0.7, 0.7);
 
-        // Display index number + model name (elided cleanly)
-        tf.setWeight(active ? QFont::DemiBold : QFont::Medium);
-        p.setFont(tf);
+        if (compactIconOnly) continue;
+
+        // Two-tone label: "显示屏1" (primary dark) + " (Built-in Retina)" (softer muted gray in parentheses!)
+        const int textLeft = r.left() + 35;
+        const int textAvail = r.right() - 12 - textLeft;
+        if (textAvail <= 12) continue;
+
+        titleFont.setWeight(active ? QFont::DemiBold : QFont::Medium);
+        QFontMetrics titleFm(titleFont);
+        QFontMetrics modelFm(modelFont);
+
+        QString titlePart = (textAvail < 50)
+            ? QString::number(i + 1)
+            : QStringLiteral("显示屏%1").arg(i + 1);
+        int titleW = titleFm.horizontalAdvance(titlePart);
+        const int textTop = static_cast<int>(std::round(cy - 11.0));
+        const int textH = 22;
+
+        p.setFont(titleFont);
         p.setPen(fg);
-        QFontMetrics fm(tf);
-        QString raw = t.model_name.isEmpty()
-            ? (t.is_primary ? QStringLiteral("%1 主屏").arg(i + 1) : QStringLiteral("%1 屏幕").arg(i + 1))
-            : QStringLiteral("%1 %2").arg(i + 1).arg(t.model_name);
-        QRect textRect(r.left() + 33, 2, r.width() - 43, h - 2);
-        QString elided = fm.elidedText(raw, Qt::ElideRight, textRect.width());
-        p.drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft, elided);
+        if (titleW >= textAvail) {
+            QString elidedTitle = titleFm.elidedText(titlePart, Qt::ElideRight, textAvail);
+            p.drawText(QRect(textLeft, textTop, textAvail, textH), Qt::AlignVCenter | Qt::AlignLeft, elidedTitle);
+            continue;
+        }
+        p.drawText(QRect(textLeft, textTop, titleW + 2, textH), Qt::AlignVCenter | Qt::AlignLeft, titlePart);
+
+        QString modelRaw = FormatParenthesisModel(t);
+        int remW = textAvail - titleW;
+        if (!modelRaw.isEmpty() && remW >= 26) {
+            // Preserve closing parenthesis cleanly when eliding long model names: " (Built-in R…)"
+            int parensOverhead = modelFm.horizontalAdvance(QStringLiteral(" ()"));
+            int innerBudget = remW - parensOverhead;
+            if (innerBudget >= 10) {
+                QString elidedInner = modelFm.elidedText(modelRaw, Qt::ElideRight, innerBudget);
+                QString parenText = QStringLiteral(" (%1)").arg(elidedInner);
+                p.setFont(modelFont);
+                p.setPen(muted);
+                p.drawText(QRect(textLeft + titleW, textTop, remW, textH),
+                           Qt::AlignVCenter | Qt::AlignLeft, parenText);
+            }
+        }
     }
 
-    // 3. Draw "+" (or "−") virtual screen button matching screenshot
+    // 3. Draw "+" (or "−") virtual screen button
     if (show_plus_) {
         QRect pr = PlusRect();
         if (hover_hit_ == -2) {
             p.setPen(Qt::NoPen);
-            p.setBrush(QColor(255, 255, 255, 165));
-            p.drawRoundedRect(pr, 7.0, 7.0);
+            p.setBrush(QColor(215, 222, 234, 210));
+            p.drawRoundedRect(pr, 6.0, 6.0);
         }
-        QColor pc = (hover_hit_ == -2) ? QColor(29, 99, 219) : QColor(65, 75, 92);
-        p.setPen(QPen(pc, 1.7, Qt::SolidLine, Qt::RoundCap));
+        QColor pc = (hover_hit_ == -2) ? QColor(0x1D, 0x63, 0xDB) : QColor(0x3D, 0x46, 0x55);
+        p.setPen(QPen(pc, 1.65, Qt::SolidLine, Qt::RoundCap));
         QPointF c = pr.center();
-        p.drawLine(QPointF(c.x() - 5.0, c.y()), QPointF(c.x() + 5.0, c.y()));
+        p.drawLine(QPointF(c.x() - 4.8, c.y()), QPointF(c.x() + 4.8, c.y()));
         if (!virtual_active_) {
-            p.drawLine(QPointF(c.x(), c.y() - 5.0), QPointF(c.x(), c.y() + 5.0));
+            p.drawLine(QPointF(c.x(), c.y() - 4.8), QPointF(c.x(), c.y() + 4.8));
         }
     }
 }
@@ -508,7 +761,7 @@ void SignalBarsWidget::SetRttMs(double rtt_ms, bool connected) {
         active_color_ = QColor(156, 163, 175);
     } else if (rtt_ms < 30.0) {
         bars_ = 4;
-        active_color_ = QColor(16, 185, 129); // Emerald green
+        active_color_ = QColor(0, 181, 120); // Crisp emerald green matching toolbar badge
     } else if (rtt_ms < 70.0) {
         bars_ = 3;
         active_color_ = QColor(34, 197, 94);
@@ -728,6 +981,30 @@ void VideoCanvasWidget::ReleaseGrabbedModifiers() {
         g_win_right_held = false;
         SendHookedKey(VK_RWIN, 0, true, false);
     }
+    if (g_ctrl_left_held) {
+        g_ctrl_left_held = false;
+        SendHookedKey(VK_LCONTROL, 0, false, false);
+    }
+    if (g_ctrl_right_held) {
+        g_ctrl_right_held = false;
+        SendHookedKey(VK_RCONTROL, 0, true, false);
+    }
+    if (g_alt_left_held) {
+        g_alt_left_held = false;
+        SendHookedKey(VK_LMENU, 0, false, false);
+    }
+    if (g_alt_right_held) {
+        g_alt_right_held = false;
+        SendHookedKey(VK_RMENU, 0, true, false);
+    }
+    if (g_shift_left_held) {
+        g_shift_left_held = false;
+        SendHookedKey(VK_LSHIFT, 0, false, false);
+    }
+    if (g_shift_right_held) {
+        g_shift_right_held = false;
+        SendHookedKey(VK_RSHIFT, 0, false, false);
+    }
 #endif
 }
 
@@ -737,6 +1014,7 @@ void VideoCanvasWidget::keyPressEvent(QKeyEvent* event) {
     ev.event_type = INPUT_KEY_DOWN;
     ev.vk_code = QtKeyToWinVk(event, mac_key_map_);
 #ifdef _WIN32
+    if (ev.vk_code == 0xE5) return; // Ignore Windows IME VK_PROCESSKEY
     ev.scan_code = event->nativeScanCode();
 #endif
     if (ev.vk_code != 0) {
@@ -750,6 +1028,7 @@ void VideoCanvasWidget::keyReleaseEvent(QKeyEvent* event) {
     ev.event_type = INPUT_KEY_UP;
     ev.vk_code = QtKeyToWinVk(event, mac_key_map_);
 #ifdef _WIN32
+    if (ev.vk_code == 0xE5) return;
     ev.scan_code = event->nativeScanCode();
 #endif
     if (ev.vk_code != 0) {
@@ -788,8 +1067,10 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
     resize(1360, 840);
     session_clock_.start();
 
+    // IMPORTANT: Use scoped objectName #VideoShell (NEVER selector-less setStyleSheet!)
+    // so the dark canvas backdrop NEVER cascades into the light top bar or white popovers!
     auto* shell = new QWidget(this);
-    shell->setStyleSheet("background-color:#0E121A;");
+    shell->setObjectName("VideoShell");
     auto* shell_lay = new QVBoxLayout(shell);
     shell_lay->setContentsMargins(0, 0, 0, 0);
     shell_lay->setSpacing(0);
@@ -886,11 +1167,12 @@ VideoWindow::~VideoWindow() {
 void VideoWindow::BuildFloatingTopBar() {
     hub_bar_ = new VideoChromeTopBar(this);
     auto* hb = new QHBoxLayout(hub_bar_);
-    // Flush bottom (0px) so Chrome-style active tab flares seamlessly into the bottom edge!
-    hb->setContentsMargins(8, 4, 0, 0);
-    hb->setSpacing(6);
+    // Flush top & bottom (0px) so active white Chrome tab merges cleanly into the bottom edge
+    // and right-side window buttons fill the full 38px bar height!
+    hb->setContentsMargins(6, 0, 0, 0);
+    hb->setSpacing(0);
 
-    // Chrome-style browser screen tab bar (monitor icon + index + hardware model name + "+" button)
+    // Chrome-style browser screen tab bar: monitor icon + "显示屏1 (型号)" + "+" button
     screen_tab_bar_ = new ScreenTabBarWidget(hub_bar_);
     connect(screen_tab_bar_, &ScreenTabBarWidget::tabSelected, this, [this](uint8_t idx, uint32_t did) {
         pending_switch_idx_ = static_cast<int>(idx);
@@ -905,82 +1187,111 @@ void VideoWindow::BuildFloatingTopBar() {
         }
         Logf("UI", "User clicked browser display tab %u (idx=%u id=%u)", idx + 1, idx, did);
         viewer_.SwitchDisplay(idx, did);
+        if (canvas_) canvas_->setFocus();
     });
     connect(screen_tab_bar_, &ScreenTabBarWidget::virtualDisplayToggled, this, [this](bool want) {
         viewer_.SetVirtualDisplay(want, 1920, 1080);
+        if (canvas_) canvas_->setFocus();
     });
     hb->addWidget(screen_tab_bar_, 0, Qt::AlignBottom);
 
     // Flexible empty Chrome-tab-strip drag area
     hb->addStretch(1);
 
-    // Right-side controls wrapper (signal capsule + 控制 + fullscreen + native ─ □ ✕)
+    // Right-side controls wrapper (signal badge + timer + 控制 + fullscreen + crisp vector window controls)
     auto* right_wrap = new QWidget(hub_bar_);
     right_wrap->setStyleSheet("background:transparent;");
+    right_wrap->setFixedHeight(38);
     auto* rb = new QHBoxLayout(right_wrap);
-    rb->setContentsMargins(0, 0, 0, 4);
+    rb->setContentsMargins(6, 0, 0, 0);
     rb->setSpacing(4);
 
-    // Signal strength + live session duration capsule (click anywhere on bars or time to toggle Latency Popover!)
+    // Signal strength badge + live session duration (matches screenshot: rounded gray signal badge + 00:09:23)
     sig_pill_ = new QFrame(right_wrap);
     sig_pill_->setObjectName("SignalTimerPill");
+    sig_pill_->setFixedHeight(28);
     auto* sig_lay = new QHBoxLayout(sig_pill_);
-    sig_lay->setContentsMargins(8, 3, 8, 3);
-    sig_lay->setSpacing(6);
-    top_signal_bars_ = new SignalBarsWidget(sig_pill_);
+    sig_lay->setContentsMargins(3, 3, 8, 3);
+    sig_lay->setSpacing(7);
+
+    auto* sig_badge = new QFrame(sig_pill_);
+    sig_badge->setObjectName("SignalBadge");
+    sig_badge->setFixedSize(26, 22);
+    auto* badge_lay = new QHBoxLayout(sig_badge);
+    badge_lay->setContentsMargins(4, 3, 4, 3);
+    top_signal_bars_ = new SignalBarsWidget(sig_badge);
     connect(top_signal_bars_, &SignalBarsWidget::clicked, this, &VideoWindow::onToggleLatencyPopover);
-    sig_lay->addWidget(top_signal_bars_);
+    badge_lay->addWidget(top_signal_bars_, 0, Qt::AlignCenter);
+    sig_lay->addWidget(sig_badge);
+
     signal_capsule_btn_ = new QPushButton(QStringLiteral("00:00:00"), sig_pill_);
-    signal_capsule_btn_->setStyleSheet("background:transparent; color:#334155; border:none; padding:0px; font-family:Consolas,'SF Mono',monospace; font-size:12px; font-weight:600;");
+    signal_capsule_btn_->setFocusPolicy(Qt::NoFocus);
+    signal_capsule_btn_->setStyleSheet(
+        "QPushButton { background:transparent; color:#5B6472; border:none; padding:0px; "
+        "font-family:'Segoe UI','Microsoft YaHei UI','PingFang SC',sans-serif; font-size:12px; font-weight:500; }");
     signal_capsule_btn_->setCursor(Qt::PointingHandCursor);
     signal_capsule_btn_->setToolTip(QStringLiteral("点击查看网络延时与编解码详情"));
     connect(signal_capsule_btn_, &QPushButton::clicked, this, &VideoWindow::onToggleLatencyPopover);
     sig_lay->addWidget(signal_capsule_btn_);
-    rb->addWidget(sig_pill_);
+    rb->addWidget(sig_pill_, 0, Qt::AlignVCenter);
 
-    // Control Center trigger button (matching screenshot "控制")
-    hub_cc_btn_ = new QPushButton(QStringLiteral("⚙ 控制"), right_wrap);
+    // Control Center trigger button with crisp 2-capsule vector icon (matches screenshot "控制")
+    hub_cc_btn_ = new QPushButton(QStringLiteral(" 控制"), right_wrap);
     hub_cc_btn_->setProperty("class", "HubBtn");
+    hub_cc_btn_->setFocusPolicy(Qt::NoFocus);
+    hub_cc_btn_->setCursor(Qt::PointingHandCursor);
+    hub_cc_btn_->setFixedHeight(28);
+    hub_cc_btn_->setIcon(MakeTopBarIcon(TopIconKind::ControlSliders, QColor(0x1F, 0x23, 0x29), 16));
+    hub_cc_btn_->setIconSize(QSize(16, 16));
     connect(hub_cc_btn_, &QPushButton::clicked, this, &VideoWindow::onToggleControlCenter);
-    rb->addWidget(hub_cc_btn_);
+    rb->addWidget(hub_cc_btn_, 0, Qt::AlignVCenter);
 
-    auto* quick_fs = new QPushButton(QStringLiteral("⛶"), right_wrap);
+    auto* quick_fs = new QPushButton(right_wrap);
     quick_fs->setToolTip(QStringLiteral("全屏切换"));
-    quick_fs->setProperty("class", "HubBtn");
+    quick_fs->setProperty("class", "HubIconBtn");
+    quick_fs->setFocusPolicy(Qt::NoFocus);
+    quick_fs->setCursor(Qt::PointingHandCursor);
     quick_fs->setFixedSize(30, 28);
+    quick_fs->setIcon(MakeTopBarIcon(TopIconKind::Fullscreen, QColor(0x3A, 0x43, 0x52), 14));
+    quick_fs->setIconSize(QSize(14, 14));
     connect(quick_fs, &QPushButton::clicked, this, &VideoWindow::onToggleFullscreen);
-    rb->addWidget(quick_fs);
+    rb->addWidget(quick_fs, 0, Qt::AlignVCenter);
 
     auto* sep = new QFrame(right_wrap);
-    sep->setFixedSize(1, 16);
-    sep->setStyleSheet("background-color:#CBD3E0; border:none;");
-    rb->addWidget(sep);
+    sep->setFixedSize(1, 15);
+    sep->setStyleSheet("background-color:#C5CDD9; border:none;");
+    rb->addWidget(sep, 0, Qt::AlignVCenter);
+    rb->addSpacing(2);
 
-    auto* win_min = new QPushButton(QStringLiteral("─"), right_wrap);
-    win_min->setProperty("class", "WinCtrlBtn");
-    win_min->setFixedSize(38, 34);
+    auto* win_min = new QPushButton(right_wrap);
+    win_min->setProperty("class", "VideoWinBtn");
+    win_min->setFocusPolicy(Qt::NoFocus);
+    win_min->setFixedSize(40, 38);
+    win_min->setIcon(MakeTopBarIcon(TopIconKind::WinMin, QColor(0x3A, 0x43, 0x52), 14));
+    win_min->setIconSize(QSize(14, 14));
     win_min->setToolTip(QStringLiteral("最小化"));
     connect(win_min, &QPushButton::clicked, this, &QWidget::showMinimized);
     rb->addWidget(win_min);
 
-    win_max_btn_ = new QPushButton(QStringLiteral("□"), right_wrap);
-    win_max_btn_->setProperty("class", "WinCtrlBtn");
-    win_max_btn_->setFixedSize(38, 34);
+    win_max_btn_ = new QPushButton(right_wrap);
+    win_max_btn_->setProperty("class", "VideoWinBtn");
+    win_max_btn_->setFocusPolicy(Qt::NoFocus);
+    win_max_btn_->setFixedSize(40, 38);
+    win_max_btn_->setIcon(MakeTopBarIcon(TopIconKind::WinMax, QColor(0x3A, 0x43, 0x52), 14));
+    win_max_btn_->setIconSize(QSize(14, 14));
     win_max_btn_->setToolTip(QStringLiteral("最大化 / 还原"));
     connect(win_max_btn_, &QPushButton::clicked, this, [this]() {
         if (isFullScreen() || isMaximized()) {
             showNormal();
-            win_max_btn_->setText(QStringLiteral("□"));
+            win_max_btn_->setIcon(MakeTopBarIcon(TopIconKind::WinMax, QColor(0x3A, 0x43, 0x52), 14));
         } else {
             showMaximized();
-            win_max_btn_->setText(QStringLiteral("❐"));
+            win_max_btn_->setIcon(MakeTopBarIcon(TopIconKind::WinRestore, QColor(0x3A, 0x43, 0x52), 14));
         }
     });
     rb->addWidget(win_max_btn_);
 
-    auto* win_close = new QPushButton(QStringLiteral("✕"), right_wrap);
-    win_close->setProperty("class", "WinCloseBtn");
-    win_close->setFixedSize(42, 34);
+    auto* win_close = new HoverIconCloseBtn(right_wrap);
     win_close->setToolTip(QStringLiteral("断开连接"));
     connect(win_close, &QPushButton::clicked, this, &VideoWindow::close);
     rb->addWidget(win_close);
@@ -1067,6 +1378,7 @@ void VideoWindow::BuildLatencyPopover() {
     pop_host_ip_val_->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
     latency_popover_->adjustSize();
+    ApplyPopoverShadow(latency_popover_);
     latency_popover_->hide();
 }
 
@@ -1247,6 +1559,7 @@ void VideoWindow::BuildControlCenterPanel() {
     lay->addLayout(grid);
 
     cc_panel_->adjustSize();
+    ApplyPopoverShadow(cc_panel_);
     cc_panel_->hide();
 }
 
@@ -1254,6 +1567,12 @@ void VideoWindow::RepositionOverlays() {
     if (!canvas_) return;
     int margin_r = 14;
     int pop_y = 8;
+
+    if (screen_tab_bar_ && hub_bar_) {
+        // Reserve ~355px for right-side toolbar + drag space so screen tabs never crowd right controls
+        int avail = std::max(160, hub_bar_->width() - 365);
+        screen_tab_bar_->SetMaxAvailableWidth(avail);
+    }
 
     if (size_grip_) {
         size_grip_->move(canvas_->width() - size_grip_->width(), canvas_->height() - size_grip_->height());
@@ -1413,7 +1732,10 @@ void VideoWindow::changeEvent(QEvent* event) {
     if (event->type() == QEvent::ActivationChange && !isActiveWindow()) {
         if (canvas_) canvas_->ReleaseGrabbedModifiers();
     } else if (event->type() == QEvent::WindowStateChange && win_max_btn_) {
-        win_max_btn_->setText((isMaximized() || isFullScreen()) ? QStringLiteral("❐") : QStringLiteral("□"));
+        bool maxed = isMaximized() || isFullScreen();
+        win_max_btn_->setIcon(MakeTopBarIcon(
+            maxed ? TopIconKind::WinRestore : TopIconKind::WinMax,
+            QColor(0x3A, 0x43, 0x52), 14));
     }
 }
 
@@ -1434,6 +1756,7 @@ void VideoWindow::onToggleLatencyPopover() {
     if (show && cc_panel_) cc_panel_->hide();
     latency_popover_->setVisible(show);
     RepositionOverlays();
+    if (!show && canvas_) canvas_->setFocus();
 }
 
 void VideoWindow::onToggleControlCenter() {
@@ -1442,6 +1765,7 @@ void VideoWindow::onToggleControlCenter() {
     if (show && latency_popover_) latency_popover_->hide();
     cc_panel_->setVisible(show);
     RepositionOverlays();
+    if (!show && canvas_) canvas_->setFocus();
 }
 
 void VideoWindow::onTogglePrivacyScreen(bool checked) {
