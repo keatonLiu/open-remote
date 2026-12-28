@@ -1,4 +1,5 @@
 #include "remote_viewer.h"
+#include "logger.h"
 
 #include <algorithm>
 #include <chrono>
@@ -114,8 +115,10 @@ void RemoteViewer::SwitchDisplay(uint8_t display_index) {
     if (!running_.load() || !transport_) return;
     SwitchDisplayPayload sp{};
     sp.display_index = display_index;
-    transport_->SendAppPacket(PKT_SWITCH_DISPLAY, FLAG_NONE, &sp, sizeof(sp), pkt_seq_.fetch_add(1));
-    transport_->SendAppPacket(PKT_SWITCH_DISPLAY, FLAG_NONE, &sp, sizeof(sp), pkt_seq_.fetch_add(1));
+    uint32_t seq = pkt_seq_.fetch_add(1);
+    Logf("Viewer", "TX PKT_SWITCH_DISPLAY idx=%u seq=%u", display_index, seq);
+    transport_->SendAppPacket(PKT_SWITCH_DISPLAY, FLAG_NONE, &sp, sizeof(sp), seq);
+    transport_->SendAppPacket(PKT_SWITCH_DISPLAY, FLAG_NONE, &sp, sizeof(sp), seq);
 }
 
 void RemoteViewer::SetPrivacyScreen(bool enable) {
@@ -182,6 +185,10 @@ void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
     double dec_ms = static_cast<double>(std::max<int64_t>(0, NowMs() - t0));
 
     if (decoded && out_w > 0 && out_h > 0) {
+        if (stats_.width != out_w || stats_.height != out_h) {
+            Logf("Viewer", "Decoded stream size changed: %ux%u -> %ux%u (frame_id=%u kf=%d)",
+                 stats_.width, stats_.height, out_w, out_h, fa.frame_id, fa.is_keyframe ? 1 : 0);
+        }
         if (on_frame_) {
             on_frame_(decode_bgra_.data(), out_w, out_h);
         }

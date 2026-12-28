@@ -124,6 +124,10 @@ private:
 
     StreamMetaPayload stream_meta_{};
     bool has_stream_meta_ = false;
+    DisplayListPayload last_display_list_{};
+    bool has_display_list_ = false;
+    int pending_switch_idx_ = -1;
+    qint64 pending_switch_ms_ = 0;
     QElapsedTimer session_clock_;
 
     int cur_bitrate_kbps_ = 8000;

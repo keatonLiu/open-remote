@@ -1,5 +1,6 @@
 #include "dxgi_capturer.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 
@@ -57,12 +58,25 @@ std::vector<DisplayRect> DxgiScreenCapturer::EnumerateDisplays() const {
                     r.height = static_cast<uint32_t>(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
                     r.is_primary = (r.left == 0 && r.top == 0);
                     if (r.width > 0 && r.height > 0) {
-                        list.push_back(r);
+                        bool dup = false;
+                        for (const auto& ex : list) {
+                            if (ex.left == r.left && ex.top == r.top && ex.width == r.width && ex.height == r.height) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) list.push_back(r);
                     }
                 }
             }
         }
     }
+    // Sort deterministically: Primary monitor always index 0 (Tab 1), then left-to-right
+    std::sort(list.begin(), list.end(), [](const DisplayRect& a, const DisplayRect& b) {
+        if (a.is_primary != b.is_primary) return a.is_primary > b.is_primary;
+        if (a.left != b.left) return a.left < b.left;
+        return a.top < b.top;
+    });
     if (list.empty()) {
         DisplayRect r{};
         r.left = 0; r.top = 0;
@@ -77,16 +91,19 @@ std::vector<DisplayRect> DxgiScreenCapturer::EnumerateDisplays() const {
 bool DxgiScreenCapturer::InitDxgi(int output_index) {
     ReleaseDxgi();
 
+    auto ordered = EnumerateDisplays();
+    if (ordered.empty()) return false;
+    int chosen_idx = (output_index >= 0 && static_cast<size_t>(output_index) < ordered.size()) ? output_index : 0;
+    const DisplayRect target_rect = ordered[static_cast<size_t>(chosen_idx)];
+
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()))) || !factory) {
         return false;
     }
 
-    // Locate the global N-th attached desktop output across all adapters (strictly matching EnumerateDisplays order!)
+    // Match the exact DXGI output whose DesktopCoordinates equals ordered[chosen_idx]!
     Microsoft::WRL::ComPtr<IDXGIAdapter1> chosen_adapter;
     Microsoft::WRL::ComPtr<IDXGIOutput> chosen_output;
-    int chosen_idx = 0;
-    int cur = 0;
     bool exact_found = false;
     for (UINT ai = 0; !exact_found; ++ai) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
@@ -98,22 +115,15 @@ bool DxgiScreenCapturer::InitDxgi(int output_index) {
             if (SUCCEEDED(output->GetDesc(&desc)) && desc.AttachedToDesktop) {
                 uint32_t rw = static_cast<uint32_t>(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
                 uint32_t rh = static_cast<uint32_t>(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
-                if (rw == 0 || rh == 0) continue;
-                if (cur == output_index || (!chosen_output && cur == 0)) {
+                if (desc.DesktopCoordinates.left == target_rect.left &&
+                    desc.DesktopCoordinates.top == target_rect.top &&
+                    rw == target_rect.width && rh == target_rect.height) {
                     chosen_adapter = adapter;
                     chosen_output = output;
-                    chosen_idx = cur;
-                    active_rect_.left = desc.DesktopCoordinates.left;
-                    active_rect_.top = desc.DesktopCoordinates.top;
-                    active_rect_.width = rw;
-                    active_rect_.height = rh;
-                    active_rect_.is_primary = (active_rect_.left == 0 && active_rect_.top == 0);
-                    if (cur == output_index) {
-                        exact_found = true;
-                        break;
-                    }
+                    active_rect_ = target_rect;
+                    exact_found = true;
+                    break;
                 }
-                ++cur;
             }
         }
     }

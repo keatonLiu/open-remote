@@ -1,4 +1,5 @@
 #include "input_injector.h"
+#include "logger.h"
 
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
@@ -173,6 +174,9 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
     }
     case INPUT_MOUSE_DOWN: {
         CGPoint pt = NormalizedToMacPoint(ev.x, ev.y, target_display);
+        Logf("MacInput", "MouseDown btn=%u norm=(%u,%u) targetRect=(%d,%d,%ux%u) -> macPt=(%.1f,%.1f)",
+             ev.button, ev.x, ev.y, target_display.left, target_display.top,
+             target_display.width, target_display.height, pt.x, pt.y);
 
         // Move cursor onto target first so hover-activated macOS controls (traffic-light minimize/close buttons!)
         // enter hover state cleanly before MouseDown arrives.

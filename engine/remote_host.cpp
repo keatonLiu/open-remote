@@ -2,6 +2,7 @@
 
 #include "fec_xor.h"
 #include "input_injector.h"
+#include "logger.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -61,6 +62,10 @@ bool RemoteHost::ReinitEncoderForCurrentDisplay() {
         std::lock_guard<std::mutex> lk(rect_mtx_);
         active_rect_ = capturer_.ActiveDisplayRect();
     }
+    Logf("Host", "ReinitEncoder: active_idx=%d enc=%ux%u rect=(%d,%d,%ux%u) primary=%d",
+         capturer_.ActiveOutputIndex(), encoder_.Width(), encoder_.Height(),
+         active_rect_.left, active_rect_.top, active_rect_.width, active_rect_.height,
+         active_rect_.is_primary ? 1 : 0);
     {
         std::lock_guard<std::mutex> lk(stats_mtx_);
         stats_.width = encoder_.Width();
@@ -279,8 +284,14 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
     }
     case PKT_SWITCH_DISPLAY: {
         if (len >= sizeof(SwitchDisplayPayload)) {
+            if (hdr.seq != 0 && hdr.seq == last_switch_seq_.load()) {
+                break; // Deduplicate redundant UDP copy
+            }
+            if (hdr.seq != 0) last_switch_seq_.store(hdr.seq);
             SwitchDisplayPayload sp{};
             std::memcpy(&sp, payload, sizeof(sp));
+            Logf("Host", "RX PKT_SWITCH_DISPLAY idx=%u seq=%u (current_active=%d)",
+                 sp.display_index, hdr.seq, capturer_.ActiveOutputIndex());
             pending_display_switch_.store(static_cast<int>(sp.display_index));
         }
         break;
@@ -481,19 +492,24 @@ void RemoteHost::StreamLoop() {
         // Handle pending Multi-Display switch (deduplicate redundant switch packets to the active display!)
         int sw_disp = pending_display_switch_.exchange(-1);
         if (sw_disp >= 0 && sw_disp != capturer_.ActiveOutputIndex()) {
-            // Immediately clear cached old-display frame & refinement state so old screen NEVER cross-bleeds!
+            Logf("Host", "Executing display switch: %d -> %d", capturer_.ActiveOutputIndex(), sw_disp);
+            // Immediately clear cached old-display frame, NACK cache, and refinement state so old screen NEVER cross-bleeds!
             last_static_cap.bgra.clear();
             cap.bgra.clear();
             refine_passes_left = 0;
             consecutive_motion_frames = 0;
             in_fast_motion_mode = false;
+            {
+                std::lock_guard<std::mutex> lk(cache_mtx_);
+                sent_cache_.clear();
+            }
 
             if (capturer_.SwitchOutput(sw_disp)) {
                 ReinitEncoderForCurrentDisplay();
                 SendDisplayList();
                 force_idr_.store(true);
-                // Grab & push the first keyframe of the new display immediately (wait up to 120ms for fresh frame)
-                if (capturer_.Capture(cap, 120, true) && !cap.bgra.empty()) {
+                // Grab & push the first keyframe of the new display immediately (wait up to 250ms for fresh frame)
+                if (capturer_.Capture(cap, 250, true) && !cap.bgra.empty()) {
                     last_static_cap = cap;
                     int64_t t0 = NowMs();
                     bool is_kf = false;
@@ -502,8 +518,14 @@ void RemoteHost::StreamLoop() {
                         SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
                         last_sent_ms = NowMs();
                         force_idr_.store(false);
+                        Logf("Host", "Sent immediate new-display keyframe frame_id=%u %ux%u bytes=%zu enc_ms=%u",
+                             frame_id - 1, encoder_.Width(), encoder_.Height(), encoded.size(), enc_ms);
                     }
+                } else {
+                    Logf("Host", "New-display first frame did not arrive within 250ms; will send IDR on next frame");
                 }
+            } else {
+                Logf("Host", "SwitchOutput(%d) FAILED!", sw_disp);
             }
         }
 

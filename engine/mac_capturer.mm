@@ -1,4 +1,5 @@
 #include "mac_capturer.h"
+#include "logger.h"
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
@@ -6,6 +7,7 @@
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -49,6 +51,8 @@ void ComputeCappedCaptureSize(uint32_t raw_w, uint32_t raw_h, uint32_t& out_w, u
 @interface OpenRemoteSCStreamOutput : NSObject <SCStreamOutput>
 @property (nonatomic, assign) SharedFrameBox* frameBox;
 @property (nonatomic, assign) uint32_t expectedGeneration;
+@property (nonatomic, assign) uint32_t targetDisplayId;
+@property (nonatomic, assign) BOOL loggedFirstFrame;
 @end
 
 @implementation OpenRemoteSCStreamOutput
@@ -74,6 +78,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         size_t row_bytes = static_cast<size_t>(w) * 4;
         std::lock_guard<std::mutex> lk(self.frameBox->mtx);
         if (self.frameBox->generation == self.expectedGeneration) {
+            if (!self.loggedFirstFrame) {
+                self.loggedFirstFrame = YES;
+                openremote::Logf("MacCap", "FirstFrame gen=%u displayID=%u buf=%ux%u",
+                                 self.expectedGeneration, self.targetDisplayId, w, h);
+            }
             self.frameBox->width = w;
             self.frameBox->height = h;
             self.frameBox->ts_us = NowUs();
@@ -92,23 +101,34 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 namespace openremote {
 
+struct MacDisplayEntry {
+    SCDisplay* sc_display = nil;
+    CGDirectDisplayID display_id = 0;
+    DisplayRect rect{};
+};
+
 struct MacScreenCapturer::Impl {
     SCStream* stream = nil;
     OpenRemoteSCStreamOutput* output = nil;
     dispatch_queue_t queue = nil;
-    NSArray<SCDisplay*>* cached_displays = nil;
     NSArray<SCWindow*>* cached_excluded = nil;
+
+    // SINGLE SOURCE OF TRUTH for display tabs, SCStream capture, and CGEvent mouse bounds!
+    // Filtered (no mirrored slaves / duplicate bounds) & deterministically sorted (Primary first, then left-to-right).
+    mutable std::mutex disp_mtx;
+    std::vector<MacDisplayEntry> displays;
+
     SharedFrameBox box;
     uint64_t last_seq = 0;
 
     bool RefreshShareableCache() {
-        __block NSArray<SCDisplay*>* disps = nil;
+        __block NSArray<SCDisplay*>* raw_disps = nil;
         __block NSArray<SCWindow*>* excl = @[];
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
         [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* _Nullable content, NSError* _Nullable error) {
             if (!error && content && content.displays.count > 0) {
-                disps = content.displays;
+                raw_disps = content.displays;
                 NSMutableArray<SCWindow*>* list = [NSMutableArray array];
                 for (SCWindow* w in content.windows) {
                     if (w.title && [w.title isEqualToString:@"OpenRemotePrivacyOverlay"]) {
@@ -121,14 +141,103 @@ struct MacScreenCapturer::Impl {
         }];
 
         dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
-        if (!disps || disps.count == 0) return false;
-        cached_displays = disps;
-        cached_excluded = excl;
+        if (!raw_disps || raw_disps.count == 0) return false;
+
+        CGDirectDisplayID main_id = CGMainDisplayID();
+        Logf("MacCap", "RefreshShareableCache: raw SCDisplay count=%lu, CGMainDisplayID=%u",
+             static_cast<unsigned long>(raw_disps.count), static_cast<unsigned>(main_id));
+
+        std::vector<MacDisplayEntry> built;
+        for (NSUInteger i = 0; i < raw_disps.count; ++i) {
+            SCDisplay* d = raw_disps[i];
+            CGDirectDisplayID did = d.displayID;
+            CGDirectDisplayID mirrors = CGDisplayMirrorsDisplay(did);
+            CGRect b = CGDisplayBounds(did);
+            CGRect sf = d.frame;
+            Logf("MacCap", "  raw[%lu] id=%u sc=%ldx%ld scFrame=(%.0f,%.0f,%.0fx%.0f) cgBounds=(%.0f,%.0f,%.0fx%.0f) main=%d mirrors=%u active=%d online=%d",
+                 static_cast<unsigned long>(i), static_cast<unsigned>(did),
+                 static_cast<long>(d.width), static_cast<long>(d.height),
+                 sf.origin.x, sf.origin.y, sf.size.width, sf.size.height,
+                 b.origin.x, b.origin.y, b.size.width, b.size.height,
+                 (did == main_id) ? 1 : 0, static_cast<unsigned>(mirrors),
+                 CGDisplayIsActive(did) ? 1 : 0, CGDisplayIsOnline(did) ? 1 : 0);
+
+            if (d.width == 0 || d.height == 0) continue;
+            // Skip hardware-mirrored slave displays so we never create duplicate tabs for the same screen!
+            if (mirrors != kCGNullDirectDisplay) continue;
+            if (b.size.width <= 0 || b.size.height <= 0) continue;
+
+            DisplayRect r{};
+            r.left = static_cast<int32_t>(b.origin.x);
+            r.top = static_cast<int32_t>(b.origin.y);
+            r.width = static_cast<uint32_t>(b.size.width);
+            r.height = static_cast<uint32_t>(b.size.height);
+            r.is_primary = (did == main_id);
+
+            // Deduplicate identical desktop bounds (e.g. software-mirrored / virtual clone display)
+            bool dup = false;
+            for (const auto& existing : built) {
+                if (existing.display_id == did ||
+                    (existing.rect.left == r.left && existing.rect.top == r.top &&
+                     existing.rect.width == r.width && existing.rect.height == r.height)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                Logf("MacCap", "  -> skipped duplicate id=%u rect=(%d,%d,%ux%u)",
+                     static_cast<unsigned>(did), r.left, r.top, r.width, r.height);
+                continue;
+            }
+
+            MacDisplayEntry entry;
+            entry.sc_display = d;
+            entry.display_id = did;
+            entry.rect = r;
+            built.push_back(entry);
+        }
+
+        if (built.empty()) {
+            // Safety fallback: include the first SCDisplay if all were filtered
+            SCDisplay* d = raw_disps[0];
+            CGRect b = CGDisplayBounds(d.displayID);
+            MacDisplayEntry entry;
+            entry.sc_display = d;
+            entry.display_id = d.displayID;
+            entry.rect.left = static_cast<int32_t>(b.origin.x);
+            entry.rect.top = static_cast<int32_t>(b.origin.y);
+            entry.rect.width = static_cast<uint32_t>(b.size.width);
+            entry.rect.height = static_cast<uint32_t>(b.size.height);
+            entry.rect.is_primary = (d.displayID == main_id);
+            built.push_back(entry);
+        }
+
+        // Deterministic order: Primary display is ALWAYS index 0 (Tab 1), followed by secondary displays left-to-right!
+        std::sort(built.begin(), built.end(), [](const MacDisplayEntry& a, const MacDisplayEntry& b) {
+            if (a.rect.is_primary != b.rect.is_primary) return a.rect.is_primary > b.rect.is_primary;
+            if (a.rect.left != b.rect.left) return a.rect.left < b.rect.left;
+            if (a.rect.top != b.rect.top) return a.rect.top < b.rect.top;
+            return a.display_id < b.display_id;
+        });
+
+        for (size_t i = 0; i < built.size(); ++i) {
+            const auto& e = built[i];
+            Logf("MacCap", "  sorted[%zu] (Tab %zu) id=%u primary=%d rect=(%d,%d,%ux%u)",
+                 i, i + 1, static_cast<unsigned>(e.display_id), e.rect.is_primary ? 1 : 0,
+                 e.rect.left, e.rect.top, e.rect.width, e.rect.height);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(disp_mtx);
+            displays = std::move(built);
+            cached_excluded = excl;
+        }
         return true;
     }
 
-    // Stop the old SCStream asynchronously so display switching NEVER blocks on Apple's slow stopCapture teardown!
-    void StopStreamAsync() {
+    // Stop the old SCStream cleanly (bounded 400ms wait) before starting a new SCStream so
+    // ScreenCaptureKit never races two concurrent capture streams in the same process.
+    void StopStreamBounded() {
         SCStream* oldStream = stream;
         OpenRemoteSCStreamOutput* oldOutput = output;
         stream = nil;
@@ -146,33 +255,48 @@ struct MacScreenCapturer::Impl {
 
         if (oldStream) {
             if (oldOutput) oldOutput.frameBox = nullptr;
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                [oldStream stopCaptureWithCompletionHandler:^(NSError* _Nullable) {
-                    (void)oldOutput;
-                }];
-            });
+            uint64_t t0 = NowUs();
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [oldStream stopCaptureWithCompletionHandler:^(NSError* _Nullable err) {
+                (void)oldOutput;
+                if (err) {
+                    openremote::Logf("MacCap", "stopCapture err=%s", err.localizedDescription.UTF8String);
+                }
+                dispatch_semaphore_signal(sem);
+            }];
+            long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC));
+            Logf("MacCap", "StopStreamBounded done in %.1f ms (timed_out=%d)",
+                 static_cast<double>(NowUs() - t0) / 1000.0, waited != 0 ? 1 : 0);
         }
     }
 
-    bool StartStreamForDisplay(
-        SCDisplay* targetDisplay,
-        int chosenIdx,
+    bool StartStreamForIndex(
+        int requested_index,
         int& out_index,
         uint32_t& out_w,
         uint32_t& out_h,
         DisplayRect& out_rect)
     {
-        if (!targetDisplay) return false;
+        MacDisplayEntry chosen{};
+        NSArray<SCWindow*>* excl = nil;
+        int chosenIdx = 0;
+        {
+            std::lock_guard<std::mutex> lk(disp_mtx);
+            if (displays.empty()) return false;
+            chosenIdx = (requested_index >= 0 && static_cast<size_t>(requested_index) < displays.size())
+                ? requested_index : 0;
+            chosen = displays[static_cast<size_t>(chosenIdx)];
+            excl = cached_excluded;
+        }
+        if (!chosen.sc_display) return false;
 
         uint32_t cap_w = 0, cap_h = 0;
-        ComputeCappedCaptureSize(static_cast<uint32_t>(targetDisplay.width),
-                                 static_cast<uint32_t>(targetDisplay.height),
+        ComputeCappedCaptureSize(static_cast<uint32_t>(chosen.sc_display.width),
+                                 static_cast<uint32_t>(chosen.sc_display.height),
                                  cap_w, cap_h);
         if (cap_w == 0 || cap_h == 0) return false;
 
-        // Detach & stop old stream asynchronously while immediately creating a brand-new SCStream
-        // bound to targetDisplay (avoids Apple's SCStream updateContentFilter cross-display bug!).
-        StopStreamAsync();
+        StopStreamBounded();
 
         uint32_t gen = 0;
         {
@@ -180,8 +304,8 @@ struct MacScreenCapturer::Impl {
             gen = box.generation;
         }
 
-        SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay
-                                                          excludingWindows:(cached_excluded ? cached_excluded : @[])];
+        SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:chosen.sc_display
+                                                          excludingWindows:(excl ? excl : @[])];
         SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
         cfg.width = cap_w;
         cfg.height = cap_h;
@@ -194,21 +318,32 @@ struct MacScreenCapturer::Impl {
         OpenRemoteSCStreamOutput* out = [[OpenRemoteSCStreamOutput alloc] init];
         out.frameBox = &box;
         out.expectedGeneration = gen;
+        out.targetDisplayId = static_cast<uint32_t>(chosen.display_id);
+        out.loggedFirstFrame = NO;
         SCStream* st = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:nil];
 
         NSError* addErr = nil;
         if (![st addStreamOutput:out type:SCStreamOutputTypeScreen sampleHandlerQueue:q error:&addErr]) {
+            Logf("MacCap", "addStreamOutput failed idx=%d id=%u err=%s",
+                 chosenIdx, static_cast<unsigned>(chosen.display_id),
+                 addErr ? addErr.localizedDescription.UTF8String : "unknown");
             return false;
         }
 
+        uint64_t t0 = NowUs();
         __block BOOL started = NO;
+        __block NSError* startErr = nil;
         dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
         [st startCaptureWithCompletionHandler:^(NSError* _Nullable err) {
             started = (err == nil);
+            startErr = err;
             dispatch_semaphore_signal(startSem);
         }];
         dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
         if (!started) {
+            Logf("MacCap", "startCapture FAILED idx=%d id=%u err=%s",
+                 chosenIdx, static_cast<unsigned>(chosen.display_id),
+                 startErr ? startErr.localizedDescription.UTF8String : "timeout");
             return false;
         }
 
@@ -220,14 +355,18 @@ struct MacScreenCapturer::Impl {
         out_w = cap_w;
         out_h = cap_h;
 
-        // Always derive active_rect_ directly from CGDisplayBounds(targetDisplay.displayID)
-        // so mouse coordinates match the exact captured physical display 100%!
-        CGRect bounds = CGDisplayBounds(targetDisplay.displayID);
+        // Refresh bounds from CGDisplayBounds(chosen.display_id) right at start so mouse & video are 100% locked
+        CGRect bounds = CGDisplayBounds(chosen.display_id);
         out_rect.left = static_cast<int32_t>(bounds.origin.x);
         out_rect.top = static_cast<int32_t>(bounds.origin.y);
         out_rect.width = static_cast<uint32_t>(bounds.size.width);
         out_rect.height = static_cast<uint32_t>(bounds.size.height);
-        out_rect.is_primary = (targetDisplay.displayID == CGMainDisplayID());
+        out_rect.is_primary = (chosen.display_id == CGMainDisplayID());
+
+        Logf("MacCap", "StartStream OK req=%d -> idx=%d (Tab %d) id=%u gen=%u cap=%ux%u rect=(%d,%d,%ux%u) start_ms=%.1f",
+             requested_index, chosenIdx, chosenIdx + 1, static_cast<unsigned>(chosen.display_id),
+             gen, cap_w, cap_h, out_rect.left, out_rect.top, out_rect.width, out_rect.height,
+             static_cast<double>(NowUs() - t0) / 1000.0);
         return true;
     }
 };
@@ -239,12 +378,24 @@ MacScreenCapturer::~MacScreenCapturer() {
 }
 
 std::vector<DisplayRect> MacScreenCapturer::EnumerateDisplays() const {
+    // Always return the EXACT same filtered & sorted display list used by StartStreamForIndex()!
     std::vector<DisplayRect> out;
+    if (impl_) {
+        std::lock_guard<std::mutex> lk(impl_->disp_mtx);
+        out.reserve(impl_->displays.size());
+        for (const auto& d : impl_->displays) {
+            out.push_back(d.rect);
+        }
+    }
+    if (!out.empty()) return out;
+
+    // Fallback before Initialize()
     CGDirectDisplayID ids[8]{};
     uint32_t count = 0;
     CGDirectDisplayID main_id = CGMainDisplayID();
     if (CGGetActiveDisplayList(8, ids, &count) == kCGErrorSuccess) {
         for (uint32_t i = 0; i < count; ++i) {
+            if (CGDisplayMirrorsDisplay(ids[i]) != kCGNullDirectDisplay) continue;
             CGRect b = CGDisplayBounds(ids[i]);
             DisplayRect r{};
             r.left = static_cast<int32_t>(b.origin.x);
@@ -258,30 +409,6 @@ std::vector<DisplayRect> MacScreenCapturer::EnumerateDisplays() const {
     return out;
 }
 
-static SCDisplay* FindSCDisplayForIndex(NSArray<SCDisplay*>* displays, int output_index, int& out_chosen_idx) {
-    if (!displays || displays.count == 0) return nil;
-
-    // Match strictly against CGGetActiveDisplayList order so EnumerateDisplays(), SwitchOutput(),
-    // and CGDisplayBounds() for mouse injection ALWAYS refer to the exact same physical display!
-    CGDirectDisplayID ids[8]{};
-    uint32_t count = 0;
-    if (CGGetActiveDisplayList(8, ids, &count) == kCGErrorSuccess && count > 0) {
-        int clamped = (output_index >= 0 && static_cast<uint32_t>(output_index) < count) ? output_index : 0;
-        CGDirectDisplayID target_id = ids[clamped];
-        for (SCDisplay* d in displays) {
-            if (d.displayID == target_id) {
-                out_chosen_idx = clamped;
-                return d;
-            }
-        }
-    }
-
-    NSUInteger idx = (output_index >= 0 && static_cast<NSUInteger>(output_index) < displays.count)
-        ? static_cast<NSUInteger>(output_index) : 0;
-    out_chosen_idx = static_cast<int>(idx);
-    return displays[idx];
-}
-
 bool MacScreenCapturer::Initialize(int output_index) {
     Shutdown();
 
@@ -290,27 +417,24 @@ bool MacScreenCapturer::Initialize(int output_index) {
     }
 
     if (!impl_->RefreshShareableCache()) return false;
-
-    int chosenIdx = 0;
-    SCDisplay* targetDisplay = FindSCDisplayForIndex(impl_->cached_displays, output_index, chosenIdx);
-    return impl_->StartStreamForDisplay(targetDisplay, chosenIdx, output_index_, width_, height_, active_rect_);
+    return impl_->StartStreamForIndex(output_index, output_index_, width_, height_, active_rect_);
 }
 
 bool MacScreenCapturer::SwitchOutput(int output_index) {
-    // Fast-path (~50-80ms): reuse cached SCDisplay list (skips slow WindowServer window enumeration!)
-    // and asynchronously stop the old SCStream while starting a clean new SCStream on targetDisplay.
-    if (!impl_->cached_displays || impl_->cached_displays.count == 0 || output_index == output_index_) {
+    bool empty = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->disp_mtx);
+        empty = impl_->displays.empty();
+    }
+    if (empty) {
         impl_->RefreshShareableCache();
     }
-    int chosenIdx = 0;
-    SCDisplay* targetDisplay = FindSCDisplayForIndex(impl_->cached_displays, output_index, chosenIdx);
-    if (impl_->StartStreamForDisplay(targetDisplay, chosenIdx, output_index_, width_, height_, active_rect_)) {
+    if (impl_->StartStreamForIndex(output_index, output_index_, width_, height_, active_rect_)) {
         return true;
     }
-    // Retry once with refreshed display topology if monitors changed
+    Logf("MacCap", "SwitchOutput(%d) failed on cached displays; refreshing shareable cache and retrying", output_index);
     if (impl_->RefreshShareableCache()) {
-        targetDisplay = FindSCDisplayForIndex(impl_->cached_displays, output_index, chosenIdx);
-        return impl_->StartStreamForDisplay(targetDisplay, chosenIdx, output_index_, width_, height_, active_rect_);
+        return impl_->StartStreamForIndex(output_index, output_index_, width_, height_, active_rect_);
     }
     return false;
 }

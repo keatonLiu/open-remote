@@ -105,6 +105,7 @@ private:
     std::mutex input_dedup_mtx_;
     uint32_t recent_input_seqs_[32]{};
     size_t recent_input_pos_ = 0;
+    std::atomic<uint32_t> last_switch_seq_{0};
 
     mutable std::mutex stats_mtx_;
     HostRuntimeStats stats_;

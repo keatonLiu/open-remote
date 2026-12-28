@@ -66,6 +66,7 @@ if(WIN32 OR APPLE)
     endif()
 
     set(CLIENT_COMMON_SRCS
+        common/logger.cpp
         common/udp_transport.cpp
         engine/remote_host.cpp
         engine/remote_viewer.cpp
@@ -93,6 +94,7 @@ if(WIN32 OR APPLE)
         # Automated end-to-end selftest (Windows)
         add_executable(openremote_selftest
             tests/selftest.cpp
+            common/logger.cpp
             common/udp_transport.cpp
             engine/dxgi_capturer.cpp
             engine/mf_h264_codec.cpp

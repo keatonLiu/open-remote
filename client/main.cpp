@@ -1,6 +1,7 @@
 #include <QApplication>
 #include <QCommandLineParser>
 
+#include "logger.h"
 #include "main_window.h"
 #include "theme.h"
 
@@ -21,7 +22,11 @@ int main(int argc, char* argv[]) {
     parser.addOption(profileOpt);
     parser.process(app);
 
-    openremote::MainWindow win(parser.value(profileOpt));
+    QString profile = parser.value(profileOpt);
+    openremote::InitLogger(profile.toStdString());
+    openremote::Logf("App", "Started OpenRemote log=%s", openremote::GetLogFilePath().c_str());
+
+    openremote::MainWindow win(profile);
     win.show();
     return app.exec();
 }

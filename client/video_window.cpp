@@ -1,4 +1,5 @@
 #include "video_window.h"
+#include "logger.h"
 #include "theme.h"
 
 #include <QApplication>
@@ -795,6 +796,42 @@ void VideoWindow::RepositionOverlays() {
 void VideoWindow::RebuildDisplayButtons(const DisplayListPayload& list) {
     if (list.count == 0) return;
 
+    // Ignore stale in-flight heartbeat PKT_DISPLAY_LIST for 700ms after a manual tab click
+    if (pending_switch_idx_ >= 0 && list.active_index != static_cast<uint8_t>(pending_switch_idx_)) {
+        if (session_clock_.elapsed() - pending_switch_ms_ < 700) {
+            return;
+        }
+        pending_switch_idx_ = -1;
+        has_display_list_ = false; // Force UI tab reconciliation with host state on timeout
+    } else if (pending_switch_idx_ >= 0 && list.active_index == static_cast<uint8_t>(pending_switch_idx_)) {
+        pending_switch_idx_ = -1;
+    }
+
+    // Avoid tearing down & flickering display tabs every 3s when nothing changed!
+    if (has_display_list_ && std::memcmp(&last_display_list_, &list, sizeof(DisplayListPayload)) == 0) {
+        return;
+    }
+    last_display_list_ = list;
+    has_display_list_ = true;
+
+    Logf("UI", "RebuildDisplayButtons count=%u active=%u", list.count, list.active_index);
+    for (uint8_t i = 0; i < list.count; ++i) {
+        const auto& d = list.displays[i];
+        Logf("UI", "  tab[%u] primary=%u rect=(%d,%d,%ux%u)",
+             i + 1, d.is_primary, d.left, d.top, d.width, d.height);
+    }
+
+    auto sync_checked = [this](uint8_t active_idx) {
+        for (QHBoxLayout* target_lay : {top_display_layout_, display_btn_layout_}) {
+            if (!target_lay) continue;
+            for (int j = 0; j < target_lay->count(); ++j) {
+                if (auto* b = qobject_cast<QPushButton*>(target_lay->itemAt(j)->widget())) {
+                    b->setChecked(j == static_cast<int>(active_idx));
+                }
+            }
+        }
+    };
+
     auto rebuild_into = [&](QHBoxLayout* lay, QWidget* parent, const char* css_class, bool compact) {
         if (!lay) return;
         while (QLayoutItem* item = lay->takeAt(0)) {
@@ -804,21 +841,22 @@ void VideoWindow::RebuildDisplayButtons(const DisplayListPayload& list) {
         for (uint8_t i = 0; i < list.count; ++i) {
             const auto& d = list.displays[i];
             QString label = compact
-                ? QStringLiteral("🖥 %1").arg(i + 1)
+                ? (d.is_primary ? QStringLiteral("🖥 %1(主)").arg(i + 1) : QStringLiteral("🖥 %1").arg(i + 1))
                 : (d.is_primary
                     ? QStringLiteral("屏 %1 (主) %2×%3").arg(i + 1).arg(d.width).arg(d.height)
                     : QStringLiteral("屏 %1 %2×%3").arg(i + 1).arg(d.width).arg(d.height));
             auto* btn = new QPushButton(label, parent);
+            btn->setToolTip(QStringLiteral("屏幕 %1%2 · %3×%4 @ (%5, %6)")
+                .arg(i + 1).arg(d.is_primary ? QStringLiteral(" (主屏)") : QString())
+                .arg(d.width).arg(d.height).arg(d.left).arg(d.top));
             btn->setProperty("class", css_class);
             btn->setCheckable(true);
             btn->setChecked(i == list.active_index);
-            connect(btn, &QPushButton::clicked, this, [this, idx = i, lay]() {
-                // Immediate visual highlight on click
-                for (int j = 0; j < lay->count(); ++j) {
-                    if (auto* b = qobject_cast<QPushButton*>(lay->itemAt(j)->widget())) {
-                        b->setChecked(j == static_cast<int>(idx));
-                    }
-                }
+            connect(btn, &QPushButton::clicked, this, [this, idx = i, sync_checked]() {
+                pending_switch_idx_ = static_cast<int>(idx);
+                pending_switch_ms_ = session_clock_.elapsed();
+                sync_checked(idx);
+                Logf("UI", "User clicked display tab %u (idx=%u)", idx + 1, idx);
                 viewer_.SwitchDisplay(idx);
             });
             lay->addWidget(btn);
