@@ -241,6 +241,15 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
     switch (hdr.type) {
     case PKT_INPUT_EVENT: {
         if (allow_input_.load() && len >= sizeof(InputEventPayload)) {
+            // Deduplicate redundant UDP copies of critical mouse/key edges by hdr.seq!
+            if (hdr.seq != 0) {
+                std::lock_guard<std::mutex> lk(input_dedup_mtx_);
+                for (uint32_t s : recent_input_seqs_) {
+                    if (s == hdr.seq) return;
+                }
+                recent_input_seqs_[recent_input_pos_] = hdr.seq;
+                recent_input_pos_ = (recent_input_pos_ + 1) % 32;
+            }
             InputEventPayload ev{};
             std::memcpy(&ev, payload, sizeof(ev));
             DisplayRect r{};
@@ -441,7 +450,16 @@ void RemoteHost::StreamLoop() {
     int64_t last_sent_ms = 0;
 
     CapturedFrame cap;
+    CapturedFrame last_static_cap;
     std::vector<uint8_t> encoded;
+
+    // UU-Remote-style Scroll-Blur -> Stop-Sharpen Progressive Refinement State Machine:
+    // During rapid scrolling/motion, cap bitrate/quality temporarily so frames stay tiny (<15ms wire latency).
+    // When motion stops, immediately send 3 high-quality refinement passes so text sharpens to crystal clarity.
+    int consecutive_motion_frames = 0;
+    bool in_fast_motion_mode = false;
+    int refine_passes_left = 0;
+    int64_t next_refine_ms = 0;
 
     while (running_.load()) {
         // Handle pending Privacy Screen toggle on stream thread
@@ -467,7 +485,7 @@ void RemoteHost::StreamLoop() {
 
         auto tr_stats = transport_->GetStats();
         if (tr_stats.mode == LinkMode::DISCONNECTED || tr_stats.mode == LinkMode::PUNCHING) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
             force_idr_.store(true);
             continue;
         }
@@ -482,13 +500,29 @@ void RemoteHost::StreamLoop() {
         PollAndSendCursorShape(false);
 
         uint32_t fps = target_fps_.load();
+        uint32_t base_kbps = target_bitrate_kbps_.load();
         int64_t frame_interval_ms = std::max<int64_t>(8, 1000 / std::max<uint32_t>(1, fps));
 
         bool need_idr = force_idr_.exchange(false);
-        bool periodic_refresh = (loop_start - last_sent_ms >= 500);
+        bool periodic_refresh = (loop_start - last_sent_ms >= 1500);
         bool got_cap = capturer_.Capture(cap, static_cast<int>(frame_interval_ms), need_idr || periodic_refresh);
 
         if (got_cap && !cap.bgra.empty()) {
+            if (cap.changed) {
+                consecutive_motion_frames++;
+                last_static_cap = cap;
+                refine_passes_left = 3;
+                next_refine_ms = NowMs() + 55;
+
+                // After 3+ consecutive changing frames (scrolling / dragging), prioritize ultra-low latency:
+                // cap rate to 50% + fast QP so frames stay tiny and never cause UDP queue lag.
+                if (consecutive_motion_frames >= 3 && !in_fast_motion_mode) {
+                    in_fast_motion_mode = true;
+                    uint32_t fast_kbps = std::max<uint32_t>(1500, base_kbps / 2);
+                    encoder_.SetDynamicRate(fast_kbps, 38);
+                }
+            }
+
             int64_t t0 = NowMs();
             bool is_kf = false;
             if (encoder_.EncodeBgra(cap.bgra.data(), cap.width, cap.height, cap.stride, need_idr, encoded, is_kf)) {
@@ -498,6 +532,42 @@ void RemoteHost::StreamLoop() {
                 stat_frames++;
                 stat_bytes += encoded.size();
                 stat_encode_ms_sum += enc_ms;
+
+                // Also drop into fast-motion mode immediately if a single frame blew past 1.8x per-frame budget
+                size_t frame_budget = std::max<size_t>(12000, (static_cast<size_t>(base_kbps) * 125) / std::max<uint32_t>(1, fps));
+                if (!is_kf && cap.changed && encoded.size() > frame_budget * 2 && !in_fast_motion_mode) {
+                    in_fast_motion_mode = true;
+                    encoder_.SetDynamicRate(std::max<uint32_t>(1500, base_kbps / 2), 38);
+                }
+            }
+        } else {
+            // Screen is static! Exit fast-motion mode and execute progressive sharpening passes.
+            consecutive_motion_frames = 0;
+            int64_t now_ref = NowMs();
+            if (refine_passes_left > 0 && !last_static_cap.bgra.empty() && now_ref >= next_refine_ms) {
+                if (in_fast_motion_mode || refine_passes_left == 3) {
+                    in_fast_motion_mode = false;
+                    // Boost bitrate & quality for static text/UI progressive refinement pass!
+                    uint32_t sharp_kbps = std::min<uint32_t>(60000, static_cast<uint32_t>(base_kbps * 1.5));
+                    encoder_.SetDynamicRate(sharp_kbps, refine_passes_left == 1 ? 94 : 84);
+                }
+                int64_t t0 = NowMs();
+                bool is_kf = false;
+                if (encoder_.EncodeBgra(last_static_cap.bgra.data(), last_static_cap.width,
+                                        last_static_cap.height, last_static_cap.stride, false, encoded, is_kf)) {
+                    uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
+                    SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(),
+                                     last_static_cap.capture_ts_us, enc_ms);
+                    last_sent_ms = NowMs();
+                    stat_frames++;
+                    stat_bytes += encoded.size();
+                    stat_encode_ms_sum += enc_ms;
+                }
+                refine_passes_left--;
+                next_refine_ms = NowMs() + (refine_passes_left == 2 ? 70 : 95);
+                if (refine_passes_left == 0) {
+                    encoder_.SetDynamicRate(base_kbps, 72);
+                }
             }
         }
 
@@ -517,9 +587,12 @@ void RemoteHost::StreamLoop() {
             stat_encode_ms_sum = 0.0;
         }
 
-        int64_t elapsed = NowMs() - loop_start;
-        if (elapsed < frame_interval_ms) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(frame_interval_ms - elapsed));
+        // Event-driven zero-wait pacing: only sleep remainder if we actually produced a frame faster than target FPS
+        if (got_cap) {
+            int64_t elapsed = NowMs() - loop_start;
+            if (elapsed < frame_interval_ms) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(frame_interval_ms - elapsed));
+            }
         }
     }
 }

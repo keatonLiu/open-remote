@@ -13,6 +13,7 @@ Write-Host "=== Configuring & Building OpenRemote (Release, MSVC 2019 + Qt 6.5.3
 $batPath = Join-Path $Root "build_step.bat"
 $batContent = @"
 @echo off
+set VSLANG=1033
 call "$VsDevCmd"
 if errorlevel 1 exit /b 1
 "$CmakeExe" -S "$Root" -B "$BuildDir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="$NinjaExe" -DCMAKE_PREFIX_PATH="$QtDir"

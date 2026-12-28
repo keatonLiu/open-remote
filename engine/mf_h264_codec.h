@@ -1,5 +1,6 @@
 #pragma once
 
+#include <d3d11.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mftransform.h>
@@ -39,6 +40,8 @@ public:
         bool& out_is_keyframe);
 
     void UpdateBitrate(uint32_t bitrate_kbps);
+    // Dynamic rate/quality control for scroll-blur -> stop-sharpen progressive refinement
+    void SetDynamicRate(uint32_t bitrate_kbps, uint32_t quality_0_100);
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     std::string EncoderName() const { return encoder_name_; }
@@ -48,8 +51,12 @@ private:
     bool CreateEncoderMft(bool try_hardware);
     bool ConfigureTypes(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps);
     bool DrainOutput(std::vector<uint8_t>& out_annexb, bool& out_is_keyframe);
+    bool EncodeAsyncMft(IMFSample* in_sample, std::vector<uint8_t>& out_annexb, bool& out_is_keyframe);
 
+    Microsoft::WRL::ComPtr<ID3D11Device> d3d_dev_;
+    Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> dxgi_mgr_;
     Microsoft::WRL::ComPtr<IMFTransform> mft_;
+    Microsoft::WRL::ComPtr<IMFMediaEventGenerator> event_gen_;
     Microsoft::WRL::ComPtr<ICodecAPI> codec_api_;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
@@ -57,6 +64,7 @@ private:
     uint32_t bitrate_kbps_ = 8000;
     uint64_t frame_index_ = 0;
     bool is_hardware_ = false;
+    bool is_async_ = false;
     bool output_provides_samples_ = false;
     DWORD output_buf_size_ = 0;
     std::string encoder_name_;

@@ -112,9 +112,14 @@ if(WIN32 OR APPLE)
             engine/mac_capturer.mm
             engine/mac_h264_codec.mm
             engine/mac_input_injector.mm
+            engine/mac_permissions.mm
             engine/privacy_screen_mac.mm
         )
-        set_source_files_properties(engine/mac_capturer.mm engine/privacy_screen_mac.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+        set_source_files_properties(
+            engine/mac_capturer.mm
+            engine/mac_permissions.mm
+            engine/privacy_screen_mac.mm
+            PROPERTIES COMPILE_FLAGS "-fobjc-arc")
         set_target_properties(OpenRemote PROPERTIES
             MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/macos/Info.plist.in"
             MACOSX_BUNDLE_BUNDLE_NAME "OpenRemote"

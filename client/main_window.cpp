@@ -1,6 +1,13 @@
 #include "main_window.h"
 #include "theme.h"
 
+#ifdef __APPLE__
+#include "mac_permissions.h"
+#include <QDialog>
+#include <QProcess>
+#include <functional>
+#endif
+
 #include <QApplication>
 #include <QClipboard>
 #include <QDateTime>
@@ -401,6 +408,130 @@ protected:
     }
 };
 
+#ifdef __APPLE__
+// Mandatory macOS onboarding wizard: guides & enforces granting Screen Recording + Accessibility permissions
+void ShowMacPermissionOnboardingIfNeeded(QWidget* parent) {
+    if (HasMacScreenRecordingPermission() && HasMacAccessibilityPermission()) {
+        return;
+    }
+
+    auto* dlg = new QDialog(parent);
+    dlg->setWindowTitle(QStringLiteral("OpenRemote · macOS 首次权限引导"));
+    dlg->setModal(true);
+    dlg->setFixedWidth(520);
+    dlg->setWindowFlags(Qt::Dialog | Qt::WindowTitleHint | Qt::CustomizeWindowHint);
+    dlg->setStyleSheet("QDialog { background-color:#FFFFFF; }");
+
+    auto* root = new QVBoxLayout(dlg);
+    root->setContentsMargins(28, 24, 28, 22);
+    root->setSpacing(14);
+
+    auto* title = new QLabel(QStringLiteral("首次使用请开启以下两项 macOS 必要权限"), dlg);
+    title->setStyleSheet("color:#111827; font-size:18px; font-weight:700; background:transparent;");
+    root->addWidget(title);
+
+    auto* sub = new QLabel(QStringLiteral("为确保画面超低延迟采集、窗口拖动及键鼠精准控制正常工作，请在系统设置中勾选允许 OpenRemote。"), dlg);
+    sub->setWordWrap(true);
+    sub->setStyleSheet("color:#6B7280; font-size:13px; background:transparent;");
+    root->addWidget(sub);
+
+    auto make_step = [&](const QString& step_title, const QString& desc, QLabel*& badge_out, std::function<void()> on_open) {
+        auto* card = new QFrame(dlg);
+        card->setProperty("class", "SubCard");
+        auto* row = new QHBoxLayout(card);
+        row->setContentsMargins(16, 14, 16, 14);
+        row->setSpacing(12);
+
+        auto* left = new QVBoxLayout();
+        left->setSpacing(4);
+        auto* hrow = new QHBoxLayout();
+        hrow->setSpacing(8);
+        auto* t = new QLabel(step_title, card);
+        t->setStyleSheet("color:#181D26; font-size:14px; font-weight:700; background:transparent;");
+        hrow->addWidget(t);
+        badge_out = new QLabel(QStringLiteral("● 未授权"), card);
+        badge_out->setStyleSheet("background-color:#FFE4E6; color:#BE123C; border-radius:9px; padding:2px 8px; font-size:11px; font-weight:700;");
+        hrow->addWidget(badge_out);
+        hrow->addStretch(1);
+        left->addLayout(hrow);
+
+        auto* d = new QLabel(desc, card);
+        d->setWordWrap(true);
+        d->setStyleSheet("color:#6B7280; font-size:12px; background:transparent;");
+        left->addWidget(d);
+        row->addLayout(left, 1);
+
+        auto* btn = new QPushButton(QStringLiteral("前往开启"), card);
+        btn->setProperty("class", "PrimaryBtn");
+        QObject::connect(btn, &QPushButton::clicked, dlg, [on_open]() { on_open(); });
+        row->addWidget(btn);
+
+        root->addWidget(card);
+    };
+
+    QLabel* scr_badge = nullptr;
+    QLabel* acc_badge = nullptr;
+    make_step(
+        QStringLiteral("1. 屏幕录制权限"),
+        QStringLiteral("用于 ScreenCaptureKit 硬件采集本机画面（系统设置 → 隐私与安全性 → 屏幕录制）"),
+        scr_badge,
+        []() { RequestMacScreenRecordingPermission(); });
+    make_step(
+        QStringLiteral("2. 辅助功能权限（键鼠控制）"),
+        QStringLiteral("用于接收远端鼠标移动、拖动窗口、点击按钮及键盘输入（隐私与安全性 → 辅助功能）"),
+        acc_badge,
+        []() { RequestMacAccessibilityPermission(); });
+
+    auto* tip = new QLabel(QStringLiteral("提示：首次在系统设置中勾选「屏幕录制」后，macOS 需重启应用才会刷新授权状态，可点击下方「重启应用生效」。"), dlg);
+    tip->setWordWrap(true);
+    tip->setStyleSheet("background-color:#E6F2FF; color:#1D63DB; border-radius:8px; padding:10px 12px; font-size:12px;");
+    root->addWidget(tip);
+
+    auto* btn_row = new QHBoxLayout();
+    btn_row->setSpacing(10);
+
+    auto* restart_btn = new QPushButton(QStringLiteral("重启应用生效"), dlg);
+    restart_btn->setProperty("class", "SecondaryBtn");
+    QObject::connect(restart_btn, &QPushButton::clicked, dlg, []() {
+        QProcess::startDetached(QCoreApplication::applicationFilePath(), QCoreApplication::arguments().mid(1));
+        QCoreApplication::quit();
+    });
+    btn_row->addWidget(restart_btn);
+    btn_row->addStretch(1);
+
+    auto* done_btn = new QPushButton(QStringLiteral("等待两项权限开启..."), dlg);
+    done_btn->setProperty("class", "PrimaryBtn");
+    done_btn->setEnabled(false);
+    QObject::connect(done_btn, &QPushButton::clicked, dlg, &QDialog::accept);
+    btn_row->addWidget(done_btn);
+    root->addLayout(btn_row);
+
+    auto* poll = new QTimer(dlg);
+    poll->setInterval(800);
+    auto refresh = [scr_badge, acc_badge, done_btn]() {
+        bool scr_ok = HasMacScreenRecordingPermission();
+        bool acc_ok = HasMacAccessibilityPermission();
+        scr_badge->setText(scr_ok ? QStringLiteral("✓ 已授权") : QStringLiteral("● 未授权"));
+        scr_badge->setStyleSheet(scr_ok
+            ? "background-color:#DCFCE7; color:#15803D; border-radius:9px; padding:2px 8px; font-size:11px; font-weight:700;"
+            : "background-color:#FFE4E6; color:#BE123C; border-radius:9px; padding:2px 8px; font-size:11px; font-weight:700;");
+        acc_badge->setText(acc_ok ? QStringLiteral("✓ 已授权") : QStringLiteral("● 未授权"));
+        acc_badge->setStyleSheet(acc_ok
+            ? "background-color:#DCFCE7; color:#15803D; border-radius:9px; padding:2px 8px; font-size:11px; font-weight:700;"
+            : "background-color:#FFE4E6; color:#BE123C; border-radius:9px; padding:2px 8px; font-size:11px; font-weight:700;");
+        bool all_ok = scr_ok && acc_ok;
+        done_btn->setEnabled(all_ok);
+        done_btn->setText(all_ok ? QStringLiteral("权限已就绪，开始使用") : QStringLiteral("等待两项权限开启..."));
+    };
+    QObject::connect(poll, &QTimer::timeout, dlg, refresh);
+    refresh();
+    poll->start();
+
+    dlg->exec();
+    dlg->deleteLater();
+}
+#endif
+
 } // namespace
 
 MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
@@ -440,6 +571,9 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     host_stats_timer_.start();
 
     QTimer::singleShot(150, this, &MainWindow::onProbeAndRegister);
+#ifdef __APPLE__
+    QTimer::singleShot(280, this, [this]() { ShowMacPermissionOnboardingIfNeeded(this); });
+#endif
 }
 
 MainWindow::~MainWindow() {

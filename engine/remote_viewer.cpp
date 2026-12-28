@@ -91,10 +91,11 @@ void RemoteViewer::Stop() {
 
 void RemoteViewer::SendInputEvent(const InputEventPayload& ev, bool critical) {
     if (!running_.load() || !transport_) return;
-    transport_->SendAppPacket(PKT_INPUT_EVENT, FLAG_NONE, &ev, sizeof(ev), pkt_seq_.fetch_add(1));
+    // Reuse identical seq on redundant duplicate so RemoteHost deduplicates cleanly (zero double clicks!)
+    uint32_t seq = pkt_seq_.fetch_add(1);
+    transport_->SendAppPacket(PKT_INPUT_EVENT, FLAG_NONE, &ev, sizeof(ev), seq);
     if (critical) {
-        // Redundant duplicate for critical button/key edges to survive isolated UDP loss
-        transport_->SendAppPacket(PKT_INPUT_EVENT, FLAG_NONE, &ev, sizeof(ev), pkt_seq_.fetch_add(1));
+        transport_->SendAppPacket(PKT_INPUT_EVENT, FLAG_NONE, &ev, sizeof(ev), seq);
     }
 }
 

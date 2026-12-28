@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace openremote {
 
@@ -189,6 +190,25 @@ void VideoCanvasWidget::UpdateFrame(const QImage& img) {
         frame_ = img;
     }
     update();
+}
+
+void VideoCanvasWidget::UpdateFrameFromRaw(const uint8_t* bgra, uint32_t width, uint32_t height) {
+    if (!bgra || width == 0 || height == 0) return;
+    {
+        QMutexLocker lk(&frame_mtx_);
+        if (frame_.width() != static_cast<int>(width) || frame_.height() != static_cast<int>(height) ||
+            frame_.format() != QImage::Format_RGB32) {
+            frame_ = QImage(static_cast<int>(width), static_cast<int>(height), QImage::Format_RGB32);
+        }
+        std::memcpy(frame_.bits(), bgra, static_cast<size_t>(width) * height * 4);
+    }
+    // Coalesce UI repaints: never pile up stale frames in Qt's event queue!
+    if (!paint_pending_.exchange(true)) {
+        QMetaObject::invokeMethod(this, [this]() {
+            paint_pending_.store(false);
+            update();
+        }, Qt::QueuedConnection);
+    }
 }
 
 QRectF VideoCanvasWidget::ComputeDrawRect() const {
@@ -373,11 +393,7 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
     viewer_.Start(
         transport, peer,
         [this](const uint8_t* bgra, uint32_t w, uint32_t h) {
-            QImage img(bgra, static_cast<int>(w), static_cast<int>(h), static_cast<int>(w * 4), QImage::Format_RGB32);
-            QImage owned = img.copy();
-            QMetaObject::invokeMethod(this, [this, owned]() {
-                if (canvas_) canvas_->UpdateFrame(owned);
-            }, Qt::QueuedConnection);
+            if (canvas_) canvas_->UpdateFrameFromRaw(bgra, w, h);
         },
         [this](const std::string& utf8_text) {
             QString qtext = QString::fromUtf8(utf8_text.data(), static_cast<qsizetype>(utf8_text.size()));

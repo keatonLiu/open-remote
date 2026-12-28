@@ -80,6 +80,7 @@ std::vector<NalUnit> SplitAnnexB(const uint8_t* data, size_t len) {
 
 struct MacH264Encoder::Impl {
     VTCompressionSessionRef session = nullptr;
+    CVPixelBufferPoolRef pixel_pool = nullptr;
     std::vector<uint8_t> out_buf;
     bool out_kf = false;
     bool got_frame = false;
@@ -154,6 +155,10 @@ void MacH264Encoder::Shutdown() {
         CFRelease(impl_->session);
         impl_->session = nullptr;
     }
+    if (impl_ && impl_->pixel_pool) {
+        CVPixelBufferPoolRelease(impl_->pixel_pool);
+        impl_->pixel_pool = nullptr;
+    }
     width_ = 0;
     height_ = 0;
     frame_index_ = 0;
@@ -182,9 +187,15 @@ bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, u
 
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
 
-    int32_t gop = static_cast<int32_t>(fps_ * 2);
+    int32_t max_delay = 0;
+    CFNumberRef delayRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &max_delay);
+    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_MaxFrameDelayCount, delayRef);
+    CFRelease(delayRef);
+
+    int32_t gop = static_cast<int32_t>(fps_ * 4);
     CFNumberRef gopRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &gop);
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopRef);
     CFRelease(gopRef);
@@ -194,18 +205,58 @@ bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, u
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsRef);
     CFRelease(fpsRef);
 
-    UpdateBitrate(bitrate_kbps_);
+    // Pre-allocate reusable CVPixelBufferPool to eliminate per-frame GPU/CPU surface allocations
+    uint32_t pix_fmt = kCVPixelFormatType_32BGRA;
+    int32_t pw = static_cast<int32_t>(width_);
+    int32_t ph = static_cast<int32_t>(height_);
+    CFNumberRef fmtNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pix_fmt);
+    CFNumberRef wNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pw);
+    CFNumberRef hNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &ph);
+    const void* pkeys[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey};
+    const void* pvals[] = {fmtNum, wNum, hNum};
+    CFDictionaryRef poolAttrs = CFDictionaryCreate(
+        kCFAllocatorDefault, pkeys, pvals, 3,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CVPixelBufferPoolCreate(kCFAllocatorDefault, nullptr, poolAttrs, &impl_->pixel_pool);
+    CFRelease(poolAttrs);
+    CFRelease(fmtNum);
+    CFRelease(wNum);
+    CFRelease(hNum);
+
+    SetDynamicRate(bitrate_kbps_, 70);
     VTCompressionSessionPrepareToEncodeFrames(impl_->session);
     return true;
 }
 
 void MacH264Encoder::UpdateBitrate(uint32_t bitrate_kbps) {
+    SetDynamicRate(bitrate_kbps, 70);
+}
+
+void MacH264Encoder::SetDynamicRate(uint32_t bitrate_kbps, uint32_t quality_0_100) {
     bitrate_kbps_ = std::max<uint32_t>(500, std::min<uint32_t>(80000, bitrate_kbps));
     if (!impl_ || !impl_->session) return;
+
     int32_t bps = static_cast<int32_t>(bitrate_kbps_ * 1000u);
     CFNumberRef bpsRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bps);
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_AverageBitRate, bpsRef);
     CFRelease(bpsRef);
+
+    // Tight VBV burst cap over 0.15s window prevents scrolling frames from flooding UDP & causing latency spikes
+    double bytes_per_window = static_cast<double>(bps) / 8.0 * 0.18;
+    double window_sec = 0.15;
+    CFNumberRef bytesRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &bytes_per_window);
+    CFNumberRef secRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &window_sec);
+    const void* lims[2] = {bytesRef, secRef};
+    CFArrayRef limArr = CFArrayCreate(kCFAllocatorDefault, lims, 2, &kCFTypeArrayCallBacks);
+    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_DataRateLimits, limArr);
+    CFRelease(limArr);
+    CFRelease(bytesRef);
+    CFRelease(secRef);
+
+    float q = std::max(0.20f, std::min(0.95f, static_cast<float>(quality_0_100) / 100.0f));
+    CFNumberRef qRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &q);
+    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_Quality, qRef);
+    CFRelease(qRef);
 }
 
 bool MacH264Encoder::EncodeBgra(
@@ -217,7 +268,11 @@ bool MacH264Encoder::EncodeBgra(
     if (!impl_ || !impl_->session || !bgra) return false;
 
     CVPixelBufferRef pb = nullptr;
-    if (CVPixelBufferCreate(kCFAllocatorDefault, width_, height_, kCVPixelFormatType_32BGRA, nullptr, &pb) != kCVReturnSuccess || !pb) {
+    if (impl_->pixel_pool) {
+        if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, impl_->pixel_pool, &pb) != kCVReturnSuccess || !pb) {
+            return false;
+        }
+    } else if (CVPixelBufferCreate(kCFAllocatorDefault, width_, height_, kCVPixelFormatType_32BGRA, nullptr, &pb) != kCVReturnSuccess || !pb) {
         return false;
     }
 
@@ -330,7 +385,11 @@ struct MacH264Decoder::Impl {
         OSStatus st = VTDecompressionSessionCreate(
             kCFAllocatorDefault, fmt, nullptr, dst_attrs, &cb, &session);
         CFRelease(dst_attrs);
-        return (st == noErr && session != nullptr);
+        if (st == noErr && session) {
+            VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+            return true;
+        }
+        return false;
     }
 };
 

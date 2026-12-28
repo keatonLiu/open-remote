@@ -23,6 +23,8 @@ public:
         bool& out_is_keyframe);
 
     void UpdateBitrate(uint32_t bitrate_kbps);
+    // Dynamic rate/quality control for scroll-blur -> stop-sharpen progressive refinement
+    void SetDynamicRate(uint32_t bitrate_kbps, uint32_t quality_0_100);
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     std::string EncoderName() const { return "Apple VideoToolbox H.264 HW"; }

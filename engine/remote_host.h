@@ -102,6 +102,10 @@ private:
     std::mutex cache_mtx_;
     std::deque<SentFrameCache> sent_cache_;
 
+    std::mutex input_dedup_mtx_;
+    uint32_t recent_input_seqs_[32]{};
+    size_t recent_input_pos_ = 0;
+
     mutable std::mutex stats_mtx_;
     HostRuntimeStats stats_;
     uint64_t nack_rtx_sent_ = 0;

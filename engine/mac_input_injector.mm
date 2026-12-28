@@ -3,9 +3,18 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 
+#include <chrono>
+#include <cmath>
+#include <mutex>
+
 namespace openremote {
 
 namespace {
+
+int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // Map standard Windows VK_* virtual key codes to macOS CGKeyCode (ANSI layout)
 int WinVkToMacKeyCode(uint32_t vk) {
@@ -64,6 +73,20 @@ int WinVkToMacKeyCode(uint32_t vk) {
     }
 }
 
+CGEventFlags ModifierFlagForMacKey(int mac_kc) {
+    switch (mac_kc) {
+    case kVK_Shift:
+    case kVK_RightShift:   return kCGEventFlagMaskShift;
+    case kVK_Control:
+    case kVK_RightControl: return kCGEventFlagMaskControl;
+    case kVK_Option:
+    case kVK_RightOption:  return kCGEventFlagMaskAlternate;
+    case kVK_Command:
+    case kVK_RightCommand: return kCGEventFlagMaskCommand;
+    default:               return 0;
+    }
+}
+
 CGPoint NormalizedToMacPoint(uint16_t nx, uint16_t ny, const DisplayRect& target) {
     if (target.width > 0 && target.height > 0) {
         double px = static_cast<double>(target.left) + (static_cast<double>(nx) / 65535.0) * static_cast<double>(target.width);
@@ -76,41 +99,181 @@ CGPoint NormalizedToMacPoint(uint16_t nx, uint16_t ny, const DisplayRect& target
     return CGPointMake(px, py);
 }
 
+struct MacInputState {
+    std::mutex mtx;
+    CGEventSourceRef source = nullptr;
+    bool left_down = false;
+    bool right_down = false;
+    bool middle_down = false;
+    bool has_last_pt = false;
+    CGPoint last_pt = CGPointMake(0, 0);
+    int64_t last_down_ms = 0;
+    uint8_t last_down_btn = 0;
+    CGPoint last_down_pt = CGPointMake(0, 0);
+    int64_t click_state = 1;
+    CGEventFlags mod_flags = 0;
+
+    CGEventSourceRef EnsureSource() {
+        if (!source) {
+            source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        }
+        return source;
+    }
+};
+
+MacInputState& State() {
+    static MacInputState s;
+    return s;
+}
+
 } // namespace
 
 void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& target_display) {
+    auto& st = State();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    CGEventSourceRef src = st.EnsureSource();
+
     switch (ev.event_type) {
     case INPUT_MOUSE_MOVE: {
         CGPoint pt = NormalizedToMacPoint(ev.x, ev.y, target_display);
-        CGEventRef e = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
-        if (e) { CGEventPost(kCGHIDEventTap, e); CFRelease(e); }
+        double dx = st.has_last_pt ? (pt.x - st.last_pt.x) : 0.0;
+        double dy = st.has_last_pt ? (pt.y - st.last_pt.y) : 0.0;
+        st.last_pt = pt;
+        st.has_last_pt = true;
+
+        // CRITICAL for macOS WindowServer: while a mouse button is held, MUST post *MouseDragged
+        // (never kCGEventMouseMoved), otherwise macOS refuses to drag window titlebars, tabs, or text!
+        CGEventType type = kCGEventMouseMoved;
+        CGMouseButton btn = kCGMouseButtonLeft;
+        if (st.left_down) {
+            type = kCGEventLeftMouseDragged;
+            btn = kCGMouseButtonLeft;
+        } else if (st.right_down) {
+            type = kCGEventRightMouseDragged;
+            btn = kCGMouseButtonRight;
+        } else if (st.middle_down) {
+            type = kCGEventOtherMouseDragged;
+            btn = kCGMouseButtonCenter;
+        }
+
+        CGEventRef e = CGEventCreateMouseEvent(src, type, pt, btn);
+        if (e) {
+            CGEventSetDoubleValueField(e, kCGMouseEventDeltaX, dx);
+            CGEventSetDoubleValueField(e, kCGMouseEventDeltaY, dy);
+            if (st.left_down || st.right_down || st.middle_down) {
+                CGEventSetIntegerValueField(e, kCGMouseEventClickState, st.click_state);
+            }
+            if (st.mod_flags != 0) {
+                CGEventSetFlags(e, st.mod_flags);
+            }
+            CGEventPost(kCGHIDEventTap, e);
+            CFRelease(e);
+        }
         break;
     }
     case INPUT_MOUSE_DOWN: {
         CGPoint pt = NormalizedToMacPoint(ev.x, ev.y, target_display);
+
+        // Move cursor onto target first so hover-activated macOS controls (traffic-light minimize/close buttons!)
+        // enter hover state cleanly before MouseDown arrives.
+        if (!st.has_last_pt || std::fabs(pt.x - st.last_pt.x) > 1.0 || std::fabs(pt.y - st.last_pt.y) > 1.0) {
+            CGEventRef mv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+            if (mv) {
+                CGEventPost(kCGHIDEventTap, mv);
+                CFRelease(mv);
+            }
+        }
+        st.last_pt = pt;
+        st.has_last_pt = true;
+
+        int64_t now = NowMs();
+        double dist = std::hypot(pt.x - st.last_down_pt.x, pt.y - st.last_down_pt.y);
+        if (ev.button == st.last_down_btn && (now - st.last_down_ms) <= 420 && dist <= 5.0) {
+            st.click_state = (st.click_state >= 3) ? 1 : (st.click_state + 1);
+        } else {
+            st.click_state = 1;
+        }
+        st.last_down_ms = now;
+        st.last_down_btn = ev.button;
+        st.last_down_pt = pt;
+
         CGEventType type = kCGEventLeftMouseDown;
         CGMouseButton btn = kCGMouseButtonLeft;
-        if (ev.button == 2) { type = kCGEventRightMouseDown; btn = kCGMouseButtonRight; }
-        else if (ev.button == 3) { type = kCGEventOtherMouseDown; btn = kCGMouseButtonCenter; }
-        CGEventRef e = CGEventCreateMouseEvent(nullptr, type, pt, btn);
-        if (e) { CGEventPost(kCGHIDEventTap, e); CFRelease(e); }
+        int64_t btn_num = 0;
+        if (ev.button == 2) {
+            type = kCGEventRightMouseDown;
+            btn = kCGMouseButtonRight;
+            btn_num = 1;
+            st.right_down = true;
+        } else if (ev.button == 3) {
+            type = kCGEventOtherMouseDown;
+            btn = kCGMouseButtonCenter;
+            btn_num = 2;
+            st.middle_down = true;
+        } else {
+            st.left_down = true;
+        }
+
+        CGEventRef e = CGEventCreateMouseEvent(src, type, pt, btn);
+        if (e) {
+            CGEventSetIntegerValueField(e, kCGMouseEventClickState, st.click_state);
+            CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, btn_num);
+            if (st.mod_flags != 0) {
+                CGEventSetFlags(e, st.mod_flags);
+            }
+            CGEventPost(kCGHIDEventTap, e);
+            CFRelease(e);
+        }
         break;
     }
     case INPUT_MOUSE_UP: {
         CGPoint pt = NormalizedToMacPoint(ev.x, ev.y, target_display);
+        st.last_pt = pt;
+        st.has_last_pt = true;
+
         CGEventType type = kCGEventLeftMouseUp;
         CGMouseButton btn = kCGMouseButtonLeft;
-        if (ev.button == 2) { type = kCGEventRightMouseUp; btn = kCGMouseButtonRight; }
-        else if (ev.button == 3) { type = kCGEventOtherMouseUp; btn = kCGMouseButtonCenter; }
-        CGEventRef e = CGEventCreateMouseEvent(nullptr, type, pt, btn);
-        if (e) { CGEventPost(kCGHIDEventTap, e); CFRelease(e); }
+        int64_t btn_num = 0;
+        if (ev.button == 2) {
+            type = kCGEventRightMouseUp;
+            btn = kCGMouseButtonRight;
+            btn_num = 1;
+            st.right_down = false;
+        } else if (ev.button == 3) {
+            type = kCGEventOtherMouseUp;
+            btn = kCGMouseButtonCenter;
+            btn_num = 2;
+            st.middle_down = false;
+        } else {
+            st.left_down = false;
+        }
+
+        CGEventRef e = CGEventCreateMouseEvent(src, type, pt, btn);
+        if (e) {
+            CGEventSetIntegerValueField(e, kCGMouseEventClickState, st.click_state);
+            CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, btn_num);
+            if (st.mod_flags != 0) {
+                CGEventSetFlags(e, st.mod_flags);
+            }
+            CGEventPost(kCGHIDEventTap, e);
+            CFRelease(e);
+        }
         break;
     }
     case INPUT_MOUSE_WHEEL: {
-        int32_t lines = static_cast<int32_t>(ev.wheel_delta) / 40;
-        if (lines == 0 && ev.wheel_delta != 0) lines = (ev.wheel_delta > 0) ? 1 : -1;
-        CGEventRef e = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 1, lines);
-        if (e) { CGEventPost(kCGHIDEventTap, e); CFRelease(e); }
+        int32_t pixels = static_cast<int32_t>(ev.wheel_delta) / 3;
+        if (pixels == 0 && ev.wheel_delta != 0) pixels = (ev.wheel_delta > 0) ? 10 : -10;
+        CGEventRef e = CGEventCreateScrollWheelEvent(src, kCGScrollEventUnitPixel, 1, pixels);
+        if (e) {
+            if (st.has_last_pt) {
+                CGEventSetLocation(e, st.last_pt);
+            }
+            if (st.mod_flags != 0) {
+                CGEventSetFlags(e, st.mod_flags);
+            }
+            CGEventPost(kCGHIDEventTap, e);
+            CFRelease(e);
+        }
         break;
     }
     case INPUT_KEY_DOWN:
@@ -118,14 +281,31 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
         int mac_kc = WinVkToMacKeyCode(ev.vk_code);
         if (mac_kc < 0) break;
         bool down = (ev.event_type == INPUT_KEY_DOWN);
-        CGEventRef e = CGEventCreateKeyboardEvent(nullptr, static_cast<CGKeyCode>(mac_kc), down);
-        if (e) { CGEventPost(kCGHIDEventTap, e); CFRelease(e); }
+
+        CGEventFlags mod_bit = ModifierFlagForMacKey(mac_kc);
+        if (mod_bit != 0) {
+            if (down) st.mod_flags |= mod_bit;
+            else st.mod_flags &= ~mod_bit;
+            CGEventRef e = CGEventCreateKeyboardEvent(src, static_cast<CGKeyCode>(mac_kc), down);
+            if (e) {
+                CGEventSetType(e, kCGEventFlagsChanged);
+                CGEventSetFlags(e, st.mod_flags);
+                CGEventPost(kCGHIDEventTap, e);
+                CFRelease(e);
+            }
+        } else {
+            CGEventRef e = CGEventCreateKeyboardEvent(src, static_cast<CGKeyCode>(mac_kc), down);
+            if (e) {
+                CGEventSetFlags(e, st.mod_flags);
+                CGEventPost(kCGHIDEventTap, e);
+                CFRelease(e);
+            }
+        }
         break;
     }
     case INPUT_SPECIAL_CAD: {
-        // Trigger macOS Force Quit dialog (Cmd+Option+Esc)
-        CGEventRef down = CGEventCreateKeyboardEvent(nullptr, kVK_Escape, true);
-        CGEventRef up = CGEventCreateKeyboardEvent(nullptr, kVK_Escape, false);
+        CGEventRef down = CGEventCreateKeyboardEvent(src, kVK_Escape, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(src, kVK_Escape, false);
         if (down && up) {
             CGEventSetFlags(down, kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate);
             CGEventSetFlags(up, kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate);

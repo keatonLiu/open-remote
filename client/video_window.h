@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <QButtonGroup>
 #include <QElapsedTimer>
 #include <QFrame>
@@ -41,6 +42,7 @@ public:
     explicit VideoCanvasWidget(RemoteViewer* viewer, QWidget* parent = nullptr);
 
     void UpdateFrame(const QImage& img);
+    void UpdateFrameFromRaw(const uint8_t* bgra, uint32_t width, uint32_t height);
     void SetInputEnabled(bool enabled) { input_enabled_ = enabled; }
     void SetMacKeyMapEnabled(bool enabled) { mac_key_map_ = enabled; }
     void SetLocalCursorEnabled(bool enabled);
@@ -65,6 +67,7 @@ private:
     RemoteViewer* viewer_ = nullptr;
     mutable QMutex frame_mtx_;
     QImage frame_;
+    std::atomic<bool> paint_pending_{false};
     bool input_enabled_ = true;
     bool mac_key_map_ = true;
     bool local_cursor_enabled_ = true;
