@@ -1,11 +1,11 @@
 #include "main_window.h"
+#include "theme.h"
 
 #include <QApplication>
 #include <QClipboard>
 #include <QDateTime>
 #include <QFormLayout>
 #include <QFrame>
-#include <QGraphicsDropShadowEffect>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QInputDialog>
@@ -272,9 +272,9 @@ protected:
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
 
+        // Clip cleanly to top-rounded corners (outer 1px border belongs to parent HeroCard)
         QPainterPath clip;
         clip.addRoundedRect(QRectF(rect()), 11, 11);
-        // Keep bottom corners square so it meets the white bottom bar seamlessly
         clip.addRect(QRectF(0, height() - 14, width(), 14));
         p.setClipPath(clip);
 
@@ -344,6 +344,7 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     setWindowTitle(profile_name_ == "default"
         ? QStringLiteral("OpenRemote")
         : QStringLiteral("OpenRemote [%1]").arg(profile_name_));
+    setWindowIcon(CreateAppIcon());
     resize(1040, 690);
     setMinimumSize(900, 600);
 
@@ -423,6 +424,7 @@ void MainWindow::CopyWithFeedback(const QString& text, QPushButton* btn, const Q
 
 void MainWindow::BuildUi() {
     auto* central = new QWidget(this);
+    central->setObjectName("CentralRoot");
     auto* outer = new QVBoxLayout(central);
     outer->setContentsMargins(0, 0, 0, 0);
     outer->setSpacing(0);
@@ -564,11 +566,13 @@ void MainWindow::BuildUi() {
 
     // ---------- Right Stacked Content Pages ----------
     pages_ = new QStackedWidget(central);
+    pages_->setObjectName("ContentStack");
     body->addWidget(pages_, 1);
     outer->addLayout(body, 1);
 
     // ========== Page 0: 1:1 Screenshot-Aligned Device Detail Hero Page ==========
     auto* hero_page = new QWidget(pages_);
+    hero_page->setProperty("page", true);
     auto* hp_lay = new QVBoxLayout(hero_page);
     hp_lay->setContentsMargins(38, 24, 38, 20);
     hp_lay->setSpacing(14);
@@ -672,14 +676,8 @@ void MainWindow::BuildUi() {
     // Row 3: Rounded Hero Preview Card + White Bottom Action Bar (1:1 Screenshot!)
     auto* hero_card = new QFrame(hero_page);
     hero_card->setObjectName("HeroCard");
-    auto* hc_shadow = new QGraphicsDropShadowEffect(hero_card);
-    hc_shadow->setBlurRadius(20);
-    hc_shadow->setOffset(0, 4);
-    hc_shadow->setColor(QColor(15, 23, 42, 18));
-    hero_card->setGraphicsEffect(hc_shadow);
-
     auto* hc_lay = new QVBoxLayout(hero_card);
-    hc_lay->setContentsMargins(0, 0, 0, 0);
+    hc_lay->setContentsMargins(1, 1, 1, 1);
     hc_lay->setSpacing(0);
 
     auto* backdrop = new HeroBackdropWidget(hero_card);
@@ -910,6 +908,7 @@ void MainWindow::BuildUi() {
 
     // ========== Page 1: Remote Assist & Connection History ==========
     auto* assist_page = new QWidget(pages_);
+    assist_page->setProperty("page", true);
     auto* assist_lay = new QVBoxLayout(assist_page);
     assist_lay->setContentsMargins(34, 24, 34, 22);
     assist_lay->setSpacing(14);
@@ -1018,6 +1017,7 @@ void MainWindow::BuildUi() {
 
     // ========== Page 2: Favorite Devices ==========
     auto* fav_page = new QWidget(pages_);
+    fav_page->setProperty("page", true);
     auto* fav_lay = new QVBoxLayout(fav_page);
     fav_lay->setContentsMargins(34, 24, 34, 22);
     fav_lay->setSpacing(14);
@@ -1047,6 +1047,7 @@ void MainWindow::BuildUi() {
 
     // ========== Page 3: Settings ==========
     auto* set_page = new QWidget(pages_);
+    set_page->setProperty("page", true);
     auto* set_lay = new QVBoxLayout(set_page);
     set_lay->setContentsMargins(34, 24, 34, 22);
     set_lay->setSpacing(16);
@@ -1127,6 +1128,7 @@ void MainWindow::BuildUi() {
 
     // ========== Page 4: Logs ==========
     auto* log_page = new QWidget(pages_);
+    log_page->setProperty("page", true);
     auto* log_lay = new QVBoxLayout(log_page);
     log_lay->setContentsMargins(34, 24, 34, 22);
     log_lay->setSpacing(10);

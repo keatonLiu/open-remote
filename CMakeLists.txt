@@ -62,6 +62,7 @@ if(WIN32 OR APPLE)
             engine/mf_h264_codec.cpp
             engine/input_injector.cpp
             engine/privacy_screen_win.cpp
+            windows/app.rc
         )
         target_compile_definitions(UURemote PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(UURemote PRIVATE

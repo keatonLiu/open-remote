@@ -8,6 +8,8 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName("OpenRemote");
     app.setOrganizationName("OpenRemote");
+    app.setStyle(new uuremote::OpenRemoteStyle());
+    app.setWindowIcon(uuremote::CreateAppIcon());
     app.setStyleSheet(uuremote::GetUURemoteLightStyleSheet());
 
     QCommandLineParser parser;

@@ -1,10 +1,10 @@
 #include "video_window.h"
+#include "theme.h"
 
 #include <QApplication>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QFormLayout>
-#include <QGraphicsDropShadowEffect>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -349,6 +349,7 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
         : QStringLiteral("OpenRemote - %1 (%2)").arg(target_alias_, target_id_);
     if (view_only_) title += QStringLiteral(" [观看模式]");
     setWindowTitle(title);
+    setWindowIcon(CreateAppIcon());
     resize(1340, 820);
     session_clock_.start();
 
@@ -426,6 +427,7 @@ VideoWindow::~VideoWindow() {
 void VideoWindow::BuildFloatingTopBar() {
     hub_bar_ = new QFrame(canvas_);
     hub_bar_->setObjectName("FloatingHubBar");
+    hub_bar_->setAutoFillBackground(false);
     auto* hb = new QHBoxLayout(hub_bar_);
     hb->setContentsMargins(8, 4, 8, 4);
     hb->setSpacing(6);
@@ -488,12 +490,8 @@ void VideoWindow::BuildLatencyPopover() {
     // 1:1 Screenshot-matched Latency Detail Popover Card
     latency_popover_ = new QFrame(canvas_);
     latency_popover_->setObjectName("LatencyPopover");
+    latency_popover_->setAutoFillBackground(false);
     latency_popover_->setFixedWidth(316);
-    auto* lp_shadow = new QGraphicsDropShadowEffect(latency_popover_);
-    lp_shadow->setBlurRadius(26);
-    lp_shadow->setOffset(0, 6);
-    lp_shadow->setColor(QColor(15, 23, 42, 48));
-    latency_popover_->setGraphicsEffect(lp_shadow);
 
     auto* root = new QVBoxLayout(latency_popover_);
     root->setContentsMargins(20, 16, 20, 18);
@@ -573,12 +571,8 @@ void VideoWindow::BuildLatencyPopover() {
 void VideoWindow::BuildControlCenterPanel() {
     cc_panel_ = new QFrame(canvas_);
     cc_panel_->setObjectName("ControlCenterPanel");
+    cc_panel_->setAutoFillBackground(false);
     cc_panel_->setFixedWidth(366);
-    auto* cc_shadow = new QGraphicsDropShadowEffect(cc_panel_);
-    cc_shadow->setBlurRadius(26);
-    cc_shadow->setOffset(0, 6);
-    cc_shadow->setColor(QColor(15, 23, 42, 48));
-    cc_panel_->setGraphicsEffect(cc_shadow);
     auto* lay = new QVBoxLayout(cc_panel_);
     lay->setContentsMargins(16, 14, 16, 16);
     lay->setSpacing(11);
