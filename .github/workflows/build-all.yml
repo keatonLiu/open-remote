@@ -97,7 +97,7 @@ jobs:
           echo "QT_PREFIX=$QT_PREFIX" >> "$GITHUB_ENV"
           echo "Detected QT_PREFIX=$QT_PREFIX"
 
-          # macOS 26 SDK removed legacy AGL.framework; strip AGL from writable Qt6 CMake configs if present
+          # macOS 26 SDK removed legacy AGL.framework; strip all AGL forms from writable Qt6 CMake configs
           python3 - "$QT_PREFIX" <<'PY'
           import pathlib, re, sys
           root = pathlib.Path(sys.argv[1]) / "lib" / "cmake"
@@ -105,7 +105,15 @@ jobs:
               for f in root.rglob("*.cmake"):
                   try:
                       txt = f.read_text(encoding="utf-8", errors="ignore")
-                      new = re.sub(r";?-framework[; ]AGL", "", txt)
+                      if "AGL" not in txt:
+                          continue
+                      for line in txt.splitlines():
+                          if "AGL" in line:
+                              print("Found AGL in", f.name, ":", line.strip()[:140])
+                      new = re.sub(r";?\$<LINK_ONLY:[^;>\"]*AGL[^;>\"]*>", "", txt)
+                      new = re.sub(r";?-framework[; \\\"]+AGL\"?", "", new)
+                      new = re.sub(r";?\"?-framework\"?\s+\"?AGL\"?", "", new)
+                      new = re.sub(r";?[^;\"\s]*AGL\.framework", "", new)
                       if new != txt:
                           f.write_text(new, encoding="utf-8")
                           print("Patched AGL out of:", f)
