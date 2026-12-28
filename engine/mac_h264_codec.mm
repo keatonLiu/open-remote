@@ -1,0 +1,419 @@
+#include "mac_h264_codec.h"
+
+#import <CoreFoundation/CoreFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <VideoToolbox/VideoToolbox.h>
+
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+
+namespace uuremote {
+
+namespace {
+
+constexpr uint8_t kStartCode[4] = {0x00, 0x00, 0x00, 0x01};
+
+void ScaleBgraNearest(
+    const uint8_t* src, uint32_t sw, uint32_t sh, uint32_t sstride,
+    uint8_t* dst, uint32_t dw, uint32_t dh, uint32_t dstride)
+{
+    if (sw == dw && sh == dh) {
+        size_t row = static_cast<size_t>(dw) * 4;
+        for (uint32_t y = 0; y < dh; ++y) {
+            std::memcpy(dst + y * dstride, src + y * sstride, row);
+        }
+        return;
+    }
+    for (uint32_t y = 0; y < dh; ++y) {
+        uint32_t sy = static_cast<uint32_t>((static_cast<uint64_t>(y) * sh) / dh);
+        const uint8_t* srow = src + sy * sstride;
+        uint8_t* drow = dst + y * dstride;
+        for (uint32_t x = 0; x < dw; ++x) {
+            uint32_t sx = static_cast<uint32_t>((static_cast<uint64_t>(x) * sw) / dw);
+            std::memcpy(drow + x * 4, srow + sx * 4, 4);
+        }
+    }
+}
+
+struct NalUnit {
+    const uint8_t* ptr = nullptr;
+    size_t len = 0;
+    uint8_t type = 0;
+};
+
+std::vector<NalUnit> SplitAnnexB(const uint8_t* data, size_t len) {
+    std::vector<size_t> starts;
+    std::vector<size_t> sc_lens;
+    for (size_t i = 0; i + 3 < len; ++i) {
+        if (data[i] == 0 && data[i + 1] == 0) {
+            if (data[i + 2] == 1) {
+                starts.push_back(i);
+                sc_lens.push_back(3);
+                i += 2;
+            } else if (i + 3 < len && data[i + 2] == 0 && data[i + 3] == 1) {
+                starts.push_back(i);
+                sc_lens.push_back(4);
+                i += 3;
+            }
+        }
+    }
+    std::vector<NalUnit> out;
+    for (size_t k = 0; k < starts.size(); ++k) {
+        size_t nal_start = starts[k] + sc_lens[k];
+        size_t nal_end = (k + 1 < starts.size()) ? starts[k + 1] : len;
+        if (nal_end > nal_start) {
+            NalUnit u;
+            u.ptr = data + nal_start;
+            u.len = nal_end - nal_start;
+            u.type = u.ptr[0] & 0x1F;
+            out.push_back(u);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+// ======================= MacH264Encoder =======================
+
+struct MacH264Encoder::Impl {
+    VTCompressionSessionRef session = nullptr;
+    std::vector<uint8_t> out_buf;
+    bool out_kf = false;
+    bool got_frame = false;
+
+    static void OutputCallback(void* outputCallbackRefCon,
+                               void* /*sourceFrameRefCon*/,
+                               OSStatus status,
+                               VTEncodeInfoFlags /*infoFlags*/,
+                               CMSampleBufferRef sampleBuffer) {
+        if (status != noErr || !sampleBuffer || !CMSampleBufferDataIsReady(sampleBuffer)) return;
+        auto* self = reinterpret_cast<Impl*>(outputCallbackRefCon);
+        self->out_buf.clear();
+        self->out_kf = false;
+
+        bool is_kf = false;
+        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+        if (attachments && CFArrayGetCount(attachments) > 0) {
+            CFDictionaryRef dict = reinterpret_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(attachments, 0));
+            is_kf = !CFDictionaryContainsKey(dict, kCMSampleAttachmentKey_NotSync);
+        }
+        self->out_kf = is_kf;
+
+        // Prepend SPS & PPS in Annex-B format on keyframes
+        if (is_kf) {
+            CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+            if (fmt) {
+                size_t param_count = 0;
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, nullptr, nullptr, &param_count, nullptr);
+                for (size_t i = 0; i < param_count; ++i) {
+                    const uint8_t* pset = nullptr;
+                    size_t psize = 0;
+                    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &pset, &psize, nullptr, nullptr) == noErr && pset && psize > 0) {
+                        self->out_buf.insert(self->out_buf.end(), kStartCode, kStartCode + 4);
+                        self->out_buf.insert(self->out_buf.end(), pset, pset + psize);
+                    }
+                }
+            }
+        }
+
+        // Convert AVCC length-prefixed NALs to Annex-B
+        CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sampleBuffer);
+        if (!bb) return;
+        size_t total_len = 0;
+        char* data_ptr = nullptr;
+        if (CMBlockBufferGetDataPointer(bb, 0, nullptr, &total_len, &data_ptr) != noErr || !data_ptr) return;
+
+        size_t offset = 0;
+        while (offset + 4 <= total_len) {
+            uint32_t nal_len = 0;
+            std::memcpy(&nal_len, data_ptr + offset, 4);
+            nal_len = CFSwapInt32BigToHost(nal_len);
+            offset += 4;
+            if (nal_len == 0 || offset + nal_len > total_len) break;
+            self->out_buf.insert(self->out_buf.end(), kStartCode, kStartCode + 4);
+            const uint8_t* np = reinterpret_cast<const uint8_t*>(data_ptr + offset);
+            self->out_buf.insert(self->out_buf.end(), np, np + nal_len);
+            offset += nal_len;
+        }
+        self->got_frame = !self->out_buf.empty();
+    }
+};
+
+MacH264Encoder::MacH264Encoder() : impl_(new Impl()) {}
+MacH264Encoder::~MacH264Encoder() {
+    Shutdown();
+    delete impl_;
+}
+
+void MacH264Encoder::Shutdown() {
+    if (impl_ && impl_->session) {
+        VTCompressionSessionInvalidate(impl_->session);
+        CFRelease(impl_->session);
+        impl_->session = nullptr;
+    }
+    width_ = 0;
+    height_ = 0;
+    frame_index_ = 0;
+}
+
+bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps) {
+    Shutdown();
+    width_ = (width & ~1u);
+    height_ = (height & ~1u);
+    if (width_ < 64 || height_ < 64) return false;
+    fps_ = std::max<uint32_t>(10, std::min<uint32_t>(120, fps));
+    bitrate_kbps_ = std::max<uint32_t>(500, std::min<uint32_t>(80000, bitrate_kbps));
+
+    OSStatus st = VTCompressionSessionCreate(
+        kCFAllocatorDefault,
+        static_cast<int32_t>(width_),
+        static_cast<int32_t>(height_),
+        kCMVideoCodecType_H264,
+        nullptr,
+        nullptr,
+        kCFAllocatorDefault,
+        &Impl::OutputCallback,
+        impl_,
+        &impl_->session);
+    if (st != noErr || !impl_->session) return false;
+
+    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+
+    int32_t gop = static_cast<int32_t>(fps_ * 2);
+    CFNumberRef gopRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &gop);
+    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopRef);
+    CFRelease(gopRef);
+
+    int32_t fps_i = static_cast<int32_t>(fps_);
+    CFNumberRef fpsRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps_i);
+    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsRef);
+    CFRelease(fpsRef);
+
+    UpdateBitrate(bitrate_kbps_);
+    VTCompressionSessionPrepareToEncodeFrames(impl_->session);
+    return true;
+}
+
+void MacH264Encoder::UpdateBitrate(uint32_t bitrate_kbps) {
+    bitrate_kbps_ = std::max<uint32_t>(500, std::min<uint32_t>(80000, bitrate_kbps));
+    if (!impl_ || !impl_->session) return;
+    int32_t bps = static_cast<int32_t>(bitrate_kbps_ * 1000u);
+    CFNumberRef bpsRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bps);
+    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_AverageBitRate, bpsRef);
+    CFRelease(bpsRef);
+}
+
+bool MacH264Encoder::EncodeBgra(
+    const uint8_t* bgra, uint32_t src_w, uint32_t src_h, uint32_t src_stride,
+    bool force_keyframe,
+    std::vector<uint8_t>& out_annexb,
+    bool& out_is_keyframe)
+{
+    if (!impl_ || !impl_->session || !bgra) return false;
+
+    CVPixelBufferRef pb = nullptr;
+    if (CVPixelBufferCreate(kCFAllocatorDefault, width_, height_, kCVPixelFormatType_32BGRA, nullptr, &pb) != kCVReturnSuccess || !pb) {
+        return false;
+    }
+
+    CVPixelBufferLockBaseAddress(pb, 0);
+    uint8_t* dst = reinterpret_cast<uint8_t*>(CVPixelBufferGetBaseAddress(pb));
+    uint32_t dstride = static_cast<uint32_t>(CVPixelBufferGetBytesPerRow(pb));
+    ScaleBgraNearest(bgra, src_w, src_h, src_stride, dst, width_, height_, dstride);
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+
+    CFDictionaryRef props = nullptr;
+    if (force_keyframe) {
+        const void* keys[] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
+        const void* vals[] = {kCFBooleanTrue};
+        props = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+                                   &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    }
+
+    impl_->got_frame = false;
+    CMTime pts = CMTimeMake(static_cast<int64_t>(frame_index_++), static_cast<int32_t>(fps_));
+    CMTime dur = CMTimeMake(1, static_cast<int32_t>(fps_));
+    OSStatus st = VTCompressionSessionEncodeFrame(impl_->session, pb, pts, dur, props, nullptr, nullptr);
+    if (props) CFRelease(props);
+    CVPixelBufferRelease(pb);
+    if (st != noErr) return false;
+
+    VTCompressionSessionCompleteFrames(impl_->session, pts);
+    if (!impl_->got_frame) return false;
+
+    out_annexb = impl_->out_buf;
+    out_is_keyframe = impl_->out_kf;
+    return true;
+}
+
+// ======================= MacH264Decoder =======================
+
+struct MacH264Decoder::Impl {
+    VTDecompressionSessionRef session = nullptr;
+    CMVideoFormatDescriptionRef fmt = nullptr;
+    std::vector<uint8_t> sps;
+    std::vector<uint8_t> pps;
+
+    std::vector<uint8_t> out_bgra;
+    uint32_t out_w = 0;
+    uint32_t out_h = 0;
+    bool got_frame = false;
+
+    void ResetSession() {
+        if (session) {
+            VTDecompressionSessionInvalidate(session);
+            CFRelease(session);
+            session = nullptr;
+        }
+        if (fmt) {
+            CFRelease(fmt);
+            fmt = nullptr;
+        }
+    }
+
+    static void DecodeCallback(void* decompressionOutputRefCon,
+                               void* /*sourceFrameRefCon*/,
+                               OSStatus status,
+                               VTDecodeInfoFlags /*infoFlags*/,
+                               CVImageBufferRef imageBuffer,
+                               CMTime /*pts*/,
+                               CMTime /*dur*/) {
+        if (status != noErr || !imageBuffer) return;
+        auto* self = reinterpret_cast<Impl*>(decompressionOutputRefCon);
+        CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+        uint32_t w = static_cast<uint32_t>(CVPixelBufferGetWidth(imageBuffer));
+        uint32_t h = static_cast<uint32_t>(CVPixelBufferGetHeight(imageBuffer));
+        size_t stride = CVPixelBufferGetBytesPerRow(imageBuffer);
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(imageBuffer));
+        if (src && w > 0 && h > 0) {
+            self->out_w = w;
+            self->out_h = h;
+            self->out_bgra.resize(static_cast<size_t>(w) * h * 4);
+            size_t row = static_cast<size_t>(w) * 4;
+            for (uint32_t y = 0; y < h; ++y) {
+                std::memcpy(self->out_bgra.data() + y * row, src + y * stride, row);
+            }
+            self->got_frame = true;
+        }
+        CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+    }
+
+    bool EnsureSession() {
+        if (session && fmt) return true;
+        if (sps.empty() || pps.empty()) return false;
+
+        const uint8_t* param_ptrs[2] = {sps.data(), pps.data()};
+        size_t param_sizes[2] = {sps.size(), pps.size()};
+        if (CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                kCFAllocatorDefault, 2, param_ptrs, param_sizes, 4, &fmt) != noErr || !fmt) {
+            return false;
+        }
+
+        uint32_t pix_fmt = kCVPixelFormatType_32BGRA;
+        CFNumberRef pfNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pix_fmt);
+        const void* keys[] = {kCVPixelBufferPixelFormatTypeKey};
+        const void* vals[] = {pfNum};
+        CFDictionaryRef dst_attrs = CFDictionaryCreate(
+            kCFAllocatorDefault, keys, vals, 1,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFRelease(pfNum);
+
+        VTDecompressionOutputCallbackRecord cb{};
+        cb.decompressionOutputCallback = &Impl::DecodeCallback;
+        cb.decompressionOutputRefCon = this;
+
+        OSStatus st = VTDecompressionSessionCreate(
+            kCFAllocatorDefault, fmt, nullptr, dst_attrs, &cb, &session);
+        CFRelease(dst_attrs);
+        return (st == noErr && session != nullptr);
+    }
+};
+
+MacH264Decoder::MacH264Decoder() : impl_(new Impl()) {}
+MacH264Decoder::~MacH264Decoder() {
+    Shutdown();
+    delete impl_;
+}
+
+bool MacH264Decoder::Initialize(uint32_t /*init_width*/, uint32_t /*init_height*/) {
+    Shutdown();
+    return true; // Session lazily initialized upon first SPS/PPS
+}
+
+void MacH264Decoder::Shutdown() {
+    if (impl_) {
+        impl_->ResetSession();
+        impl_->sps.clear();
+        impl_->pps.clear();
+    }
+}
+
+bool MacH264Decoder::DecodeAnnexB(
+    const uint8_t* data, size_t len,
+    std::vector<uint8_t>& out_bgra,
+    uint32_t& out_width, uint32_t& out_height)
+{
+    if (!impl_ || !data || len == 0) return false;
+
+    auto nals = SplitAnnexB(data, len);
+    bool params_changed = false;
+    std::vector<uint8_t> avcc;
+    avcc.reserve(len + 32);
+
+    for (const auto& n : nals) {
+        if (n.type == 7) { // SPS
+            if (impl_->sps.size() != n.len || std::memcmp(impl_->sps.data(), n.ptr, n.len) != 0) {
+                impl_->sps.assign(n.ptr, n.ptr + n.len);
+                params_changed = true;
+            }
+        } else if (n.type == 8) { // PPS
+            if (impl_->pps.size() != n.len || std::memcmp(impl_->pps.data(), n.ptr, n.len) != 0) {
+                impl_->pps.assign(n.ptr, n.ptr + n.len);
+                params_changed = true;
+            }
+        } else if (n.type == 1 || n.type == 5) { // Slice / IDR
+            uint32_t be_len = CFSwapInt32HostToBig(static_cast<uint32_t>(n.len));
+            const uint8_t* lp = reinterpret_cast<const uint8_t*>(&be_len);
+            avcc.insert(avcc.end(), lp, lp + 4);
+            avcc.insert(avcc.end(), n.ptr, n.ptr + n.len);
+        }
+    }
+
+    if (params_changed) {
+        impl_->ResetSession();
+    }
+    if (avcc.empty() || !impl_->EnsureSession()) return false;
+
+    CMBlockBufferRef bb = nullptr;
+    if (CMBlockBufferCreateWithMemoryBlock(
+            kCFAllocatorDefault, avcc.data(), avcc.size(), kCFAllocatorNull,
+            nullptr, 0, avcc.size(), 0, &bb) != kCMBlockBufferNoErr || !bb) {
+        return false;
+    }
+
+    CMSampleBufferRef sb = nullptr;
+    const size_t sample_size = avcc.size();
+    OSStatus st = CMSampleBufferCreateReady(
+        kCFAllocatorDefault, bb, impl_->fmt, 1, 0, nullptr, 1, &sample_size, &sb);
+    CFRelease(bb);
+    if (st != noErr || !sb) return false;
+
+    impl_->got_frame = false;
+    VTDecodeInfoFlags flags_out = 0;
+    // Synchronous decode (flags = 0) for 0-buffer immediate display
+    st = VTDecompressionSessionDecodeFrame(impl_->session, sb, 0, nullptr, &flags_out);
+    CFRelease(sb);
+    if (st != noErr || !impl_->got_frame) return false;
+
+    out_bgra = impl_->out_bgra;
+    out_width = impl_->out_w;
+    out_height = impl_->out_h;
+    return true;
+}
+
+} // namespace uuremote

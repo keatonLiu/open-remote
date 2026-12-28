@@ -1,0 +1,155 @@
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+
+namespace uuremote {
+
+constexpr uint32_t kProtoMagic = 0x5555524Du; // "UURM"
+constexpr uint16_t kDefaultSignalPort = 21116;
+constexpr uint16_t kDefaultStunPort1  = 21115;
+constexpr uint16_t kDefaultStunPort2  = 21118;
+constexpr uint16_t kDefaultRelayPort  = 21117;
+
+constexpr uint16_t kMaxUdpPayload = 1200; // Safe MTU without IP fragmentation
+constexpr uint8_t  kFecGroupSize  = 6;    // 1 XOR parity packet per 6 data frags
+
+enum PacketType : uint8_t {
+    PKT_STUN_REQ       = 1,
+    PKT_STUN_RESP      = 2,
+    PKT_RELAY_BIND     = 3,
+    PKT_RELAY_BIND_ACK = 4,
+    PKT_PUNCH_SYN      = 5,
+    PKT_PUNCH_ACK      = 6,
+    PKT_PING           = 7,
+    PKT_PONG           = 8,
+    PKT_VIDEO_FRAG     = 10,
+    PKT_VIDEO_FEC      = 11,
+    PKT_VIDEO_NACK     = 12,
+    PKT_REQUEST_IDR    = 13,
+    PKT_INPUT_EVENT    = 20,
+    PKT_CLIPBOARD      = 21,
+    PKT_QOS_CONFIG     = 22,
+};
+
+enum PacketFlags : uint8_t {
+    FLAG_NONE      = 0x00,
+    FLAG_VIA_RELAY = 0x01,
+    FLAG_KEYFRAME  = 0x02,
+    FLAG_RTX       = 0x04,
+};
+
+enum PeerRole : uint8_t {
+    ROLE_HOST   = 0,
+    ROLE_VIEWER = 1,
+};
+
+enum InputEventType : uint8_t {
+    INPUT_MOUSE_MOVE     = 1, // x, y in [0..65535] normalized screen coordinates
+    INPUT_MOUSE_DOWN     = 2, // button: 1=left, 2=right, 3=middle
+    INPUT_MOUSE_UP       = 3,
+    INPUT_MOUSE_WHEEL    = 4, // delta in wheel_delta
+    INPUT_KEY_DOWN       = 5, // vk_code + scan_code
+    INPUT_KEY_UP         = 6,
+    INPUT_SPECIAL_CAD    = 7, // Ctrl+Alt+Del / TaskMgr / Lock
+};
+
+#pragma pack(push, 1)
+
+struct UdpHeader {
+    uint32_t magic;       // kProtoMagic
+    uint8_t  type;        // PacketType
+    uint8_t  flags;       // PacketFlags
+    uint16_t payload_len; // bytes following this header
+    uint32_t relay_token; // session token for Relay routing & peer validation
+    uint32_t seq;         // packet sequence or role/sender id
+};
+
+struct StunReqPayload {
+    uint64_t nonce;
+};
+
+struct StunRespPayload {
+    uint64_t nonce;
+    uint32_t mapped_ipv4; // network byte order (sin_addr.s_addr)
+    uint16_t mapped_port; // host byte order
+    uint16_t server_port; // host byte order
+};
+
+struct RelayBindPayload {
+    uint8_t  role;        // PeerRole
+    uint8_t  reserved[3];
+    uint32_t magic_check; // kProtoMagic
+};
+
+struct PunchPayload {
+    uint8_t  role;           // PeerRole
+    uint8_t  candidate_kind; // 0=LAN, 1=WAN, 2=SYMMETRIC_PREDICT
+    uint16_t punch_epoch;
+    uint64_t timestamp_us;
+};
+
+struct PingPayload {
+    uint64_t send_time_us;
+    uint8_t  path_kind; // 0=P2P, 1=RELAY
+    uint8_t  reserved[3];
+};
+
+struct VideoFragHeader {
+    uint32_t frame_id;
+    uint16_t frag_idx;
+    uint16_t frag_count;
+    uint16_t width;
+    uint16_t height;
+    uint32_t frame_size;
+    uint64_t capture_ts_us;
+    uint16_t encode_ms;
+    uint16_t codec_id; // 1=H264
+};
+
+struct VideoFecHeader {
+    uint32_t frame_id;
+    uint16_t group_start_idx; // first data frag index covered
+    uint16_t group_count;     // number of data frags covered (<= kFecGroupSize)
+    uint16_t frag_count;      // total data frags in frame
+    uint16_t max_frag_len;    // XOR padded payload length
+    uint16_t width;
+    uint16_t height;
+    uint32_t frame_size;
+    uint64_t capture_ts_us;
+    uint16_t encode_ms;
+    uint16_t codec_id;
+    // Followed by: uint16_t xor_orig_len (XOR of actual frag payload lengths) + xor_bytes[max_frag_len]
+};
+
+struct VideoNackHeader {
+    uint32_t frame_id;
+    uint16_t missing_count;
+    // Followed by uint16_t missing_indices[missing_count]
+};
+
+struct InputEventPayload {
+    uint8_t  event_type;  // InputEventType
+    uint8_t  button;      // mouse button or modifier flags
+    uint16_t x;           // normalized [0..65535]
+    uint16_t y;           // normalized [0..65535]
+    int16_t  wheel_delta; // mouse wheel delta
+    uint32_t vk_code;     // Windows Virtual-Key code
+    uint32_t scan_code;   // hardware scan code
+    uint32_t flags;       // extended key flag etc.
+};
+
+struct QosConfigPayload {
+    uint32_t target_bitrate_kbps;
+    uint16_t target_fps;
+    uint16_t max_width;   // 0 = native
+    uint16_t max_height;  // 0 = native
+    uint8_t  fec_enabled; // 1 = enabled
+    uint8_t  reserved;
+};
+
+#pragma pack(pop)
+
+static_assert(sizeof(UdpHeader) == 16, "UdpHeader must be 16 bytes");
+
+} // namespace uuremote

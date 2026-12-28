@@ -1,0 +1,28 @@
+# Build outputs & packaged artifacts
+build/
+build_*/
+dist/
+dist_*/
+server/build/
+*.exe
+*.dll
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dmg
+*.app/
+
+# Bundled third-party SDKs (auto-downloaded via aqt / Homebrew)
+third_party/
+
+# Temporary / IDE files
+build_step.bat
+.vs/
+.vscode/
+.idea/
+*.user
+.DS_Store
+__pycache__/
+*.pyc

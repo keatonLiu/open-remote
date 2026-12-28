@@ -1,0 +1,565 @@
+#include "mf_h264_codec.h"
+
+#include <codecapi.h>
+#include <mferror.h>
+#include <wmcodecdsp.h>
+
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "wmcodecdspuuid.lib")
+#pragma comment(lib, "ole32.lib")
+
+namespace uuremote {
+
+namespace {
+
+void EnsureMediaFoundation() {
+    static std::once_flag flag;
+    std::call_once(flag, []() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    });
+}
+
+inline uint8_t ClampU8(int v) {
+    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+bool ContainsIdrNal(const uint8_t* data, size_t len) {
+    for (size_t i = 0; i + 4 < len; ++i) {
+        if (data[i] == 0 && data[i + 1] == 0) {
+            size_t nal_pos = 0;
+            if (data[i + 2] == 1) nal_pos = i + 3;
+            else if (data[i + 2] == 0 && data[i + 3] == 1) nal_pos = i + 4;
+            if (nal_pos > 0 && nal_pos < len) {
+                uint8_t nal_type = data[nal_pos] & 0x1F;
+                if (nal_type == 5) return true; // IDR slice
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+void ConvertBgraToNv12(
+    const uint8_t* bgra, uint32_t src_w, uint32_t src_h, uint32_t src_stride,
+    uint8_t* nv12_out, uint32_t dst_w, uint32_t dst_h)
+{
+    uint8_t* y_plane = nv12_out;
+    uint8_t* uv_plane = nv12_out + static_cast<size_t>(dst_w) * dst_h;
+    const bool same_size = (src_w == dst_w && src_h == dst_h);
+
+    for (uint32_t y = 0; y < dst_h; ++y) {
+        uint32_t sy = same_size ? y : static_cast<uint32_t>((static_cast<uint64_t>(y) * src_h) / dst_h);
+        const uint8_t* row = bgra + static_cast<size_t>(sy) * src_stride;
+        uint8_t* y_dst = y_plane + static_cast<size_t>(y) * dst_w;
+
+        if ((y & 1u) == 0) {
+            uint8_t* uv_dst = uv_plane + static_cast<size_t>(y >> 1) * dst_w;
+            for (uint32_t x = 0; x < dst_w; x += 2) {
+                uint32_t sx0 = same_size ? x : static_cast<uint32_t>((static_cast<uint64_t>(x) * src_w) / dst_w);
+                uint32_t sx1 = same_size ? (x + 1) : static_cast<uint32_t>((static_cast<uint64_t>(x + 1) * src_w) / dst_w);
+                const uint8_t* p0 = row + sx0 * 4;
+                const uint8_t* p1 = row + sx1 * 4;
+
+                int b0 = p0[0], g0 = p0[1], r0 = p0[2];
+                int b1 = p1[0], g1 = p1[1], r1 = p1[2];
+
+                y_dst[x]     = ClampU8((( 66 * r0 + 129 * g0 +  25 * b0 + 128) >> 8) + 16);
+                y_dst[x + 1] = ClampU8((( 66 * r1 + 129 * g1 +  25 * b1 + 128) >> 8) + 16);
+
+                int r = (r0 + r1) >> 1;
+                int g = (g0 + g1) >> 1;
+                int b = (b0 + b1) >> 1;
+                uv_dst[x]     = ClampU8(((-38 * r -  74 * g + 112 * b + 128) >> 8) + 128);
+                uv_dst[x + 1] = ClampU8(((112 * r -  94 * g -  18 * b + 128) >> 8) + 128);
+            }
+        } else {
+            for (uint32_t x = 0; x < dst_w; ++x) {
+                uint32_t sx = same_size ? x : static_cast<uint32_t>((static_cast<uint64_t>(x) * src_w) / dst_w);
+                const uint8_t* p = row + sx * 4;
+                int b = p[0], g = p[1], r = p[2];
+                y_dst[x] = ClampU8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+            }
+        }
+    }
+}
+
+void ConvertNv12ToBgra(
+    const uint8_t* nv12, uint32_t width, uint32_t height, uint32_t y_stride,
+    uint8_t* bgra_out)
+{
+    const uint8_t* y_plane = nv12;
+    const uint8_t* uv_plane = nv12 + static_cast<size_t>(y_stride) * height;
+
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t* y_row = y_plane + static_cast<size_t>(y) * y_stride;
+        const uint8_t* uv_row = uv_plane + static_cast<size_t>(y >> 1) * y_stride;
+        uint8_t* dst = bgra_out + static_cast<size_t>(y) * width * 4;
+
+        for (uint32_t x = 0; x < width; ++x) {
+            int c = static_cast<int>(y_row[x]) - 16;
+            int d = static_cast<int>(uv_row[(x & ~1u)]) - 128;
+            int e = static_cast<int>(uv_row[(x & ~1u) + 1]) - 128;
+            if (c < 0) c = 0;
+            int c298 = 298 * c;
+            int r = (c298 + 409 * e + 128) >> 8;
+            int g = (c298 - 100 * d - 208 * e + 128) >> 8;
+            int b = (c298 + 516 * d + 128) >> 8;
+            dst[x * 4 + 0] = ClampU8(b);
+            dst[x * 4 + 1] = ClampU8(g);
+            dst[x * 4 + 2] = ClampU8(r);
+            dst[x * 4 + 3] = 255;
+        }
+    }
+}
+
+// ======================= MfH264Encoder =======================
+
+MfH264Encoder::MfH264Encoder() {
+    EnsureMediaFoundation();
+}
+
+MfH264Encoder::~MfH264Encoder() {
+    Shutdown();
+}
+
+void MfH264Encoder::Shutdown() {
+    if (mft_) {
+        mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    }
+    codec_api_.Reset();
+    mft_.Reset();
+    width_ = 0;
+    height_ = 0;
+    frame_index_ = 0;
+}
+
+bool MfH264Encoder::CreateEncoderMft(bool try_hardware) {
+    mft_.Reset();
+    codec_api_.Reset();
+    is_hardware_ = false;
+    encoder_name_.clear();
+
+    MFT_REGISTER_TYPE_INFO out_info = {MFMediaType_Video, MFVideoFormat_H264};
+    UINT32 flags = try_hardware
+        ? (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)
+        : (MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
+
+    IMFActivate** activates = nullptr;
+    UINT32 count = 0;
+    HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &out_info, &activates, &count);
+    if (SUCCEEDED(hr) && count > 0) {
+        for (UINT32 i = 0; i < count; ++i) {
+            Microsoft::WRL::ComPtr<IMFTransform> cand;
+            if (SUCCEEDED(activates[i]->ActivateObject(IID_PPV_ARGS(&cand))) && cand) {
+                // Unlock async hardware MFT if needed
+                Microsoft::WRL::ComPtr<IMFAttributes> attrs;
+                if (SUCCEEDED(cand->GetAttributes(&attrs)) && attrs) {
+                    UINT32 is_async = 0;
+                    if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &is_async)) && is_async) {
+                        // Skip async-only MFT in sync pipeline to keep deterministic ultra-low latency
+                        // unless we explicitly want sync MFT. Note: many HW MFTs are async-only;
+                        // if async, fall through cleanly to reliable sync MFT.
+                        activates[i]->ShutdownObject();
+                        continue;
+                    }
+                }
+                WCHAR* fname = nullptr;
+                UINT32 flen = 0;
+                if (SUCCEEDED(activates[i]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &fname, &flen)) && fname) {
+                    char narrow[256] = {};
+                    WideCharToMultiByte(CP_UTF8, 0, fname, -1, narrow, sizeof(narrow) - 1, nullptr, nullptr);
+                    encoder_name_ = narrow;
+                    CoTaskMemFree(fname);
+                }
+                mft_ = cand;
+                is_hardware_ = try_hardware;
+                break;
+            }
+        }
+        for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+        CoTaskMemFree(activates);
+    }
+
+    if (!mft_ && !try_hardware) {
+        hr = CoCreateInstance(CLSID_CMSH264EncoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft_));
+        if (SUCCEEDED(hr) && mft_) {
+            encoder_name_ = "Microsoft H.264 Low-Latency MFT";
+            is_hardware_ = false;
+        }
+    }
+
+    if (mft_) {
+        mft_.As(&codec_api_);
+        return true;
+    }
+    return false;
+}
+
+bool MfH264Encoder::ConfigureTypes(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps) {
+    // Set ultra-low latency codec parameters before media types
+    if (codec_api_) {
+        VARIANT v{};
+        v.vt = VT_BOOL;
+        v.boolVal = VARIANT_TRUE;
+        codec_api_->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+
+        v.vt = VT_UI4;
+        v.ulVal = eAVEncCommonRateControlMode_CBR;
+        codec_api_->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+
+        v.ulVal = bitrate_kbps * 1000u;
+        codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+
+        v.ulVal = 0; // Zero B-frames -> minimal encoding delay
+        codec_api_->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
+
+        v.ulVal = fps * 2; // 2-second GOP
+        codec_api_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+
+        v.ulVal = 70; // Quality/Speed balance favoring real-time speed
+        codec_api_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
+    }
+
+    // 1. Set Output Type (H.264 Annex-B)
+    Microsoft::WRL::ComPtr<IMFMediaType> out_type;
+    if (FAILED(MFCreateMediaType(&out_type))) return false;
+    out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_kbps * 1000u);
+    out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+    MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, width, height);
+    MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps, 1);
+    MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    if (FAILED(mft_->SetOutputType(0, out_type.Get(), 0))) return false;
+
+    // 2. Set Input Type (NV12)
+    Microsoft::WRL::ComPtr<IMFMediaType> in_type;
+    if (FAILED(MFCreateMediaType(&in_type))) return false;
+    in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+    in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, width, height);
+    MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, fps, 1);
+    MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    if (FAILED(mft_->SetInputType(0, in_type.Get(), 0))) return false;
+
+    MFT_OUTPUT_STREAM_INFO osi{};
+    if (SUCCEEDED(mft_->GetOutputStreamInfo(0, &osi))) {
+        output_provides_samples_ = (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+        output_buf_size_ = (osi.cbSize > 0) ? osi.cbSize : (width * height * 2);
+    } else {
+        output_provides_samples_ = false;
+        output_buf_size_ = width * height * 2;
+    }
+
+    if (FAILED(mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0))) return false;
+    if (FAILED(mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) return false;
+    return true;
+}
+
+bool MfH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps) {
+    Shutdown();
+    // Ensure even dimensions for NV12 / H.264
+    width_ = (width & ~1u);
+    height_ = (height & ~1u);
+    if (width_ < 64 || height_ < 64) return false;
+    fps_ = std::max<uint32_t>(10, std::min<uint32_t>(144, fps));
+    bitrate_kbps_ = std::max<uint32_t>(500, std::min<uint32_t>(80000, bitrate_kbps));
+    nv12_scratch_.resize(static_cast<size_t>(width_) * height_ * 3 / 2);
+
+    if (CreateEncoderMft(true) && ConfigureTypes(width_, height_, fps_, bitrate_kbps_)) {
+        return true;
+    }
+    if (CreateEncoderMft(false) && ConfigureTypes(width_, height_, fps_, bitrate_kbps_)) {
+        return true;
+    }
+    Shutdown();
+    return false;
+}
+
+void MfH264Encoder::UpdateBitrate(uint32_t bitrate_kbps) {
+    bitrate_kbps_ = std::max<uint32_t>(500, std::min<uint32_t>(80000, bitrate_kbps));
+    if (codec_api_) {
+        VARIANT v{};
+        v.vt = VT_UI4;
+        v.ulVal = bitrate_kbps_ * 1000u;
+        codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+    }
+}
+
+bool MfH264Encoder::DrainOutput(std::vector<uint8_t>& out_annexb, bool& out_is_keyframe) {
+    out_annexb.clear();
+    out_is_keyframe = false;
+
+    while (true) {
+        MFT_OUTPUT_DATA_BUFFER odb{};
+        odb.dwStreamID = 0;
+
+        Microsoft::WRL::ComPtr<IMFSample> sample;
+        if (!output_provides_samples_) {
+            Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
+            if (FAILED(MFCreateSample(&sample)) || FAILED(MFCreateMemoryBuffer(output_buf_size_, &buf))) {
+                return false;
+            }
+            sample->AddBuffer(buf.Get());
+            odb.pSample = sample.Get();
+        }
+
+        DWORD status = 0;
+        HRESULT hr = mft_->ProcessOutput(0, 1, &odb, &status);
+        if (odb.pEvents) odb.pEvents->Release();
+
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+            break;
+        }
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            continue;
+        }
+        if (FAILED(hr)) {
+            if (output_provides_samples_ && odb.pSample) odb.pSample->Release();
+            break;
+        }
+
+        IMFSample* out_sample = odb.pSample;
+        if (out_sample) {
+            UINT32 clean_pt = 0;
+            if (SUCCEEDED(out_sample->GetUINT32(MFSampleExtension_CleanPoint, &clean_pt)) && clean_pt != 0) {
+                out_is_keyframe = true;
+            }
+            Microsoft::WRL::ComPtr<IMFMediaBuffer> contig;
+            if (SUCCEEDED(out_sample->ConvertToContiguousBuffer(&contig)) && contig) {
+                BYTE* ptr = nullptr;
+                DWORD max_len = 0, cur_len = 0;
+                if (SUCCEEDED(contig->Lock(&ptr, &max_len, &cur_len)) && cur_len > 0) {
+                    size_t prev = out_annexb.size();
+                    out_annexb.resize(prev + cur_len);
+                    std::memcpy(out_annexb.data() + prev, ptr, cur_len);
+                    if (!out_is_keyframe && ContainsIdrNal(ptr, cur_len)) {
+                        out_is_keyframe = true;
+                    }
+                    contig->Unlock();
+                }
+            }
+            if (output_provides_samples_) out_sample->Release();
+        }
+    }
+    return !out_annexb.empty();
+}
+
+bool MfH264Encoder::EncodeBgra(
+    const uint8_t* bgra, uint32_t src_w, uint32_t src_h, uint32_t src_stride,
+    bool force_keyframe,
+    std::vector<uint8_t>& out_annexb,
+    bool& out_is_keyframe)
+{
+    if (!mft_ || !bgra) return false;
+
+    if (force_keyframe && codec_api_) {
+        VARIANT v{};
+        v.vt = VT_UI4;
+        v.ulVal = 1;
+        codec_api_->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+    }
+
+    ConvertBgraToNv12(bgra, src_w, src_h, src_stride, nv12_scratch_.data(), width_, height_);
+
+    Microsoft::WRL::ComPtr<IMFSample> in_sample;
+    Microsoft::WRL::ComPtr<IMFMediaBuffer> in_buf;
+    DWORD nv12_len = static_cast<DWORD>(nv12_scratch_.size());
+    if (FAILED(MFCreateSample(&in_sample)) || FAILED(MFCreateMemoryBuffer(nv12_len, &in_buf))) {
+        return false;
+    }
+
+    BYTE* dst = nullptr;
+    if (FAILED(in_buf->Lock(&dst, nullptr, nullptr))) return false;
+    std::memcpy(dst, nv12_scratch_.data(), nv12_len);
+    in_buf->Unlock();
+    in_buf->SetCurrentLength(nv12_len);
+    in_sample->AddBuffer(in_buf.Get());
+
+    LONGLONG dur = 10000000LL / fps_;
+    in_sample->SetSampleTime(static_cast<LONGLONG>(frame_index_++) * dur);
+    in_sample->SetSampleDuration(dur);
+
+    HRESULT hr = mft_->ProcessInput(0, in_sample.Get(), 0);
+    if (hr == MF_E_NOTACCEPTING) {
+        DrainOutput(out_annexb, out_is_keyframe);
+        hr = mft_->ProcessInput(0, in_sample.Get(), 0);
+    }
+    if (FAILED(hr)) return false;
+
+    return DrainOutput(out_annexb, out_is_keyframe);
+}
+
+// ======================= MfH264Decoder =======================
+
+MfH264Decoder::MfH264Decoder() {
+    EnsureMediaFoundation();
+}
+
+MfH264Decoder::~MfH264Decoder() {
+    Shutdown();
+}
+
+void MfH264Decoder::Shutdown() {
+    if (mft_) {
+        mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    }
+    mft_.Reset();
+    width_ = 0;
+    height_ = 0;
+    stride_ = 0;
+}
+
+bool MfH264Decoder::ConfigureOutputType() {
+    if (!mft_) return false;
+    for (DWORD i = 0; ; ++i) {
+        Microsoft::WRL::ComPtr<IMFMediaType> mt;
+        HRESULT hr = mft_->GetOutputAvailableType(0, i, &mt);
+        if (FAILED(hr)) break;
+        GUID sub{};
+        if (SUCCEEDED(mt->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == MFVideoFormat_NV12) {
+            if (SUCCEEDED(mft_->SetOutputType(0, mt.Get(), 0))) {
+                UINT32 w = 0, h = 0;
+                MFGetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, &w, &h);
+                if (w > 0 && h > 0) {
+                    width_ = w;
+                    height_ = h;
+                }
+                UINT32 st = 0;
+                if (SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &st)) && st >= width_) {
+                    stride_ = st;
+                } else {
+                    stride_ = width_;
+                }
+                MFT_OUTPUT_STREAM_INFO osi{};
+                if (SUCCEEDED(mft_->GetOutputStreamInfo(0, &osi))) {
+                    output_provides_samples_ = (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+                    output_buf_size_ = (osi.cbSize > 0) ? osi.cbSize : (stride_ * height_ * 3 / 2);
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool MfH264Decoder::Initialize(uint32_t init_width, uint32_t init_height) {
+    Shutdown();
+    HRESULT hr = CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft_));
+    if (FAILED(hr) || !mft_) return false;
+
+    Microsoft::WRL::ComPtr<IMFAttributes> attrs;
+    if (SUCCEEDED(mft_->GetAttributes(&attrs)) && attrs) {
+        attrs->SetUINT32(CODECAPI_AVLowLatencyMode, 1);
+    }
+    Microsoft::WRL::ComPtr<ICodecAPI> api;
+    if (SUCCEEDED(mft_.As(&api)) && api) {
+        VARIANT v{};
+        v.vt = VT_BOOL;
+        v.boolVal = VARIANT_TRUE;
+        api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+    }
+
+    Microsoft::WRL::ComPtr<IMFMediaType> in_type;
+    if (FAILED(MFCreateMediaType(&in_type))) return false;
+    in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, init_width, init_height);
+    if (FAILED(mft_->SetInputType(0, in_type.Get(), 0))) return false;
+
+    width_ = init_width;
+    height_ = init_height;
+    stride_ = init_width;
+    if (!ConfigureOutputType()) return false;
+
+    mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    return true;
+}
+
+bool MfH264Decoder::DecodeAnnexB(
+    const uint8_t* data, size_t len,
+    std::vector<uint8_t>& out_bgra,
+    uint32_t& out_width, uint32_t& out_height)
+{
+    if (!mft_ || !data || len == 0) return false;
+
+    Microsoft::WRL::ComPtr<IMFSample> in_sample;
+    Microsoft::WRL::ComPtr<IMFMediaBuffer> in_buf;
+    if (FAILED(MFCreateSample(&in_sample)) || FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(len), &in_buf))) {
+        return false;
+    }
+
+    BYTE* dst = nullptr;
+    if (FAILED(in_buf->Lock(&dst, nullptr, nullptr))) return false;
+    std::memcpy(dst, data, len);
+    in_buf->Unlock();
+    in_buf->SetCurrentLength(static_cast<DWORD>(len));
+    in_sample->AddBuffer(in_buf.Get());
+    in_sample->SetSampleTime(static_cast<LONGLONG>(sample_index_++) * 166666LL);
+
+    HRESULT hr = mft_->ProcessInput(0, in_sample.Get(), 0);
+    if (FAILED(hr) && hr != MF_E_NOTACCEPTING) return false;
+
+    bool got_frame = false;
+    for (int iter = 0; iter < 4; ++iter) {
+        MFT_OUTPUT_DATA_BUFFER odb{};
+        odb.dwStreamID = 0;
+
+        Microsoft::WRL::ComPtr<IMFSample> sample;
+        if (!output_provides_samples_) {
+            Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
+            DWORD bsz = std::max<DWORD>(output_buf_size_, stride_ * height_ * 3 / 2);
+            if (FAILED(MFCreateSample(&sample)) || FAILED(MFCreateMemoryBuffer(bsz, &buf))) break;
+            sample->AddBuffer(buf.Get());
+            odb.pSample = sample.Get();
+        }
+
+        DWORD status = 0;
+        hr = mft_->ProcessOutput(0, 1, &odb, &status);
+        if (odb.pEvents) odb.pEvents->Release();
+
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            ConfigureOutputType();
+            continue;
+        }
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr)) {
+            if (output_provides_samples_ && odb.pSample) odb.pSample->Release();
+            break;
+        }
+
+        IMFSample* out_sample = odb.pSample;
+        if (out_sample) {
+            Microsoft::WRL::ComPtr<IMFMediaBuffer> contig;
+            if (SUCCEEDED(out_sample->ConvertToContiguousBuffer(&contig)) && contig) {
+                BYTE* ptr = nullptr;
+                DWORD max_len = 0, cur_len = 0;
+                if (SUCCEEDED(contig->Lock(&ptr, &max_len, &cur_len))) {
+                    uint32_t expected = stride_ * height_ * 3 / 2;
+                    if (cur_len >= expected && width_ > 0 && height_ > 0) {
+                        out_bgra.resize(static_cast<size_t>(width_) * height_ * 4);
+                        ConvertNv12ToBgra(ptr, width_, height_, stride_, out_bgra.data());
+                        out_width = width_;
+                        out_height = height_;
+                        got_frame = true;
+                    }
+                    contig->Unlock();
+                }
+            }
+            if (output_provides_samples_) out_sample->Release();
+        }
+    }
+    return got_frame;
+}
+
+} // namespace uuremote

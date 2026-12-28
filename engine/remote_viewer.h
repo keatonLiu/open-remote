@@ -1,0 +1,101 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "fec_xor.h"
+#include "platform_engine.h"
+#include "protocol.h"
+#include "udp_transport.h"
+
+namespace uuremote {
+
+struct ViewerRuntimeStats {
+    TransportStats transport;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    double render_fps = 0.0;
+    double bitrate_mbps = 0.0;
+    double encode_ms = 0.0;
+    double decode_ms = 0.0;
+    uint64_t fec_recovered_frags = 0;
+    uint64_t nack_sent = 0;
+    uint64_t dropped_frames = 0;
+};
+
+class RemoteViewer {
+public:
+    using FrameCallback = std::function<void(const uint8_t* bgra, uint32_t width, uint32_t height)>;
+    using ClipboardCallback = std::function<void(const std::string& utf8_text)>;
+
+    RemoteViewer();
+    ~RemoteViewer();
+
+    bool Start(UdpP2PTransport* transport, const PeerCandidates& peer,
+               FrameCallback on_frame, ClipboardCallback on_clipboard = nullptr);
+    void Stop();
+    bool IsRunning() const { return running_.load(); }
+
+    void SendInputEvent(const InputEventPayload& ev, bool critical = false);
+    void SendClipboard(const std::string& utf8_text);
+    void SendQosConfig(const QosConfigPayload& cfg);
+    void RequestKeyFrame();
+
+    ViewerRuntimeStats GetStats() const;
+
+private:
+    struct FrameAssembly {
+        uint32_t frame_id = 0;
+        uint16_t frag_count = 0;
+        uint16_t received_count = 0;
+        uint16_t width = 0;
+        uint16_t height = 0;
+        uint16_t encode_ms = 0;
+        bool is_keyframe = false;
+        int64_t first_rx_ms = 0;
+        int64_t last_nack_ms = 0;
+        std::vector<std::vector<uint8_t>> frags;
+        std::vector<bool> received_mask;
+        std::vector<FecParityPacket> fec_packets;
+    };
+
+    void OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len);
+    void TryFecRecovery(FrameAssembly& fa);
+    void DeliverCompleteFrame(const FrameAssembly& fa);
+    void WatchdogLoop();
+
+    UdpP2PTransport* transport_ = nullptr;
+    PlatformH264Decoder decoder_;
+    FrameCallback on_frame_;
+    ClipboardCallback on_clipboard_;
+
+    std::atomic<bool> running_{false};
+    std::atomic<uint32_t> pkt_seq_{1};
+    std::thread watchdog_thread_;
+
+    std::mutex rx_mtx_;
+    std::map<uint32_t, FrameAssembly> assemblies_;
+    uint32_t last_delivered_frame_id_ = 0;
+    bool got_first_keyframe_ = false;
+    int64_t last_idr_req_ms_ = 0;
+
+    std::mutex dec_mtx_;
+    std::vector<uint8_t> decode_bgra_;
+
+    mutable std::mutex stats_mtx_;
+    ViewerRuntimeStats stats_;
+    int64_t stat_window_start_ms_ = 0;
+    uint32_t stat_frames_ = 0;
+    uint64_t stat_bytes_ = 0;
+    uint64_t fec_recovered_ = 0;
+    uint64_t nack_sent_ = 0;
+    uint64_t dropped_frames_ = 0;
+};
+
+} // namespace uuremote

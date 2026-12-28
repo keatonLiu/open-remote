@@ -1,0 +1,377 @@
+#include "remote_viewer.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+
+namespace uuremote {
+
+namespace {
+
+int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+} // namespace
+
+RemoteViewer::RemoteViewer() = default;
+
+RemoteViewer::~RemoteViewer() {
+    Stop();
+}
+
+bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
+                         FrameCallback on_frame, ClipboardCallback on_clipboard) {
+    Stop();
+    if (!transport) return false;
+
+    transport_ = transport;
+    on_frame_ = std::move(on_frame);
+    on_clipboard_ = std::move(on_clipboard);
+
+    if (!decoder_.Initialize(1920, 1080)) {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(rx_mtx_);
+        assemblies_.clear();
+        last_delivered_frame_id_ = 0;
+        got_first_keyframe_ = false;
+        last_idr_req_ms_ = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lk(stats_mtx_);
+        stats_ = ViewerRuntimeStats{};
+        stat_window_start_ms_ = NowMs();
+        stat_frames_ = 0;
+        stat_bytes_ = 0;
+        fec_recovered_ = 0;
+        nack_sent_ = 0;
+        dropped_frames_ = 0;
+    }
+
+    if (!transport_->StartSession(ROLE_VIEWER, peer,
+            [this](const UdpHeader& hdr, const uint8_t* payload, size_t len) {
+                OnPacket(hdr, payload, len);
+            })) {
+        decoder_.Shutdown();
+        return false;
+    }
+
+    running_.store(true);
+    watchdog_thread_ = std::thread(&RemoteViewer::WatchdogLoop, this);
+    return true;
+}
+
+void RemoteViewer::Stop() {
+    running_.store(false);
+    if (watchdog_thread_.joinable()) {
+        watchdog_thread_.join();
+    }
+    if (transport_) {
+        transport_->StopSession();
+        transport_ = nullptr;
+    }
+    std::lock_guard<std::mutex> lk(dec_mtx_);
+    decoder_.Shutdown();
+}
+
+void RemoteViewer::SendInputEvent(const InputEventPayload& ev, bool critical) {
+    if (!running_.load() || !transport_) return;
+    transport_->SendAppPacket(PKT_INPUT_EVENT, FLAG_NONE, &ev, sizeof(ev), pkt_seq_.fetch_add(1));
+    if (critical) {
+        // Redundant duplicate for critical button/key edges to survive isolated UDP loss
+        transport_->SendAppPacket(PKT_INPUT_EVENT, FLAG_NONE, &ev, sizeof(ev), pkt_seq_.fetch_add(1));
+    }
+}
+
+void RemoteViewer::SendClipboard(const std::string& utf8_text) {
+    if (!running_.load() || !transport_ || utf8_text.empty()) return;
+    uint16_t len = static_cast<uint16_t>(std::min<size_t>(utf8_text.size(), kMaxUdpPayload));
+    transport_->SendAppPacket(PKT_CLIPBOARD, FLAG_NONE, utf8_text.data(), len, pkt_seq_.fetch_add(1));
+}
+
+void RemoteViewer::SendQosConfig(const QosConfigPayload& cfg) {
+    if (!running_.load() || !transport_) return;
+    transport_->SendAppPacket(PKT_QOS_CONFIG, FLAG_NONE, &cfg, sizeof(cfg), pkt_seq_.fetch_add(1));
+}
+
+void RemoteViewer::RequestKeyFrame() {
+    if (!running_.load() || !transport_) return;
+    uint32_t dummy = 1;
+    transport_->SendAppPacket(PKT_REQUEST_IDR, FLAG_NONE, &dummy, sizeof(dummy), pkt_seq_.fetch_add(1));
+}
+
+void RemoteViewer::TryFecRecovery(FrameAssembly& fa) {
+    bool progressed = true;
+    while (progressed && fa.received_count < fa.frag_count) {
+        progressed = false;
+        for (const auto& parity : fa.fec_packets) {
+            uint16_t rec_idx = 0;
+            std::vector<uint8_t> rec_data;
+            if (TryRecoverMissingFrag(parity, fa.frags, fa.received_mask, rec_idx, rec_data)) {
+                fa.frags[rec_idx] = std::move(rec_data);
+                fa.received_mask[rec_idx] = true;
+                fa.received_count++;
+                progressed = true;
+                std::lock_guard<std::mutex> lk(stats_mtx_);
+                fec_recovered_++;
+            }
+        }
+    }
+}
+
+void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
+    if (!got_first_keyframe_ && !fa.is_keyframe) {
+        int64_t now = NowMs();
+        if (now - last_idr_req_ms_ > 500) {
+            last_idr_req_ms_ = now;
+            RequestKeyFrame();
+        }
+        return;
+    }
+    if (fa.is_keyframe) {
+        got_first_keyframe_ = true;
+    }
+
+    size_t total_len = 0;
+    for (const auto& f : fa.frags) total_len += f.size();
+    std::vector<uint8_t> annexb;
+    annexb.reserve(total_len);
+    for (const auto& f : fa.frags) {
+        annexb.insert(annexb.end(), f.begin(), f.end());
+    }
+
+    uint32_t out_w = 0, out_h = 0;
+    int64_t t0 = NowMs();
+    bool decoded = false;
+    {
+        std::lock_guard<std::mutex> lk(dec_mtx_);
+        decoded = decoder_.DecodeAnnexB(annexb.data(), annexb.size(), decode_bgra_, out_w, out_h);
+    }
+    double dec_ms = static_cast<double>(std::max<int64_t>(0, NowMs() - t0));
+
+    if (decoded && out_w > 0 && out_h > 0) {
+        if (on_frame_) {
+            on_frame_(decode_bgra_.data(), out_w, out_h);
+        }
+        std::lock_guard<std::mutex> lk(stats_mtx_);
+        stat_frames_++;
+        stat_bytes_ += total_len;
+        stats_.width = out_w;
+        stats_.height = out_h;
+        stats_.encode_ms = fa.encode_ms;
+        stats_.decode_ms = dec_ms;
+    }
+}
+
+void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len) {
+    if (hdr.type == PKT_CLIPBOARD) {
+        if (on_clipboard_ && len > 0) {
+            on_clipboard_(std::string(reinterpret_cast<const char*>(payload), len));
+        }
+        return;
+    }
+
+    if (hdr.type == PKT_VIDEO_FRAG && len >= sizeof(VideoFragHeader)) {
+        VideoFragHeader fh{};
+        std::memcpy(&fh, payload, sizeof(fh));
+        if (fh.frag_count == 0 || fh.frag_idx >= fh.frag_count) return;
+
+        bool ready = false;
+        FrameAssembly ready_frame;
+        {
+            std::lock_guard<std::mutex> lk(rx_mtx_);
+            if (fh.frame_id <= last_delivered_frame_id_) return; // Already rendered/skipped
+
+            auto& fa = assemblies_[fh.frame_id];
+            if (fa.frag_count == 0) {
+                fa.frame_id = fh.frame_id;
+                fa.frag_count = fh.frag_count;
+                fa.width = fh.width;
+                fa.height = fh.height;
+                fa.encode_ms = fh.encode_ms;
+                fa.is_keyframe = (hdr.flags & FLAG_KEYFRAME) != 0;
+                fa.first_rx_ms = NowMs();
+                fa.frags.resize(fh.frag_count);
+                fa.received_mask.assign(fh.frag_count, false);
+            }
+
+            if (!fa.received_mask[fh.frag_idx]) {
+                const uint8_t* chunk = payload + sizeof(VideoFragHeader);
+                size_t clen = len - sizeof(VideoFragHeader);
+                fa.frags[fh.frag_idx].assign(chunk, chunk + clen);
+                fa.received_mask[fh.frag_idx] = true;
+                fa.received_count++;
+            }
+
+            if (fa.received_count < fa.frag_count && !fa.fec_packets.empty()) {
+                TryFecRecovery(fa);
+            }
+
+            if (fa.received_count == fa.frag_count) {
+                ready = true;
+                ready_frame = std::move(fa);
+                last_delivered_frame_id_ = fh.frame_id;
+                // Zero-Playout-Delay: immediately drop any older incomplete frames
+                for (auto it = assemblies_.begin(); it != assemblies_.end();) {
+                    if (it->first <= fh.frame_id) {
+                        if (it->first < fh.frame_id) {
+                            std::lock_guard<std::mutex> slk(stats_mtx_);
+                            dropped_frames_++;
+                        }
+                        it = assemblies_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+        if (ready) {
+            DeliverCompleteFrame(ready_frame);
+        }
+        return;
+    }
+
+    if (hdr.type == PKT_VIDEO_FEC && len >= sizeof(VideoFecHeader) + sizeof(uint16_t)) {
+        VideoFecHeader fech{};
+        std::memcpy(&fech, payload, sizeof(fech));
+        if (fech.frag_count == 0 || fech.group_count == 0) return;
+
+        uint16_t xor_len = 0;
+        std::memcpy(&xor_len, payload + sizeof(VideoFecHeader), sizeof(uint16_t));
+        const uint8_t* pdata = payload + sizeof(VideoFecHeader) + sizeof(uint16_t);
+        size_t plen = len - sizeof(VideoFecHeader) - sizeof(uint16_t);
+        if (plen < fech.max_frag_len) return;
+
+        bool ready = false;
+        FrameAssembly ready_frame;
+        {
+            std::lock_guard<std::mutex> lk(rx_mtx_);
+            if (fech.frame_id <= last_delivered_frame_id_) return;
+
+            auto& fa = assemblies_[fech.frame_id];
+            if (fa.frag_count == 0) {
+                fa.frame_id = fech.frame_id;
+                fa.frag_count = fech.frag_count;
+                fa.width = fech.width;
+                fa.height = fech.height;
+                fa.encode_ms = fech.encode_ms;
+                fa.is_keyframe = (hdr.flags & FLAG_KEYFRAME) != 0;
+                fa.first_rx_ms = NowMs();
+                fa.frags.resize(fech.frag_count);
+                fa.received_mask.assign(fech.frag_count, false);
+            }
+
+            FecParityPacket fp;
+            fp.group_start_idx = fech.group_start_idx;
+            fp.group_count = fech.group_count;
+            fp.max_frag_len = fech.max_frag_len;
+            fp.xor_len = xor_len;
+            fp.parity_data.assign(pdata, pdata + fech.max_frag_len);
+            fa.fec_packets.push_back(std::move(fp));
+
+            TryFecRecovery(fa);
+            if (fa.received_count == fa.frag_count) {
+                ready = true;
+                ready_frame = std::move(fa);
+                last_delivered_frame_id_ = fech.frame_id;
+                for (auto it = assemblies_.begin(); it != assemblies_.end();) {
+                    if (it->first <= fech.frame_id) it = assemblies_.erase(it);
+                    else ++it;
+                }
+            }
+        }
+        if (ready) {
+            DeliverCompleteFrame(ready_frame);
+        }
+    }
+}
+
+void RemoteViewer::WatchdogLoop() {
+    while (running_.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        if (!running_.load()) break;
+
+        int64_t now = NowMs();
+        std::vector<std::vector<uint8_t>> nack_pkts;
+        bool need_idr = false;
+
+        {
+            std::lock_guard<std::mutex> lk(rx_mtx_);
+            for (auto it = assemblies_.begin(); it != assemblies_.end();) {
+                auto& fa = it->second;
+                int64_t age = now - fa.first_rx_ms;
+                if (age > 220) {
+                    // Frame timed out -> drop and ask for IDR if needed
+                    if (fa.frame_id > last_delivered_frame_id_) {
+                        last_delivered_frame_id_ = fa.frame_id;
+                    }
+                    it = assemblies_.erase(it);
+                    need_idr = true;
+                    std::lock_guard<std::mutex> slk(stats_mtx_);
+                    dropped_frames_++;
+                    continue;
+                }
+                if (age >= 20 && (now - fa.last_nack_ms >= 35)) {
+                    std::vector<uint16_t> missing;
+                    for (uint16_t i = 0; i < fa.frag_count && missing.size() < 32; ++i) {
+                        if (!fa.received_mask[i]) missing.push_back(i);
+                    }
+                    if (!missing.empty()) {
+                        fa.last_nack_ms = now;
+                        std::vector<uint8_t> np(sizeof(VideoNackHeader) + missing.size() * sizeof(uint16_t));
+                        VideoNackHeader nh{};
+                        nh.frame_id = fa.frame_id;
+                        nh.missing_count = static_cast<uint16_t>(missing.size());
+                        std::memcpy(np.data(), &nh, sizeof(nh));
+                        std::memcpy(np.data() + sizeof(nh), missing.data(), missing.size() * sizeof(uint16_t));
+                        nack_pkts.push_back(std::move(np));
+                    }
+                }
+                ++it;
+            }
+            if (need_idr && (now - last_idr_req_ms_ >= 500)) {
+                last_idr_req_ms_ = now;
+            } else {
+                need_idr = false;
+            }
+        }
+
+        for (const auto& np : nack_pkts) {
+            transport_->SendAppPacket(PKT_VIDEO_NACK, FLAG_NONE, np.data(), static_cast<uint16_t>(np.size()), pkt_seq_.fetch_add(1));
+            std::lock_guard<std::mutex> slk(stats_mtx_);
+            nack_sent_++;
+        }
+        if (need_idr) {
+            RequestKeyFrame();
+        }
+
+        // Update 1-second rolling stats
+        {
+            std::lock_guard<std::mutex> lk(stats_mtx_);
+            if (now - stat_window_start_ms_ >= 1000) {
+                double dt = static_cast<double>(now - stat_window_start_ms_) / 1000.0;
+                stats_.render_fps = stat_frames_ / dt;
+                stats_.bitrate_mbps = (stat_bytes_ * 8.0) / (dt * 1000000.0);
+                stats_.fec_recovered_frags = fec_recovered_;
+                stats_.nack_sent = nack_sent_;
+                stats_.dropped_frames = dropped_frames_;
+                stat_window_start_ms_ = now;
+                stat_frames_ = 0;
+                stat_bytes_ = 0;
+            }
+        }
+    }
+}
+
+ViewerRuntimeStats RemoteViewer::GetStats() const {
+    std::lock_guard<std::mutex> lk(stats_mtx_);
+    ViewerRuntimeStats s = stats_;
+    if (transport_) s.transport = transport_->GetStats();
+    return s;
+}
+
+} // namespace uuremote

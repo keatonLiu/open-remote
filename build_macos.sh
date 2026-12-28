@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# One-click macOS build & DMG packaging script (Apple Silicon arm64 & Intel x86_64)
+# Prerequisites on macOS: Xcode Command Line Tools + Homebrew (auto-installs cmake/ninja/qt@6 if missing)
+
+ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BUILD_DIR="$ROOT_DIR/build_macos"
+DIST_DIR="$ROOT_DIR/dist_macos"
+ARCH="$(uname -m)"
+
+echo "=== [1/4] Checking macOS toolchain (arch: $ARCH) ==="
+if ! command -v cmake >/dev/null 2>&1; then
+    echo "Installing cmake & ninja via Homebrew..."
+    brew install cmake ninja
+fi
+
+QT_PREFIX="${QT_PREFIX:-}"
+if [ -z "$QT_PREFIX" ]; then
+    if command -v brew >/dev/null 2>&1 && brew --prefix qt@6 >/dev/null 2>&1; then
+        QT_PREFIX="$(brew --prefix qt@6)"
+    elif [ -d "/opt/homebrew/opt/qt@6" ]; then
+        QT_PREFIX="/opt/homebrew/opt/qt@6"
+    elif [ -d "/usr/local/opt/qt@6" ]; then
+        QT_PREFIX="/usr/local/opt/qt@6"
+    else
+        echo "Qt 6 not found. Installing qt@6 via Homebrew..."
+        brew install qt@6
+        QT_PREFIX="$(brew --prefix qt@6)"
+    fi
+fi
+echo "Using Qt 6 at: $QT_PREFIX"
+
+echo "=== [2/4] Configuring & Building UURemote.app (Release) ==="
+GEN="Unix Makefiles"
+if command -v ninja >/dev/null 2>&1; then
+    GEN="Ninja"
+fi
+
+cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -G "$GEN" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_PREFIX_PATH="$QT_PREFIX" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+
+cmake --build "$BUILD_DIR" --parallel
+
+echo "=== [3/4] Bundling Qt frameworks with macdeployqt & ad-hoc codesign ==="
+rm -rf "$DIST_DIR"
+mkdir -p "$DIST_DIR"
+cp -R "$BUILD_DIR/UURemote.app" "$DIST_DIR/UURemote.app"
+
+"$QT_PREFIX/bin/macdeployqt" "$DIST_DIR/UURemote.app" -verbose=1
+codesign --force --deep --sign - "$DIST_DIR/UURemote.app"
+
+echo "=== [4/4] Creating UURemote-macOS-${ARCH}.dmg ==="
+DMG_STAGE="$DIST_DIR/dmg_stage"
+mkdir -p "$DMG_STAGE"
+cp -R "$DIST_DIR/UURemote.app" "$DMG_STAGE/"
+ln -s /Applications "$DMG_STAGE/Applications"
+
+DMG_OUT="$DIST_DIR/UURemote-macOS-${ARCH}.dmg"
+hdiutil create -volname "UURemote" \
+    -srcfolder "$DMG_STAGE" \
+    -ov -format UDZO \
+    "$DMG_OUT"
+
+rm -rf "$DMG_STAGE"
+echo ""
+echo "========================================================"
+echo " SUCCESS! macOS App & DMG ready:"
+echo "   App : $DIST_DIR/UURemote.app"
+echo "   DMG : $DMG_OUT"
+echo "========================================================"

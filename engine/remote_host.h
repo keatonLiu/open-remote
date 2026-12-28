@@ -1,0 +1,94 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "platform_engine.h"
+#include "protocol.h"
+#include "udp_transport.h"
+
+namespace uuremote {
+
+struct HostSessionConfig {
+    uint32_t target_fps = 60;
+    uint32_t target_bitrate_kbps = 8000;
+    uint32_t max_width = 1920;
+    uint32_t max_height = 1080;
+    bool fec_enabled = true;
+    bool allow_input = true;
+};
+
+struct HostRuntimeStats {
+    TransportStats transport;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    double encode_fps = 0.0;
+    double bitrate_mbps = 0.0;
+    double avg_encode_ms = 0.0;
+    uint64_t nack_rtx_sent = 0;
+    std::string encoder_name;
+};
+
+class RemoteHost {
+public:
+    using ClipboardCallback = std::function<void(const std::string& utf8_text)>;
+
+    RemoteHost();
+    ~RemoteHost();
+
+    // Uses caller-owned transport (already bound & STUN-probed so NAT mapping stays valid!)
+    bool Start(UdpP2PTransport* transport, const PeerCandidates& peer, const HostSessionConfig& cfg, ClipboardCallback on_clipboard = nullptr);
+    void Stop();
+    bool IsRunning() const { return running_.load(); }
+
+    void SetAllowInput(bool allow) { allow_input_.store(allow); }
+    void SendClipboard(const std::string& utf8_text);
+    HostRuntimeStats GetStats() const;
+
+private:
+    void StreamLoop();
+    void OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len);
+    void SendEncodedFrame(uint32_t frame_id, const std::vector<uint8_t>& annexb,
+                          bool is_keyframe, uint32_t width, uint32_t height,
+                          uint64_t capture_ts_us, uint16_t encode_ms);
+
+    struct SentFrameCache {
+        uint32_t frame_id = 0;
+        std::vector<std::vector<uint8_t>> raw_frag_payloads; // serialized VideoFragHeader + chunk
+        bool is_keyframe = false;
+    };
+
+    UdpP2PTransport* transport_ = nullptr;
+    PlatformCapturer capturer_;
+    PlatformH264Encoder encoder_;
+    ClipboardCallback on_clipboard_;
+
+    std::atomic<bool> running_{false};
+    std::atomic<bool> allow_input_{true};
+    std::atomic<bool> force_idr_{true};
+    std::atomic<uint32_t> target_fps_{60};
+    std::atomic<uint32_t> target_bitrate_kbps_{8000};
+    std::atomic<uint32_t> max_width_{1920};
+    std::atomic<uint32_t> max_height_{1080};
+    std::atomic<bool> fec_enabled_{true};
+    std::atomic<int64_t> last_idr_req_ms_{0};
+
+    std::thread stream_thread_;
+    std::atomic<uint32_t> pkt_seq_{1};
+
+    std::mutex cache_mtx_;
+    std::deque<SentFrameCache> sent_cache_;
+
+    mutable std::mutex stats_mtx_;
+    HostRuntimeStats stats_;
+    uint64_t nack_rtx_sent_ = 0;
+};
+
+} // namespace uuremote

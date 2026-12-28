@@ -1,0 +1,92 @@
+#pragma once
+
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mftransform.h>
+#include <strmif.h>
+#include <codecapi.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace uuremote {
+
+// Color space helpers (BT.709 fast integer conversion, supports optional downscale)
+void ConvertBgraToNv12(
+    const uint8_t* bgra, uint32_t src_w, uint32_t src_h, uint32_t src_stride,
+    uint8_t* nv12_out, uint32_t dst_w, uint32_t dst_h);
+
+void ConvertNv12ToBgra(
+    const uint8_t* nv12, uint32_t width, uint32_t height, uint32_t y_stride,
+    uint8_t* bgra_out);
+
+// Windows Media Foundation Low-Latency H.264 Encoder
+// Automatically prefers Hardware MFT (NVENC / AMF / Intel QSV), falls back to MS Software H.264 MFT.
+class MfH264Encoder {
+public:
+    MfH264Encoder();
+    ~MfH264Encoder();
+
+    bool Initialize(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps);
+    void Shutdown();
+
+    bool EncodeBgra(
+        const uint8_t* bgra, uint32_t src_w, uint32_t src_h, uint32_t src_stride,
+        bool force_keyframe,
+        std::vector<uint8_t>& out_annexb,
+        bool& out_is_keyframe);
+
+    void UpdateBitrate(uint32_t bitrate_kbps);
+    uint32_t Width() const { return width_; }
+    uint32_t Height() const { return height_; }
+    std::string EncoderName() const { return encoder_name_; }
+    bool IsHardware() const { return is_hardware_; }
+
+private:
+    bool CreateEncoderMft(bool try_hardware);
+    bool ConfigureTypes(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps);
+    bool DrainOutput(std::vector<uint8_t>& out_annexb, bool& out_is_keyframe);
+
+    Microsoft::WRL::ComPtr<IMFTransform> mft_;
+    Microsoft::WRL::ComPtr<ICodecAPI> codec_api_;
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    uint32_t fps_ = 60;
+    uint32_t bitrate_kbps_ = 8000;
+    uint64_t frame_index_ = 0;
+    bool is_hardware_ = false;
+    bool output_provides_samples_ = false;
+    DWORD output_buf_size_ = 0;
+    std::string encoder_name_;
+    std::vector<uint8_t> nv12_scratch_;
+};
+
+// Windows Media Foundation Low-Latency H.264 Decoder
+class MfH264Decoder {
+public:
+    MfH264Decoder();
+    ~MfH264Decoder();
+
+    bool Initialize(uint32_t init_width = 1920, uint32_t init_height = 1080);
+    void Shutdown();
+
+    bool DecodeAnnexB(
+        const uint8_t* data, size_t len,
+        std::vector<uint8_t>& out_bgra,
+        uint32_t& out_width, uint32_t& out_height);
+
+private:
+    bool ConfigureOutputType();
+
+    Microsoft::WRL::ComPtr<IMFTransform> mft_;
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    uint32_t stride_ = 0;
+    bool output_provides_samples_ = false;
+    DWORD output_buf_size_ = 0;
+    uint64_t sample_index_ = 0;
+};
+
+} // namespace uuremote
