@@ -157,8 +157,8 @@ void RemoteHost::Stop() {
         stream_thread_.join();
     }
     // Always release held buttons/modifiers, stop remote services, restore physical monitor, and remove virtual display
+    svc_channel_.Clear(); // no new service requests from here on
     host_services_.StopAll();
-    svc_channel_.Clear();
     InputInjector::ReleaseAll();
     privacy_screen_.SetEnabled(false);
 #ifdef __APPLE__
@@ -168,6 +168,9 @@ void RemoteHost::Stop() {
         transport_->StopSession();
         transport_ = nullptr;
     }
+    // Again, now that the network thread is gone: it may have been opening a terminal or tunnel meanwhile.
+    // Not only here, because that thread can be blocked in a tunnel send() that the first call wakes up.
+    host_services_.StopAll();
     encoder_.Shutdown();
     capturer_.Shutdown();
     capture_ready_.store(false);

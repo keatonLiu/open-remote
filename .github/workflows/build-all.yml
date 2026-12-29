@@ -140,6 +140,10 @@ jobs:
           chmod +x build_macos.sh
           ./build_macos.sh
 
+      - name: Test remote terminal & port mapping shutdown
+        timeout-minutes: 2
+        run: ./build_macos/host_services_test
+
       - name: Upload macOS arm64 DMG artifact
         uses: actions/upload-artifact@v4
         with:

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <sstream>
 
 #ifdef _WIN32
@@ -21,10 +22,12 @@ using SockFd = SOCKET;
 constexpr SockFd kInvalidSock = INVALID_SOCKET;
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <fcntl.h>
 #include <netdb.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -51,6 +54,80 @@ void CloseSock(SockFd s) {
     close(s);
 #endif
 }
+
+void ShutdownSock(SockFd s) {
+#ifdef _WIN32
+    shutdown(s, SD_BOTH);
+#else
+    shutdown(s, SHUT_RDWR);
+#endif
+}
+
+void SetSockNonBlocking(SockFd s, bool on) {
+#ifdef _WIN32
+    u_long v = on ? 1 : 0;
+    ioctlsocket(s, FIONBIO, &v);
+#else
+    int fl = fcntl(s, F_GETFL, 0);
+    fcntl(s, F_SETFL, on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+#endif
+}
+
+// connect() that gives up as soon as keep_going() turns false, or after timeout_ms
+template <typename Pred>
+bool ConnectInterruptible(SockFd s, const sockaddr* addr, socklen_t addr_len, int timeout_ms, Pred keep_going) {
+#ifndef _WIN32
+    if (s >= FD_SETSIZE) return false;
+#endif
+    SetSockNonBlocking(s, true);
+    bool ok = ::connect(s, addr, addr_len) == 0;
+    if (!ok) {
+#ifdef _WIN32
+        if (WSAGetLastError() != WSAEWOULDBLOCK) return false;
+#else
+        if (errno != EINPROGRESS) return false;
+#endif
+        for (int waited = 0; waited < timeout_ms && keep_going(); waited += 50) {
+            fd_set wfds, efds;
+            FD_ZERO(&wfds);
+            FD_ZERO(&efds);
+            FD_SET(s, &wfds);
+            FD_SET(s, &efds); // Windows reports a refused connection here
+            timeval tv{};
+            tv.tv_usec = 50000;
+            if (select(static_cast<int>(s) + 1, nullptr, &wfds, &efds, &tv) <= 0) continue;
+            int err = 0;
+            socklen_t len = sizeof(err);
+            getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
+            ok = err == 0 && FD_ISSET(s, &wfds);
+            break;
+        }
+    }
+    if (ok) SetSockNonBlocking(s, false);
+    return ok;
+}
+
+#ifndef _WIN32
+// A forked child must not keep our sockets, log file or other terminals open
+void CloseInheritedFds() {
+    int max_fd = getdtablesize();
+    if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
+    for (int fd = 3; fd < max_fd; ++fd) ::close(fd);
+}
+
+// Collects an exited child without blocking the caller; kills it if it outlives the grace period
+void ReapChildAsync(pid_t pid) {
+    std::thread([pid]() {
+        int st = 0;
+        for (int i = 0; i < 40; ++i) {
+            if (waitpid(pid, &st, WNOHANG) != 0) return; // collected, or not our child any more
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (kill(-pid, SIGKILL) != 0) kill(pid, SIGKILL);
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }).detach();
+}
+#endif
 
 std::string JsonEscape(const std::string& s) {
     std::string out;
@@ -160,8 +237,83 @@ struct HostServices::TermSession {
     HANDLE out_read = nullptr;
     HANDLE proc_handle = nullptr;
 #else
+    // Only the reader thread reads or writes master_fd, always non-blocking. On macOS close() waits, in the
+    // kernel and uninterruptibly, for a read() in progress on the same pty, so Stop() must wake and join the
+    // reader before it closes the descriptor.
     int master_fd = -1;
+    int wake_r = -1;
+    int wake_w = -1;
     pid_t child_pid = -1;
+    std::mutex mtx; // guards pending_in and the lifetime of the descriptors
+    std::string pending_in;
+
+    bool Attach(int fd, pid_t pid) {
+        int p[2] = {-1, -1};
+        if (fd >= FD_SETSIZE || pipe(p) != 0) return false;
+        if (p[0] >= FD_SETSIZE) {
+            ::close(p[0]);
+            ::close(p[1]);
+            return false;
+        }
+        for (int f : {fd, p[0], p[1]}) {
+            fcntl(f, F_SETFL, fcntl(f, F_GETFL, 0) | O_NONBLOCK);
+            fcntl(f, F_SETFD, FD_CLOEXEC);
+        }
+        master_fd = fd;
+        wake_r = p[0];
+        wake_w = p[1];
+        child_pid = pid;
+        return true;
+    }
+
+    void WakeLocked() {
+        if (wake_w < 0) return;
+        char c = 1;
+        ssize_t r = ::write(wake_w, &c, 1); // a full pipe already means "wake up"
+        (void)r;
+    }
+
+    // Reader thread: passes shell output to on_output until the shell exits or Stop() is called
+    template <typename Fn>
+    void Pump(Fn on_output) {
+        char buf[4096];
+        while (running.load()) {
+            bool want_write;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                want_write = !pending_in.empty();
+            }
+            fd_set rfds, wfds; // select(): poll() has a history of not supporting ttys on macOS
+            FD_ZERO(&rfds);
+            FD_ZERO(&wfds);
+            FD_SET(master_fd, &rfds);
+            FD_SET(wake_r, &rfds);
+            if (want_write) FD_SET(master_fd, &wfds);
+            timeval tv{};
+            tv.tv_sec = 1;
+            int n = select(std::max(master_fd, wake_r) + 1, &rfds, &wfds, nullptr, &tv);
+            if (n < 0 && errno != EINTR) break;
+            if (n <= 0) continue;
+            if (FD_ISSET(wake_r, &rfds)) {
+                while (::read(wake_r, buf, sizeof(buf)) > 0) {}
+            }
+            if (!running.load()) break;
+            if (FD_ISSET(master_fd, &wfds)) {
+                ssize_t w;
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    w = ::write(master_fd, pending_in.data(), pending_in.size());
+                    if (w > 0) pending_in.erase(0, static_cast<size_t>(w));
+                }
+                if (w <= 0) std::this_thread::sleep_for(std::chrono::milliseconds(5)); // no busy loop when full
+            }
+            if (FD_ISSET(master_fd, &rfds)) {
+                ssize_t r = ::read(master_fd, buf, sizeof(buf));
+                if (r > 0) on_output(buf, static_cast<size_t>(r));
+                else if (r == 0 || (errno != EAGAIN && errno != EINTR)) break; // shell exited
+            }
+        }
+    }
 #endif
 
     void Write(const uint8_t* data, size_t len) {
@@ -172,14 +324,11 @@ struct HostServices::TermSession {
             WriteFile(in_write, data, static_cast<DWORD>(len), &written, nullptr);
         }
 #else
-        if (master_fd >= 0) {
-            size_t off = 0;
-            while (off < len) {
-                ssize_t w = ::write(master_fd, data + off, len - off);
-                if (w <= 0) break;
-                off += static_cast<size_t>(w);
-            }
-        }
+        // Queued, so a program that ignores its input cannot block the network thread that calls this
+        std::lock_guard<std::mutex> lk(mtx);
+        if (pending_in.size() + len > 4 * 1024 * 1024) return;
+        pending_in.append(reinterpret_cast<const char*>(data), len);
+        WakeLocked();
 #endif
     }
 
@@ -193,6 +342,7 @@ struct HostServices::TermSession {
             ResizePseudoConsole(hpc, sz);
         }
 #else
+        std::lock_guard<std::mutex> lk(mtx);
         if (master_fd >= 0) {
             struct winsize ws{};
             ws.ws_col = cols;
@@ -205,24 +355,31 @@ struct HostServices::TermSession {
     void Stop() {
         if (!running.exchange(false)) return;
 #ifdef _WIN32
+        // The reader keeps draining until the pipe breaks: ClosePseudoConsole() can wait for that on older Windows
+        if (proc_handle) TerminateProcess(proc_handle, 0);
         if (hpc) { ClosePseudoConsole(hpc); hpc = nullptr; }
+        if (reader.joinable()) reader.join();
         if (in_write) { CloseHandle(in_write); in_write = nullptr; }
         if (out_read) { CloseHandle(out_read); out_read = nullptr; }
-        if (proc_handle) {
-            TerminateProcess(proc_handle, 0);
-            CloseHandle(proc_handle);
-            proc_handle = nullptr;
-        }
+        if (proc_handle) { CloseHandle(proc_handle); proc_handle = nullptr; }
 #else
-        if (master_fd >= 0) { ::close(master_fd); master_fd = -1; }
-        if (child_pid > 0) {
-            kill(child_pid, SIGHUP);
-            int st = 0;
-            waitpid(child_pid, &st, WNOHANG);
-            child_pid = -1;
+        pid_t pid = child_pid;
+        child_pid = -1;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            WakeLocked();
         }
-#endif
+        if (pid > 0 && kill(-pid, SIGHUP) != 0) kill(pid, SIGHUP);
         if (reader.joinable()) reader.join();
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            for (int* fd : {&master_fd, &wake_r, &wake_w}) {
+                if (*fd >= 0) ::close(*fd);
+                *fd = -1;
+            }
+        }
+        if (pid > 0) ReapChildAsync(pid);
+#endif
     }
 
     ~TermSession() { Stop(); }
@@ -233,7 +390,7 @@ struct HostServices::TermSession {
 struct HostServices::TunnelSession {
     uint32_t id = 0;
     std::atomic<bool> running{true};
-    std::atomic<SockFd> sock{kInvalidSock};
+    std::atomic<SockFd> sock{kInvalidSock}; // closed only after the reader thread has ended
     std::thread reader;
 
     void SendBytes(const uint8_t* data, size_t len) {
@@ -249,16 +406,10 @@ struct HostServices::TunnelSession {
 
     void Stop() {
         if (!running.exchange(false)) return;
-        SockFd s = sock.exchange(kInvalidSock);
-        if (s != kInvalidSock) {
-#ifdef _WIN32
-            shutdown(s, SD_BOTH);
-#else
-            shutdown(s, SHUT_RDWR);
-#endif
-            CloseSock(s);
-        }
+        SockFd s = sock.load();
+        if (s != kInvalidSock) ShutdownSock(s); // wakes recv() and send()
         if (reader.joinable()) reader.join();
+        CloseSock(sock.exchange(kInvalidSock));
     }
 
     ~TunnelSession() { Stop(); }
@@ -278,8 +429,7 @@ void HostServices::AttachChannel(ReliableChannel* channel) {
 }
 
 void HostServices::StopAll() {
-    alive_.store(false);
-    channel_ = nullptr;
+    alive_.store(false); // channel_ stays set: worker threads may still be using it
 
     {
         std::map<uint32_t, std::shared_ptr<TermSession>> tmp;
@@ -527,6 +677,8 @@ void HostServices::HandleTerm(uint8_t op, uint32_t stream_id, const uint8_t* dat
                     STARTUPINFOEXW si{};
                     si.StartupInfo.cb = sizeof(STARTUPINFOEXW);
                     si.lpAttributeList = attr_list;
+                    // Null std handles: otherwise a redirected stdout of ours is inherited and bypasses the console
+                    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
                     PROCESS_INFORMATION pi{};
                     std::wstring cmd = L"powershell.exe -NoLogo";
                     if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
@@ -547,9 +699,8 @@ void HostServices::HandleTerm(uint8_t op, uint32_t stream_id, const uint8_t* dat
                         sess->reader = std::thread([this, sess]() {
                             char buf[4096];
                             DWORD got = 0;
-                            while (alive_.load() && sess->running.load() && sess->out_read &&
-                                   ReadFile(sess->out_read, buf, sizeof(buf), &got, nullptr) && got > 0) {
-                                if (channel_) {
+                            while (ReadFile(sess->out_read, buf, sizeof(buf), &got, nullptr) && got > 0) {
+                                if (alive_.load() && sess->running.load()) {
                                     channel_->Send(SVC_TERM, TERM_DATA, sess->id, buf, got);
                                 }
                             }
@@ -579,6 +730,7 @@ void HostServices::HandleTerm(uint8_t op, uint32_t stream_id, const uint8_t* dat
         int mfd = -1;
         pid_t pid = forkpty(&mfd, nullptr, nullptr, &ws);
         if (pid == 0) {
+            CloseInheritedFds();
             setenv("TERM", "xterm-256color", 1);
             setenv("LANG", "en_US.UTF-8", 1);
             const char* home = getenv("HOME");
@@ -588,19 +740,15 @@ void HostServices::HandleTerm(uint8_t op, uint32_t stream_id, const uint8_t* dat
             execlp(shell, shell, "-l", nullptr);
             execlp("/bin/sh", "/bin/sh", nullptr);
             _exit(127);
-        } else if (pid > 0 && mfd >= 0) {
-            sess->master_fd = mfd;
-            sess->child_pid = pid;
+        } else if (pid > 0 && !sess->Attach(mfd, pid)) {
+            ::close(mfd);
+            ReapChildAsync(pid);
+        } else if (pid > 0) {
             ok = true;
             sess->reader = std::thread([this, sess]() {
-                char buf[4096];
-                while (alive_.load() && sess->running.load() && sess->master_fd >= 0) {
-                    ssize_t n = ::read(sess->master_fd, buf, sizeof(buf));
-                    if (n <= 0) break;
-                    if (channel_) {
-                        channel_->Send(SVC_TERM, TERM_DATA, sess->id, buf, static_cast<size_t>(n));
-                    }
-                }
+                sess->Pump([&](const char* buf, size_t n) {
+                    if (alive_.load()) channel_->Send(SVC_TERM, TERM_DATA, sess->id, buf, n);
+                });
                 if (alive_.load() && channel_) {
                     channel_->SendString(SVC_TERM, TERM_CLOSE, sess->id, "");
                 }
@@ -684,25 +832,37 @@ void HostServices::HandleTunnel(uint8_t op, uint32_t stream_id, const uint8_t* d
         }
 
         sess->reader = std::thread([this, sess, host, port]() {
-            struct addrinfo hints{};
-            hints.ai_family = AF_UNSPEC;
-            hints.ai_socktype = SOCK_STREAM;
-            struct addrinfo* res = nullptr;
-            if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) {
+            auto keep_going = [&]() { return alive_.load() && sess->running.load(); };
+            // getaddrinfo() cannot be cancelled and may take half a minute: leave it behind if we are stopped
+            using AddrList = std::shared_ptr<struct addrinfo>;
+            auto lookup = std::make_shared<std::promise<AddrList>>();
+            std::future<AddrList> found = lookup->get_future();
+            std::thread([lookup, host, port]() {
+                struct addrinfo hints{};
+                hints.ai_family = AF_UNSPEC;
+                hints.ai_socktype = SOCK_STREAM;
+                struct addrinfo* r = nullptr;
+                if (getaddrinfo(host.c_str(), port.c_str(), &hints, &r) != 0) r = nullptr;
+                lookup->set_value(r ? AddrList(r, freeaddrinfo) : AddrList());
+            }).detach();
+            while (found.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+                if (!keep_going()) return;
+            }
+            AddrList res = found.get();
+            if (!res) {
                 if (alive_.load() && channel_) {
                     channel_->SendString(SVC_TUNNEL, TUN_OPEN_ACK, sess->id, "0:dns failed");
                 }
                 return;
             }
             SockFd s = kInvalidSock;
-            for (auto* p = res; p; p = p->ai_next) {
+            for (auto* p = res.get(); p && keep_going(); p = p->ai_next) {
                 s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
                 if (s == kInvalidSock) continue;
-                if (::connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) break;
+                if (ConnectInterruptible(s, p->ai_addr, static_cast<socklen_t>(p->ai_addrlen), 10000, keep_going)) break;
                 CloseSock(s);
                 s = kInvalidSock;
             }
-            freeaddrinfo(res);
 
             if (s == kInvalidSock) {
                 if (alive_.load() && channel_) {
@@ -712,13 +872,15 @@ void HostServices::HandleTunnel(uint8_t op, uint32_t stream_id, const uint8_t* d
             }
 
             sess->sock.store(s);
+            if (!keep_going()) return; // Stop() may have run before it could see the socket; it closes it
             if (alive_.load() && channel_) {
                 channel_->SendString(SVC_TUNNEL, TUN_OPEN_ACK, sess->id, "1");
             }
 
             char buf[8192];
             while (alive_.load() && sess->running.load()) {
-                while (alive_.load() && channel_ && channel_->InFlightCount() > 28) {
+                // Must also end on Stop(): the network thread that would process the ACKs may be waiting for us
+                while (keep_going() && channel_->InFlightCount() > 28) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(3));
                 }
                 int n = ::recv(s, buf, sizeof(buf), 0);
@@ -727,8 +889,7 @@ void HostServices::HandleTunnel(uint8_t op, uint32_t stream_id, const uint8_t* d
                     channel_->Send(SVC_TUNNEL, TUN_DATA, sess->id, buf, static_cast<size_t>(n));
                 }
             }
-            SockFd prev = sess->sock.exchange(kInvalidSock);
-            if (prev != kInvalidSock) CloseSock(prev);
+            ShutdownSock(s); // unblocks a send() in progress; Stop() closes the socket
             if (alive_.load() && channel_) {
                 channel_->SendString(SVC_TUNNEL, TUN_CLOSE, sess->id, "");
             }
@@ -790,6 +951,7 @@ void HostServices::HandleLaunch(uint8_t op, uint32_t stream_id, const uint8_t* d
 #elif defined(__APPLE__)
     pid_t pid = fork();
     if (pid == 0) {
+        CloseInheritedFds();
         bool is_path_or_url = (!target.empty() && target[0] == '/') ||
                               target.find("://") != std::string::npos;
         if (is_path_or_url) {
@@ -800,6 +962,7 @@ void HostServices::HandleLaunch(uint8_t op, uint32_t stream_id, const uint8_t* d
         _exit(127);
     }
     ok = (pid > 0);
+    if (ok) ReapChildAsync(pid);
 #endif
     channel_->SendString(SVC_LAUNCH, LAUNCH_ACK, stream_id, ok ? "1:已启动" : "0:启动失败");
 }

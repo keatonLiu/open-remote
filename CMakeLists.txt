@@ -195,4 +195,13 @@ if(WIN32 OR APPLE)
     endif()
 
     target_include_directories(OpenRemote PRIVATE common engine client)
+
+    # Remote terminal / port mapping shutdown regression test (no server or screen needed)
+    add_executable(host_services_test
+        tests/host_services_test.cpp common/logger.cpp common/udp_transport.cpp engine/host_services.cpp)
+    target_include_directories(host_services_test PRIVATE common engine)
+    if(WIN32)
+        target_compile_definitions(host_services_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(host_services_test PRIVATE ws2_32 iphlpapi shell32 advapi32)
+    endif()
 endif()
