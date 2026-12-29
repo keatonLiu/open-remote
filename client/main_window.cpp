@@ -1189,13 +1189,6 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         tray_icon_ && QSystemTrayIcon::isSystemTrayAvailable()) {
         event->ignore();
         hide();
-        if (!tray_hint_shown_) {
-            tray_hint_shown_ = true;
-            tray_icon_->showMessage(
-                QStringLiteral("OpenRemote 已转入后台常驻运行"),
-                QStringLiteral("本机仍保持在线可接受远程控制；点击托盘图标可重新打开界面，右键可彻底退出。"),
-                QSystemTrayIcon::Information, 3500);
-        }
         return;
     }
     PrepareQuit();

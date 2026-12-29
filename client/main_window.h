@@ -207,7 +207,6 @@ private:
     QNetworkAccessManager* net_mgr_ = nullptr;
     bool checking_update_ = false;
     bool really_quit_ = false;
-    bool tray_hint_shown_ = false;
 
     // Page 4: Logs
     QPlainTextEdit* log_edit_ = nullptr;
