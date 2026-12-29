@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QEasingCurve>
 #include <QEvent>
 #include <QIcon>
@@ -12,6 +13,7 @@
 #include <QPolygonF>
 #include <QProxyStyle>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QString>
 #include <QStyleOption>
 #include <QStyleOptionButton>
@@ -82,12 +84,6 @@ protected:
                 AnimateTo(1.0, 140);
             } else if (ev->type() == QEvent::Leave) {
                 AnimateTo(0.0, 165);
-            } else if (ev->type() == QEvent::Paint) {
-                // Draw subtle active indicator bar on active sidebar NavBtn
-                if (btn_->property("class").toString() == "NavBtn" && btn_->property("active").toBool()) {
-                    // Let Qt paint the button first, then draw the crisp left blue pill indicator after!
-                    return false;
-                }
             }
         }
         return QObject::eventFilter(obj, ev);
@@ -108,9 +104,54 @@ private:
     QVariantAnimation* anim_ = nullptr;
 };
 
+// Lets the page scroll when the wheel passes over an unfocused input, instead of silently changing its value
+class WheelPassThroughFilter : public QObject {
+public:
+    using QObject::QObject;
+
+protected:
+    bool eventFilter(QObject* obj, QEvent* ev) override {
+        auto* w = qobject_cast<QWidget*>(obj);
+        if (ev->type() == QEvent::Wheel && w && !w->hasFocus()) {
+            ev->ignore();
+            return true;
+        }
+        return QObject::eventFilter(obj, ev);
+    }
+};
+
+// Vector drop-down chevron for QComboBox (QSS can only draw this arrow from an image file)
+class ComboChevron : public QWidget {
+public:
+    explicit ComboChevron(QComboBox* combo) : QWidget(combo) {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setFixedSize(12, 12);
+        combo->installEventFilter(this);
+        Reposition();
+        show();
+    }
+
+protected:
+    bool eventFilter(QObject* obj, QEvent* ev) override {
+        if (ev->type() == QEvent::Resize || ev->type() == QEvent::Show) Reposition();
+        return QWidget::eventFilter(obj, ev);
+    }
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(QPen(QColor(107, 114, 122), 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPolyline(QPolygonF() << QPointF(2.0, 4.2) << QPointF(6.0, 8.0) << QPointF(10.0, 4.2));
+    }
+
+private:
+    void Reposition() {
+        move(parentWidget()->width() - width() - 9, (parentWidget()->height() - height()) / 2);
+    }
+};
+
 // Custom QProxyStyle:
 // 1. Draws crisp rounded checkboxes WITH a smooth animated white checkmark stroke.
-// 2. Gives every button smooth 140ms OutCubic animated hover shading + active sidebar blue pill indicator!
+// 2. Gives every button smooth 140ms OutCubic animated hover shading.
 class OpenRemoteStyle : public QProxyStyle {
 public:
     OpenRemoteStyle() : QProxyStyle("fusion") {}
@@ -149,6 +190,17 @@ public:
                     new SmoothHoverOverlayFilter(btn);
                 }
             }
+        } else if (qobject_cast<QSpinBox*>(widget) || qobject_cast<QComboBox*>(widget)) {
+            if (!widget->property("_or_input_hooked").toBool()) {
+                widget->setProperty("_or_input_hooked", true);
+                widget->setFocusPolicy(Qt::StrongFocus);
+                widget->installEventFilter(new WheelPassThroughFilter(widget));
+                if (auto* spin = qobject_cast<QSpinBox*>(widget)) {
+                    spin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+                } else if (auto* combo = qobject_cast<QComboBox*>(widget)) {
+                    new ComboChevron(combo);
+                }
+            }
         }
     }
 
@@ -169,7 +221,7 @@ public:
                     QColor overlay = pressed ? QColor(12, 42, 110, 44) : QColor(255, 255, 255, static_cast<int>(26 * ht));
                     p->setBrush(overlay);
                     p->drawRoundedRect(QRectF(opt->rect), 7.0, 7.0);
-                } else if (cls == "NavBtn" || cls == "HeroActionBtn" || cls == "TopIconBtn" || cls == "HubBtn" || cls == "HubIconBtn") {
+                } else if (cls == "HeroActionBtn" || cls == "TopIconBtn" || cls == "HubBtn" || cls == "HubIconBtn") {
                     qreal r = (cls == "TopIconBtn" || cls == "HubIconBtn" || cls == "HubBtn") ? 7.0 : 8.0;
                     p->setBrush(QColor(37, 99, 235, static_cast<int>(14 * ht)));
                     p->drawRoundedRect(QRectF(opt->rect), r, r);
@@ -181,17 +233,6 @@ public:
                 p->restore();
             }
 
-            // Iconic vertical blue pill indicator on active sidebar NavBtn (matches screenshot #2!)
-            if (cls == "NavBtn" && widget->property("active").toBool()) {
-                p->save();
-                p->setRenderHint(QPainter::Antialiasing, true);
-                p->setPen(Qt::NoPen);
-                p->setBrush(QColor(43, 117, 243));
-                qreal h = std::min<qreal>(18.0, opt->rect.height() - 14.0);
-                qreal y = opt->rect.top() + (opt->rect.height() - h) * 0.5;
-                p->drawRoundedRect(QRectF(opt->rect.left() + 2.0, y, 3.2, h), 1.6, 1.6);
-                p->restore();
-            }
         }
     }
 
@@ -280,24 +321,31 @@ QWidget {
 }
 
 #CentralRoot {
-    background-color: #FFFFFF;
-    border: 1px solid #E2E7F0;
+    background-color: #F0F5F8;
+    border: none;
 }
 
-#ContentStack, QWidget[page="true"] {
-    background-color: #FFFFFF;
+#ContentStack {
+    background-color: #F8FBFD;
+    border: none;
+    border-left: 1px solid #E8EBED;
+    border-top: 1px solid #E8EBED;
+    border-top-left-radius: 8px;
+}
+
+QWidget[page="true"] {
+    background-color: transparent;
 }
 
 /* ==================== Unified Frameless Title Bar (Inside Window) ==================== */
 #TopHeaderBar {
-    background-color: #F4F6FA;
-    border-bottom: 1px solid #EAEEF4;
+    background-color: #F0F5F8;
+    border: none;
 }
 
 #BrandTitle {
-    color: #181D26;
-    font-size: 15px;
-    font-weight: 700;
+    color: #161717;
+    font-size: 13px;
     background: transparent;
 }
 
@@ -312,7 +360,7 @@ QPushButton[class="TopIconBtn"] {
 }
 
 QPushButton[class="TopIconBtn"]:hover {
-    background-color: #E7EDF6;
+    background-color: #E4E9EB;
     color: #111827;
 }
 
@@ -326,7 +374,7 @@ QPushButton[class="WinCtrlBtn"] {
 }
 
 QPushButton[class="WinCtrlBtn"]:hover {
-    background-color: #E5EBF5;
+    background-color: #E4E9EB;
     color: #111827;
 }
 
@@ -344,53 +392,23 @@ QPushButton[class="WinCloseBtn"]:hover {
     color: #FFFFFF;
 }
 
-/* ==================== Sidebar (Light Frost Grey-Blue) ==================== */
+/* ==================== Sidebar (same surface as the title bar) ==================== */
 #Sidebar {
-    background-color: #F4F6FA;
-    border-right: 1px solid #EAEEF4;
-}
-
-QLabel[class="GroupHeader"] {
-    color: #3D4655;
-    font-size: 13px;
-    font-weight: 600;
-    padding: 4px 4px 4px 4px;
-    background: transparent;
-}
-
-QPushButton[class="NavBtn"] {
-    background-color: transparent;
-    color: #2E3646;
+    background-color: #F0F5F8;
     border: none;
-    border-radius: 8px;
-    padding: 8px 12px;
-    text-align: left;
-    font-size: 13px;
-    font-weight: 500;
-}
-
-QPushButton[class="NavBtn"]:hover {
-    background-color: #E9EFF8;
-    color: #111827;
-}
-
-QPushButton[class="NavBtn"][active="true"] {
-    background-color: #E2ECF9;
-    color: #1D63DB;
-    font-weight: 600;
 }
 
 /* ==================== Cards & Hero Preview ==================== */
 QFrame[class="Card"] {
     background-color: #FFFFFF;
-    border: 1px solid #E6EAF2;
-    border-radius: 12px;
+    border: 1px solid #E3E8EB;
+    border-radius: 8px;
 }
 
 QFrame[class="SubCard"] {
-    background-color: #F8FAFD;
-    border: 1px solid #E5EBF3;
-    border-radius: 10px;
+    background-color: #FFFFFF;
+    border: 1px solid #E3E8EB;
+    border-radius: 6px;
 }
 
 QFrame[class="SubCard"]:hover {
@@ -401,19 +419,19 @@ QFrame[class="SubCard"]:hover {
 QFrame#InfoBanner {
     background-color: #E6F2FF;
     border: none;
-    border-radius: 9px;
+    border-radius: 6px;
 }
 
 QFrame#HeroCard {
     background-color: #FFFFFF;
-    border: 1px solid #E3E8F1;
-    border-radius: 12px;
+    border: 1px solid #DFE2E4;
+    border-radius: 4px;
 }
 
 QLabel[class="CardTitle"] {
     color: #181D26;
-    font-size: 17px;
-    font-weight: 700;
+    font-size: 16px;
+    font-weight: 600;
     background: transparent;
 }
 
@@ -433,9 +451,8 @@ QLabel[class="Muted"] {
 QLabel#DeviceIdLabel {
     color: #1D63DB;
     font-family: "Consolas", "SF Mono", "Menlo", monospace;
-    font-size: 20px;
-    font-weight: 800;
-    letter-spacing: 1.2px;
+    font-size: 18px;
+    font-weight: 700;
     background: transparent;
     selection-background-color: #2B75F3;
     selection-color: #FFFFFF;
@@ -536,6 +553,19 @@ QPushButton[class="HeroActionBtn"]:hover {
     color: #1D63DB;
 }
 
+QPushButton[class="HeroEnterBtn"] {
+    background-color: transparent;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 6px;
+    padding: 6px 16px;
+    font-size: 16px;
+}
+
+QPushButton[class="HeroEnterBtn"]:hover {
+    background-color: rgba(255, 255, 255, 46);
+}
+
 QPushButton[class="IconDotBtn"] {
     background-color: transparent;
     color: #4E5969;
@@ -605,12 +635,46 @@ QScrollArea {
 QScrollBar:vertical {
     background: transparent;
     width: 6px;
+    margin: 0px;
+}
+
+QScrollBar:horizontal {
+    background: transparent;
+    height: 6px;
+    margin: 0px;
+}
+
+QScrollBar::handle {
+    background: #D3D9DD;
+    border-radius: 3px;
+}
+
+QScrollBar::handle:hover {
+    background: #B8C0C6;
 }
 
 QScrollBar::handle:vertical {
-    background: #D0D7E2;
-    border-radius: 3px;
     min-height: 24px;
+}
+
+QScrollBar::handle:horizontal {
+    min-width: 24px;
+}
+
+QScrollBar::add-line, QScrollBar::sub-line {
+    width: 0px;
+    height: 0px;
+}
+
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: transparent;
+}
+
+QToolTip {
+    background-color: #FFFFFF;
+    color: #161717;
+    border: 1px solid #DFE2E4;
+    padding: 4px 6px;
 }
 
 QPlainTextEdit {
