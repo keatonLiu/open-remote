@@ -51,11 +51,12 @@ double Psnr(const std::vector<uint8_t>& luma, const std::vector<uint8_t>& bgra) 
     return err < 1e-6 ? 99.0 : 10.0 * std::log10(255.0 * 255.0 / err);
 }
 
-// low_res: motion goes through a half-size encoder like RemoteHost does when the link is too slow for full size
-bool Run(uint8_t codec, uint32_t kbps, bool low_res) {
+// shrink > 1: motion goes through a smaller encoder like RemoteHost does when the link is too slow for full size
+bool Run(uint8_t codec, uint32_t kbps, uint32_t shrink) {
+    const bool low_res = shrink > 1;
     MacH264Encoder full, half;
     MacH264Decoder dec;
-    if (!full.Initialize(kW, kH, 60, kbps, codec) || !half.Initialize(kW / 2, kH / 2, 60, kbps, codec) ||
+    if (!full.Initialize(kW, kH, 60, kbps, codec) || !half.Initialize(kW / shrink, kH / shrink, 60, kbps, codec) ||
         !dec.Initialize(kW, kH, full.CodecType())) {
         std::printf("FAIL encoder/decoder init codec=%u\n", codec);
         return false;
@@ -111,11 +112,11 @@ bool Run(uint8_t codec, uint32_t kbps, bool low_res) {
     CVPixelBufferRelease(pb);
 
     const double motion_kbps = motion_frames ? motion_bytes * 8.0 * 60 / motion_frames / 1000 : 0;
-    // Full size at a low rate is expected to skip frames; that is what the half-size stage is for
-    const bool ok = sharp > 30.0 && sharp > soft && (kbps < 30000 && !low_res ? true : motion_frames >= 20);
-    std::printf("%s %s codec=%u llrc=%d target=%u kbps: motion %.0f kbps (at 60 fps) largest=%zu KB keyframe=%zu KB "
+    // At a low rate the larger sizes are expected to skip frames; the smallest one must keep the picture moving
+    const bool ok = sharp > 30.0 && sharp > soft && (motion_frames >= 30 || (kbps < 30000 && shrink < 3));
+    std::printf("%s %-10s motion %d of 44 frames codec=%u llrc=%d target=%u kbps: motion %.0f kbps (at 60 fps) largest=%zu KB keyframe=%zu KB "
                 "encode=%.1f ms skipped=%d | sharpness %.1f dB -> %.1f dB after %d passes, last pass %zu KB\n",
-                ok ? "ok  " : "FAIL", low_res ? "half-size motion" : "full-size motion", enc->CodecType(), enc->LowLatencyRateControl(), kbps, motion_kbps,
+                ok ? "ok  " : "FAIL", shrink == 1 ? "full-size" : shrink == 2 ? "half-size" : "third-size", motion_frames, enc->CodecType(), enc->LowLatencyRateControl(), kbps, motion_kbps,
                 max_motion / 1024, first_kf / 1024, motion_frames ? enc_sum / motion_frames : 0, skipped, soft, sharp,
                 passes, last_size / 1024);
     return ok;
@@ -128,6 +129,6 @@ int main() {
     bool ok = true;
     for (uint8_t codec : {uint8_t(2), uint8_t(1)})
         for (uint32_t kbps : {10000u, 30000u})
-            for (bool low_res : {false, true}) ok = Run(codec, kbps, low_res) && ok;
+            for (uint32_t shrink : {1u, 2u, 3u}) ok = Run(codec, kbps, shrink) && ok;
     return ok ? 0 : 1;
 }

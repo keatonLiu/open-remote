@@ -41,7 +41,7 @@ RemoteHost::~RemoteHost() {
 }
 
 bool RemoteHost::ReinitEncoderForCurrentDisplay() {
-    low_res_ = false;
+    shrink_ = 1;
     uint32_t enc_w = capturer_.Width();
     uint32_t enc_h = capturer_.Height();
     if (enc_w == 0 || enc_h == 0) return false;
@@ -178,7 +178,7 @@ void RemoteHost::Stop() {
     host_services_.StopAll();
     encoder_.Shutdown();
     motion_encoder_.Shutdown();
-    low_res_ = false;
+    shrink_ = 1;
     capturer_.Shutdown();
     capture_ready_.store(false);
     std::lock_guard<std::mutex> lk(cache_mtx_);
@@ -738,26 +738,27 @@ void RemoteHost::StreamLoop() {
     bool rate_ctl_ready = false;
 
     // At a given resolution an encoder can only get so coarse; beyond that it drops frames and motion stutters.
-    // Then half the resolution goes out until the picture settles.
+    // Then half the resolution goes out, or a third if that is still too much, until the picture settles.
+    constexpr uint32_t kMaxShrink = 3;
     int too_heavy = 0;
     int64_t last_big_change_ms = 0;
-    auto set_low_res = [&](bool on) {
+    auto set_shrink = [&](uint32_t n) {
         too_heavy = 0;
-        if (on == low_res_) return;
-        if (on) {
-            const uint32_t w = (encoder_.Width() / 2) & ~1u;
-            const uint32_t h = (encoder_.Height() / 2) & ~1u;
-            if (encoder_.Width() * encoder_.Height() <= 1280u * 720u) return;
+        if (n == shrink_) return;
+        if (n > 1) {
+            const uint32_t w = (encoder_.Width() / n) & ~1u;
+            const uint32_t h = (encoder_.Height() / n) & ~1u;
+            if (w * h < 640u * 360u) return; // small already
             if ((motion_encoder_.Width() != w || motion_encoder_.Height() != h ||
                  motion_encoder_.CodecType() != encoder_.CodecType()) &&
                 !motion_encoder_.Initialize(w, h, target_fps_.load(), rate_ctl_.RateKbps(), encoder_.CodecType())) {
                 return;
             }
         }
-        low_res_ = on;
+        shrink_ = n;
         applied_kbps = 0;
         force_idr_.store(true);
-        Logf("Host", "%s: %ux%u at %u kbps", on ? "Heavy motion, reduced resolution" : "Back to full resolution",
+        Logf("Host", "%s: %ux%u at %u kbps", n > 1 ? "Heavy motion, reduced resolution" : "Back to full resolution",
              ActiveEncoder().Width(), ActiveEncoder().Height(), rate_ctl_.RateKbps());
     };
     auto apply_rate = [&](uint32_t kbps, uint32_t quality) {
@@ -968,8 +969,8 @@ void RemoteHost::StreamLoop() {
             continue;
         }
 
-        if (low_res_ && loop_start - last_big_change_ms >= 250) {
-            set_low_res(false); // settled: now a full-size keyframe, refined by the passes below
+        if (shrink_ > 1 && loop_start - last_big_change_ms >= 250) {
+            set_shrink(1); // settled: now a full-size keyframe, refined by the passes below
             refine_passes_left = kMaxRefinePasses;
             converged_passes = 0;
         }
@@ -1009,11 +1010,9 @@ void RemoteHost::StreamLoop() {
             }
             if (cap.changed && !need_idr && !is_kf) {
                 const size_t budget = static_cast<size_t>(live_kbps) * 125 / std::min<uint32_t>(fps, 30);
-                if (!low_res_) {
-                    if (!encoded_ok || encoded.size() > budget * 3 / 2) too_heavy++;
-                    else if (too_heavy > 0) too_heavy--;
-                    if (too_heavy >= 4) set_low_res(true);
-                }
+                if (!encoded_ok || encoded.size() > budget * 3 / 2) too_heavy++;
+                else if (too_heavy > 0) too_heavy--;
+                if (too_heavy >= 4 && shrink_ < kMaxShrink) set_shrink(shrink_ + 1);
             }
         } else if (need_idr) {
             force_idr_.store(true);
