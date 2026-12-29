@@ -401,6 +401,14 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
         }
         break;
     }
+    case PKT_VIDEO_ACK: {
+        if (len >= sizeof(VideoAckPayload)) {
+            VideoAckPayload ack{};
+            std::memcpy(&ack, payload, sizeof(ack));
+            rate_ctl_.OnFrameAck(ack.frame_id, NowMs());
+        }
+        break;
+    }
     case PKT_VIDEO_NACK: {
         if (len < sizeof(VideoNackHeader)) break;
         VideoNackHeader nh{};
@@ -470,6 +478,15 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
     }
 }
 
+bool RemoteHost::EncodeCaptured(const CapturedFrame& cap, bool force_keyframe,
+                                std::vector<uint8_t>& out, bool& is_keyframe) {
+#ifdef __APPLE__
+    return encoder_.EncodePixelBuffer(cap.native.get(), force_keyframe, out, is_keyframe);
+#else
+    return encoder_.EncodeBgra(cap.bgra.data(), cap.width, cap.height, cap.stride, force_keyframe, out, is_keyframe);
+#endif
+}
+
 void RemoteHost::SendEncodedFrame(
     uint32_t frame_id, const std::vector<uint8_t>& annexb,
     bool is_keyframe, uint32_t width, uint32_t height,
@@ -478,6 +495,7 @@ void RemoteHost::SendEncodedFrame(
     const size_t max_chunk = kMaxUdpPayload - sizeof(VideoFragHeader);
     uint16_t frag_count = static_cast<uint16_t>((annexb.size() + max_chunk - 1) / max_chunk);
     if (frag_count == 0) return;
+    rate_ctl_.OnFrameSent(frame_id, annexb.size(), NowMs());
 
     SentFrameCache cache_entry;
     cache_entry.frame_id = frame_id;
@@ -490,6 +508,7 @@ void RemoteHost::SendEncodedFrame(
     chunk_lens.reserve(frag_count);
 
     uint8_t base_flags = is_keyframe ? FLAG_KEYFRAME : FLAG_NONE;
+    const auto pace_start = std::chrono::steady_clock::now();
 
     for (uint16_t i = 0; i < frag_count; ++i) {
         size_t offset = static_cast<size_t>(i) * max_chunk;
@@ -512,9 +531,14 @@ void RemoteHost::SendEncodedFrame(
 
         transport_->SendAppPacket(PKT_VIDEO_FRAG, base_flags, pkt.data(), static_cast<uint16_t>(pkt.size()), pkt_seq_.fetch_add(1));
 
-        // Gentle micro-pacing on large keyframes (>16 frags) prevents UDP router/NAT burst drops
-        if (frag_count > 16 && ((i + 1) & 15) == 0 && (i + 1) < frag_count) {
-            std::this_thread::sleep_for(std::chrono::microseconds(150));
+        // Pace large frames at 2.5x the current rate (at least 30 Mbps): a burst overflows router queues
+        if (frag_count > 16 && ((i + 1) & 7) == 0 && (i + 1) < frag_count) {
+            const double kbps = std::max(30000.0, rate_ctl_.RateKbps() * 2.5);
+            const auto due = pace_start + std::chrono::microseconds(
+                static_cast<int64_t>((offset + clen) * 8000.0 / kbps));
+            if (due - std::chrono::steady_clock::now() > std::chrono::microseconds(1500)) {
+                std::this_thread::sleep_until(due);
+            }
         }
 
         cache_entry.raw_frag_payloads.push_back(std::move(pkt));
@@ -661,19 +685,29 @@ void RemoteHost::StreamLoop() {
     CapturedFrame last_static_cap;
     std::vector<uint8_t> encoded;
 
-    // UU-Remote-style Scroll-Blur -> Stop-Sharpen Progressive Refinement State Machine:
-    // During rapid scrolling/motion, cap bitrate/quality temporarily so frames stay tiny (<15ms wire latency).
-    // When motion stops, immediately send 3 high-quality refinement passes so text sharpens to crystal clarity.
-    int consecutive_motion_frames = 0;
-    bool in_fast_motion_mode = false;
+    // Fluid first, sharp second: while the picture changes, every frame is kept within what the link carries, so
+    // changed areas may look soft. Once it stands still, the same picture is encoded again and again, each pass
+    // sharper, until another pass has nothing left to add.
+    constexpr int kMaxRefinePasses = 14;
     int refine_passes_left = 0;
+    int converged_passes = 0;
     int64_t next_refine_ms = 0;
+    uint32_t applied_kbps = 0;
+    uint32_t applied_quality = 0;
+    bool rate_ctl_ready = false;
+    auto apply_rate = [&](uint32_t kbps, uint32_t quality) {
+        const uint32_t diff = kbps > applied_kbps ? kbps - applied_kbps : applied_kbps - kbps;
+        if (quality == applied_quality && diff * 20 < applied_kbps) return; // ignore changes below 5%
+        applied_kbps = kbps;
+        applied_quality = quality;
+        encoder_.SetDynamicRate(kbps, quality);
+    };
 
     while (running_.load()) {
         if (!EnsureCapture()) {
             // No picture yet, but files, terminal and port mapping keep working
-            last_static_cap.bgra.clear();
-            cap.bgra.clear();
+            last_static_cap.Clear();
+            cap.Clear();
             refine_passes_left = 0;
             svc_channel_.TickRetransmit();
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -682,14 +716,15 @@ void RemoteHost::StreamLoop() {
 
         // Handle macOS display hot-plug / resolution / wake reconfiguration
         if (capturer_.ConsumeTopologyChanged()) {
-            last_static_cap.bgra.clear();
-            cap.bgra.clear();
+            last_static_cap.Clear();
+            cap.Clear();
             refine_passes_left = 0;
             {
                 std::lock_guard<std::mutex> lk(cache_mtx_);
                 sent_cache_.clear();
             }
             ReinitEncoderForCurrentDisplay();
+            applied_kbps = 0;
             SendDisplayList();
             force_idr_.store(true);
         }
@@ -721,16 +756,17 @@ void RemoteHost::StreamLoop() {
 
             capturer_.SetMaxCaptureSize(max_width_.load(), max_height_.load());
             ReinitEncoderForCurrentDisplay();
-            encoder_.SetDynamicRate(new_kbps, new_quality);
+            rate_ctl_.SetMax(new_kbps);
+            applied_kbps = 0;
+            apply_rate(std::min(new_kbps, rate_ctl_.RateKbps()), new_quality);
             SendDisplayList();
             SendStreamMeta();
             Logf("Host", "Applied QoS: bitrate=%ukbps fps=%u max=%ux%u codec=%u -> enc=%ux%u (%s) quality=%u",
                  new_kbps, target_fps_.load(), max_width_.load(), max_height_.load(), encoder_.CodecType(),
                  encoder_.Width(), encoder_.Height(), encoder_.EncoderName().c_str(), new_quality);
 
-            last_static_cap.bgra.clear();
+            last_static_cap.Clear();
             refine_passes_left = 0;
-            in_fast_motion_mode = false;
             {
                 std::lock_guard<std::mutex> lk(cache_mtx_);
                 sent_cache_.clear();
@@ -738,11 +774,11 @@ void RemoteHost::StreamLoop() {
             force_idr_.store(true);
 
             // Push an immediate IDR keyframe at the new resolution & quality even if screen is static!
-            if (capturer_.Capture(cap, 200, true) && !cap.bgra.empty()) {
+            if (capturer_.Capture(cap, 200, true) && !cap.Empty()) {
                 last_static_cap = cap;
                 int64_t t0 = NowMs();
                 bool is_kf = false;
-                if (encoder_.EncodeBgra(cap.bgra.data(), cap.width, cap.height, cap.stride, true, encoded, is_kf)) {
+                if (EncodeCaptured(cap, true, encoded, is_kf)) {
                     uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
                     SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
                     last_sent_ms = NowMs();
@@ -787,11 +823,10 @@ void RemoteHost::StreamLoop() {
                  capturer_.ActiveOutputIndex(), sw_disp, capturer_.ActiveDisplayId(), sw_id);
             InputInjector::ReleaseAll();
             // Immediately clear cached old-display frame, NACK cache, and refinement state so old screen NEVER cross-bleeds!
-            last_static_cap.bgra.clear();
-            cap.bgra.clear();
+            last_static_cap.Clear();
+            cap.Clear();
             refine_passes_left = 0;
-            consecutive_motion_frames = 0;
-            in_fast_motion_mode = false;
+            applied_kbps = 0;
             {
                 std::lock_guard<std::mutex> lk(cache_mtx_);
                 sent_cache_.clear();
@@ -810,11 +845,11 @@ void RemoteHost::StreamLoop() {
                 SendDisplayList();
                 force_idr_.store(true);
                 // Grab & push the first keyframe of the new display immediately (wait up to 250ms for fresh SCStream frame)
-                if (capturer_.Capture(cap, 250, true) && !cap.bgra.empty()) {
+                if (capturer_.Capture(cap, 250, true) && !cap.Empty()) {
                     last_static_cap = cap;
                     int64_t t0 = NowMs();
                     bool is_kf = false;
-                    if (encoder_.EncodeBgra(cap.bgra.data(), cap.width, cap.height, cap.stride, true, encoded, is_kf)) {
+                    if (EncodeCaptured(cap, true, encoded, is_kf)) {
                         uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
                         SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
                         last_sent_ms = NowMs();
@@ -837,6 +872,11 @@ void RemoteHost::StreamLoop() {
             continue;
         }
 
+        if (!rate_ctl_ready) {
+            rate_ctl_ready = true;
+            rate_ctl_.Reset(target_bitrate_kbps_.load(), tr_stats.mode == LinkMode::RELAY);
+        }
+
         int64_t loop_start = NowMs();
         svc_channel_.TickRetransmit();
         if (!wallpaper_sent_ && (tr_stats.mode == LinkMode::P2P_LAN || tr_stats.mode == LinkMode::P2P_WAN ||
@@ -855,72 +895,62 @@ void RemoteHost::StreamLoop() {
         uint32_t base_kbps = target_bitrate_kbps_.load();
         int64_t frame_interval_ms = std::max<int64_t>(8, 1000 / std::max<uint32_t>(1, fps));
 
+        const uint32_t live_kbps = std::min(base_kbps, rate_ctl_.RateKbps());
+
+        if (rate_ctl_.ShouldHold(loop_start)) {
+            // The link is still busy with earlier frames; the capturer keeps the newest picture for us
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            continue;
+        }
+
         bool need_idr = force_idr_.exchange(false);
         bool periodic_refresh = (loop_start - last_sent_ms >= 1500);
         bool got_cap = capturer_.Capture(cap, static_cast<int>(frame_interval_ms), need_idr || periodic_refresh);
 
-        if (got_cap && !cap.bgra.empty()) {
+        if (got_cap && !cap.Empty()) {
             if (capture_down_since_ms_ != 0) {
                 capture_down_since_ms_ = 0;
                 capture_attempts_ = 0;
                 SendHostStatus(HOST_CAPTURE_READY);
             }
             if (cap.changed) {
-                consecutive_motion_frames++;
                 last_static_cap = cap;
-                refine_passes_left = 3;
-                next_refine_ms = NowMs() + 45;
+                refine_passes_left = kMaxRefinePasses;
+                converged_passes = 0;
+                next_refine_ms = NowMs() + 40;
             }
+            apply_rate(live_kbps, cap.changed ? 64 : 88);
 
             int64_t t0 = NowMs();
             bool is_kf = false;
-            if (encoder_.EncodeBgra(cap.bgra.data(), cap.width, cap.height, cap.stride, need_idr, encoded, is_kf)) {
+            if (EncodeCaptured(cap, need_idr, encoded, is_kf)) {
                 uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
                 SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
                 last_sent_ms = NowMs();
                 stat_frames++;
                 stat_bytes += encoded.size();
                 stat_encode_ms_sum += enc_ms;
-
-                // Only throttle rate during genuinely heavy full-screen scrolling/video bursts
-                // (never crush Blu-ray 30M text sharpness to blurry quality=38 on tiny cursor/UI updates!)
-                size_t frame_budget = std::max<size_t>(18000, (static_cast<size_t>(base_kbps) * 125) / std::max<uint32_t>(1, fps));
-                if (!is_kf && cap.changed && consecutive_motion_frames >= 6 &&
-                    encoded.size() > (frame_budget * 3) / 2 && !in_fast_motion_mode) {
-                    in_fast_motion_mode = true;
-                    uint32_t fast_kbps = std::max<uint32_t>(2500, (base_kbps * 7) / 10);
-                    encoder_.SetDynamicRate(fast_kbps, 64);
-                }
+            } else if (need_idr) {
+                force_idr_.store(true); // the encoder skipped this frame; the viewer still waits for a keyframe
             }
-        } else {
-            // Screen is static! Exit fast-motion mode and execute progressive sharpening passes.
-            consecutive_motion_frames = 0;
-            int64_t now_ref = NowMs();
-            if (refine_passes_left > 0 && !last_static_cap.bgra.empty() && now_ref >= next_refine_ms) {
-                if (in_fast_motion_mode || refine_passes_left == 3) {
-                    in_fast_motion_mode = false;
-                    // Boost bitrate & quality for static text/UI progressive refinement pass!
-                    uint32_t sharp_kbps = std::min<uint32_t>(60000, static_cast<uint32_t>(base_kbps * 1.5));
-                    encoder_.SetDynamicRate(sharp_kbps, refine_passes_left == 1 ? 96 : 88);
-                }
-                int64_t t0 = NowMs();
-                bool is_kf = false;
-                if (encoder_.EncodeBgra(last_static_cap.bgra.data(), last_static_cap.width,
-                                        last_static_cap.height, last_static_cap.stride, false, encoded, is_kf)) {
-                    uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
-                    SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(),
-                                     last_static_cap.capture_ts_us, enc_ms);
-                    last_sent_ms = NowMs();
-                    stat_frames++;
-                    stat_bytes += encoded.size();
-                    stat_encode_ms_sum += enc_ms;
-                }
-                refine_passes_left--;
-                next_refine_ms = NowMs() + (refine_passes_left == 2 ? 60 : 85);
-                if (refine_passes_left == 0) {
-                    uint32_t base_q = (base_kbps <= 4500) ? 56 : (base_kbps <= 9000) ? 74 : (base_kbps <= 18000) ? 86 : 94;
-                    encoder_.SetDynamicRate(base_kbps, base_q);
-                }
+        } else if (need_idr) {
+            force_idr_.store(true);
+        } else if (refine_passes_left > 0 && !last_static_cap.Empty() && NowMs() >= next_refine_ms) {
+            apply_rate(live_kbps, refine_passes_left > kMaxRefinePasses / 2 ? 88 : 96);
+            int64_t t0 = NowMs();
+            bool is_kf = false;
+            refine_passes_left--;
+            next_refine_ms = t0 + 33;
+            if (EncodeCaptured(last_static_cap, false, encoded, is_kf)) {
+                uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
+                SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(),
+                                 last_static_cap.capture_ts_us, enc_ms);
+                last_sent_ms = NowMs();
+                stat_frames++;
+                stat_bytes += encoded.size();
+                stat_encode_ms_sum += enc_ms;
+                converged_passes = (encoded.size() < 3000) ? converged_passes + 1 : 0;
+                if (converged_passes >= 2) refine_passes_left = 0;
             }
         }
 

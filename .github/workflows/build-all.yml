@@ -144,6 +144,12 @@ jobs:
         timeout-minutes: 2
         run: ./build_macos/host_services_test
 
+      - name: Test adaptive bitrate & progressive sharpening
+        timeout-minutes: 3
+        run: |
+          ./build_macos/rate_controller_test
+          ./build_macos/mac_encoder_test
+
       - name: Upload macOS arm64 DMG artifact
         uses: actions/upload-artifact@v4
         with:

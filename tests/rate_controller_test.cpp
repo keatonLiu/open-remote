@@ -1,0 +1,65 @@
+// Simulates links in front of LinkRateController: a narrow one must not build up delay, a wide one must be used.
+#include <algorithm>
+#include <cstdio>
+#include <deque>
+
+#include "link_rate_controller.h"
+
+using openremote::LinkRateController;
+
+struct Result { double kbps; int64_t worst_ms; int held; int sent; };
+
+// Every frame costs what the current rate allows per 60th of a second (constant motion at `fps`).
+static Result Run(double link_kbps, uint32_t max_kbps, bool relay, bool acks, int seconds, int fps) {
+    LinkRateController ctl;
+    ctl.Reset(max_kbps, relay);
+    ctl.SetMax(max_kbps); // the viewer's settings arrive right after connecting
+    struct Fly { uint32_t id; int64_t sent, ack_at; };
+    std::deque<Fly> fly;
+    double link_free = 0;
+    uint32_t id = 1;
+    Result r{0, 0, 0, 0};
+    double sum = 0;
+    int n = 0;
+    int64_t next_frame = 1000;
+    const int64_t end = 1000 + seconds * 1000;
+    for (int64_t t = 1000; t < end; ++t) {
+        while (!fly.empty() && fly.front().ack_at <= t) {
+            if (acks) ctl.OnFrameAck(fly.front().id, t);
+            if (t > end - seconds * 500) r.worst_ms = std::max(r.worst_ms, t - fly.front().sent);
+            fly.pop_front();
+        }
+        if (t < next_frame) continue;
+        if (ctl.ShouldHold(t)) { r.held++; continue; }
+        next_frame = t + 1000 / fps;
+        const size_t bytes = static_cast<size_t>(ctl.RateKbps() * 125.0 / 60.0);
+        link_free = std::max(link_free, static_cast<double>(t)) + bytes * 8.0 / link_kbps;
+        ctl.OnFrameSent(id, bytes, t);
+        fly.push_back({id++, t, static_cast<int64_t>(link_free) + 20});
+        r.sent++;
+        if (t > end - seconds * 500) { sum += ctl.RateKbps(); n++; }
+    }
+    r.kbps = n ? sum / n : 0;
+    return r;
+}
+
+static int g_fail = 0;
+static void Check(const char* name, const Result& r, bool ok) {
+    std::printf("%s %-34s rate=%.0f kbps worst delay=%lld ms held=%d sent=%d\n", ok ? "ok  " : "FAIL", name, r.kbps,
+                static_cast<long long>(r.worst_ms), r.held, r.sent);
+    if (!ok) g_fail = 1;
+}
+
+int main() {
+    Result r = Run(6000, 30000, true, true, 20, 60);
+    Check("6 Mbps relay, 30 Mbps wanted", r, r.kbps > 3000 && r.kbps < 8000 && r.worst_ms < 250);
+    r = Run(6000, 30000, false, true, 20, 60);
+    Check("6 Mbps direct, 30 Mbps wanted", r, r.kbps > 3000 && r.kbps < 8000 && r.worst_ms < 250);
+    r = Run(100000, 30000, true, true, 20, 60);
+    Check("100 Mbps relay, 60 fps", r, r.kbps > 28000 && r.worst_ms < 60);
+    r = Run(100000, 30000, true, true, 20, 22);
+    Check("100 Mbps relay, 22 fps", r, r.kbps > 25000 && r.worst_ms < 60);
+    r = Run(100000, 30000, false, false, 5, 60);
+    Check("old viewer without ACKs", r, r.kbps > 29000 && r.held == 0);
+    return g_fail;
+}

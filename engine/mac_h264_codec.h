@@ -16,15 +16,17 @@ public:
     bool Initialize(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps, uint8_t codec_type = 1);
     void Shutdown();
 
-    bool EncodeBgra(
-        const uint8_t* bgra, uint32_t src_w, uint32_t src_h, uint32_t src_stride,
+    // pixel_buffer: CVPixelBufferRef, NV12 full range BT.709 (what MacScreenCapturer delivers)
+    bool EncodePixelBuffer(
+        void* pixel_buffer,
         bool force_keyframe,
         std::vector<uint8_t>& out_annexb,
         bool& out_is_keyframe);
 
     void UpdateBitrate(uint32_t bitrate_kbps);
-    // Dynamic rate/quality control for scroll-blur -> stop-sharpen progressive refinement
+    // The quality hint only matters to the Windows encoders; here the rate control picks the quality
     void SetDynamicRate(uint32_t bitrate_kbps, uint32_t quality_0_100);
+    bool LowLatencyRateControl() const { return low_latency_rc_; }
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     uint8_t CodecType() const { return codec_type_; }
@@ -43,6 +45,7 @@ private:
     uint32_t fps_ = 60;
     uint32_t bitrate_kbps_ = 8000;
     uint8_t codec_type_ = 1;
+    bool low_latency_rc_ = false;
     uint64_t frame_index_ = 0;
 };
 

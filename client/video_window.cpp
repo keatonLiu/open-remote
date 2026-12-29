@@ -886,13 +886,16 @@ void VideoCanvasWidget::SetNotice(const QString& text) {
 
 void VideoCanvasWidget::UpdateFrameFromRaw(const uint8_t* bgra, uint32_t width, uint32_t height) {
     if (!bgra || width == 0 || height == 0) return;
+    // Fill a spare buffer nobody is painting from, then swap it in: only the swap needs the lock
+    QImage& next = back_[0].isDetached() || back_[0].isNull() ? back_[0] : back_[1];
+    if (next.width() != static_cast<int>(width) || next.height() != static_cast<int>(height) ||
+        next.format() != QImage::Format_RGB32) {
+        next = QImage(static_cast<int>(width), static_cast<int>(height), QImage::Format_RGB32);
+    }
+    std::memcpy(next.bits(), bgra, static_cast<size_t>(width) * height * 4);
     {
         QMutexLocker lk(&frame_mtx_);
-        if (frame_.width() != static_cast<int>(width) || frame_.height() != static_cast<int>(height) ||
-            frame_.format() != QImage::Format_RGB32) {
-            frame_ = QImage(static_cast<int>(width), static_cast<int>(height), QImage::Format_RGB32);
-        }
-        std::memcpy(frame_.bits(), bgra, static_cast<size_t>(width) * height * 4);
+        frame_.swap(next);
     }
     // Coalesce UI repaints: never pile up stale frames in Qt's event queue!
     if (!paint_pending_.exchange(true)) {

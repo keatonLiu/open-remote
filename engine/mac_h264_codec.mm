@@ -16,99 +16,6 @@ namespace {
 
 constexpr uint8_t kStartCode[4] = {0x00, 0x00, 0x00, 0x01};
 
-inline uint8_t ClampU8(int v) {
-    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
-}
-
-// Zero-gamma-shift ITU-R BT.709 Full-Range (0..255) BGRA -> NV12 (420f) converter.
-// Eliminates Apple VideoToolbox's hidden BGRA->YUV 1.96-gamma washout and preserves full 0..255 black/white levels!
-void BgraToNv12FullRangeBT709(
-    const uint8_t* src, uint32_t sw, uint32_t sh, uint32_t sstride,
-    uint8_t* y_plane, uint32_t y_stride,
-    uint8_t* uv_plane, uint32_t uv_stride,
-    uint32_t dw, uint32_t dh)
-{
-    const bool same_size = (sw == dw && sh == dh);
-    const uint32_t pairs = dh >> 1;
-    const uint32_t strips = (pairs >= 128) ? 4u : 1u;
-    const uint32_t strip_pairs = (pairs + strips - 1) / strips;
-
-    dispatch_apply(strips, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t sidx) {
-        uint32_t p_begin = static_cast<uint32_t>(sidx) * strip_pairs;
-        uint32_t p_end = std::min(pairs, p_begin + strip_pairs);
-        if (same_size) {
-            for (uint32_t p = p_begin; p < p_end; ++p) {
-                uint32_t y = p << 1;
-                const uint8_t* row0 = src + static_cast<size_t>(y) * sstride;
-                const uint8_t* row1 = src + static_cast<size_t>(y + 1) * sstride;
-                uint8_t* yd0 = y_plane + static_cast<size_t>(y) * y_stride;
-                uint8_t* yd1 = y_plane + static_cast<size_t>(y + 1) * y_stride;
-                uint8_t* uvd = uv_plane + static_cast<size_t>(p) * uv_stride;
-
-                for (uint32_t x = 0; x < dw; x += 2) {
-                    const uint8_t* a0 = row0 + x * 4;
-                    const uint8_t* a1 = a0 + 4;
-                    const uint8_t* b0 = row1 + x * 4;
-                    const uint8_t* b1 = b0 + 4;
-
-                    int r0 = a0[2], g0 = a0[1], bl0 = a0[0];
-                    int r1 = a1[2], g1 = a1[1], bl1 = a1[0];
-                    int r2 = b0[2], g2 = b0[1], bl2 = b0[0];
-                    int r3 = b1[2], g3 = b1[1], bl3 = b1[0];
-
-                    yd0[x]     = ClampU8((54 * r0 + 183 * g0 + 19 * bl0 + 128) >> 8);
-                    yd0[x + 1] = ClampU8((54 * r1 + 183 * g1 + 19 * bl1 + 128) >> 8);
-                    yd1[x]     = ClampU8((54 * r2 + 183 * g2 + 19 * bl2 + 128) >> 8);
-                    yd1[x + 1] = ClampU8((54 * r3 + 183 * g3 + 19 * bl3 + 128) >> 8);
-
-                    int r = (r0 + r1 + r2 + r3 + 2) >> 2;
-                    int g = (g0 + g1 + g2 + g3 + 2) >> 2;
-                    int b = (bl0 + bl1 + bl2 + bl3 + 2) >> 2;
-                    uvd[x]     = ClampU8(((-29 * r - 99 * g + 128 * b + 128) >> 8) + 128);
-                    uvd[x + 1] = ClampU8(((128 * r - 116 * g - 12 * b + 128) >> 8) + 128);
-                }
-            }
-        } else {
-            for (uint32_t p = p_begin; p < p_end; ++p) {
-                uint32_t y0 = p << 1;
-                uint32_t y1 = y0 + 1;
-                uint32_t sy0 = static_cast<uint32_t>((static_cast<uint64_t>(y0) * sh) / dh);
-                uint32_t sy1 = static_cast<uint32_t>((static_cast<uint64_t>(y1) * sh) / dh);
-                const uint8_t* row0 = src + static_cast<size_t>(sy0) * sstride;
-                const uint8_t* row1 = src + static_cast<size_t>(sy1) * sstride;
-                uint8_t* yd0 = y_plane + static_cast<size_t>(y0) * y_stride;
-                uint8_t* yd1 = y_plane + static_cast<size_t>(y1) * y_stride;
-                uint8_t* uvd = uv_plane + static_cast<size_t>(p) * uv_stride;
-
-                for (uint32_t x = 0; x < dw; x += 2) {
-                    uint32_t sx0 = static_cast<uint32_t>((static_cast<uint64_t>(x) * sw) / dw);
-                    uint32_t sx1 = static_cast<uint32_t>((static_cast<uint64_t>(x + 1) * sw) / dw);
-                    const uint8_t* a0 = row0 + sx0 * 4;
-                    const uint8_t* a1 = row0 + sx1 * 4;
-                    const uint8_t* b0 = row1 + sx0 * 4;
-                    const uint8_t* b1 = row1 + sx1 * 4;
-
-                    int r0 = a0[2], g0 = a0[1], bl0 = a0[0];
-                    int r1 = a1[2], g1 = a1[1], bl1 = a1[0];
-                    int r2 = b0[2], g2 = b0[1], bl2 = b0[0];
-                    int r3 = b1[2], g3 = b1[1], bl3 = b1[0];
-
-                    yd0[x]     = ClampU8((54 * r0 + 183 * g0 + 19 * bl0 + 128) >> 8);
-                    yd0[x + 1] = ClampU8((54 * r1 + 183 * g1 + 19 * bl1 + 128) >> 8);
-                    yd1[x]     = ClampU8((54 * r2 + 183 * g2 + 19 * bl2 + 128) >> 8);
-                    yd1[x + 1] = ClampU8((54 * r3 + 183 * g3 + 19 * bl3 + 128) >> 8);
-
-                    int r = (r0 + r1 + r2 + r3 + 2) >> 2;
-                    int g = (g0 + g1 + g2 + g3 + 2) >> 2;
-                    int b = (bl0 + bl1 + bl2 + bl3 + 2) >> 2;
-                    uvd[x]     = ClampU8(((-29 * r - 99 * g + 128 * b + 128) >> 8) + 128);
-                    uvd[x + 1] = ClampU8(((128 * r - 116 * g - 12 * b + 128) >> 8) + 128);
-                }
-            }
-        }
-    });
-}
-
 struct NalUnit {
     const uint8_t* ptr = nullptr;
     size_t len = 0;
@@ -152,7 +59,6 @@ std::vector<NalUnit> SplitAnnexB(const uint8_t* data, size_t len, bool is_hevc) 
 
 struct MacH264Encoder::Impl {
     VTCompressionSessionRef session = nullptr;
-    CVPixelBufferPoolRef pixel_pool = nullptr;
     bool is_hevc = false;
     std::vector<uint8_t> out_buf;
     bool out_kf = false;
@@ -242,10 +148,6 @@ void MacH264Encoder::Shutdown() {
         CFRelease(impl_->session);
         impl_->session = nullptr;
     }
-    if (impl_ && impl_->pixel_pool) {
-        CVPixelBufferPoolRelease(impl_->pixel_pool);
-        impl_->pixel_pool = nullptr;
-    }
     width_ = 0;
     height_ = 0;
     frame_index_ = 0;
@@ -261,40 +163,36 @@ bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, u
     codec_type_ = (codec_type == 2) ? 2 : 1;
     impl_->is_hevc = (codec_type_ == 2);
 
-    CMVideoCodecType vt_codec = impl_->is_hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
-    OSStatus st = VTCompressionSessionCreate(
-        kCFAllocatorDefault,
-        static_cast<int32_t>(width_),
-        static_cast<int32_t>(height_),
-        vt_codec,
-        nullptr,
-        nullptr,
-        kCFAllocatorDefault,
-        &Impl::OutputCallback,
-        impl_,
-        &impl_->session);
-    if ((st != noErr || !impl_->session) && impl_->is_hevc) {
-        // Automatic fallback to H.264 if hardware HEVC session creation fails
-        codec_type_ = 1;
-        impl_->is_hevc = false;
-        st = VTCompressionSessionCreate(
-            kCFAllocatorDefault,
-            static_cast<int32_t>(width_),
-            static_cast<int32_t>(height_),
-            kCMVideoCodecType_H264,
-            nullptr,
-            nullptr,
-            kCFAllocatorDefault,
-            &Impl::OutputCallback,
-            impl_,
-            &impl_->session);
+    // Low-latency rate control sizes every single frame to the bitrate: a sudden change is encoded coarser
+    // instead of bigger, and the following frames sharpen it. Not every Mac offers it for every codec.
+    auto create = [&](bool hevc, bool low_latency) {
+        const void* keys[] = {kVTVideoEncoderSpecification_EnableLowLatencyRateControl};
+        const void* vals[] = {kCFBooleanTrue};
+        CFDictionaryRef spec = low_latency
+            ? CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+                                 &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+            : nullptr;
+        OSStatus err = VTCompressionSessionCreate(
+            kCFAllocatorDefault, static_cast<int32_t>(width_), static_cast<int32_t>(height_),
+            hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264, spec, nullptr, kCFAllocatorDefault,
+            &Impl::OutputCallback, impl_, &impl_->session);
+        if (spec) CFRelease(spec);
+        if (err != noErr) impl_->session = nullptr;
+        if (!impl_->session) return false;
+        impl_->is_hevc = hevc;
+        codec_type_ = hevc ? 2 : 1;
+        low_latency_rc_ = low_latency;
+        return true;
+    };
+    const bool want_hevc = impl_->is_hevc;
+    if (!create(want_hevc, true) && !create(want_hevc, false) &&
+        !(want_hevc && (create(false, true) || create(false, false)))) {
+        return false;
     }
-    if (st != noErr || !impl_->session) return false;
 
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    // Keep hardware RDO quality high on Apple Silicon (~5-8ms encode, dramatically sharper desktop text!)
-    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanFalse);
+    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
     if (impl_->is_hevc) {
         VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
     } else {
@@ -323,37 +221,16 @@ bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, u
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsRef);
     CFRelease(fpsRef);
 
-    // Pre-allocate native NV12 Full-Range (420f, 0..255) CVPixelBufferPool so VideoToolbox encodes our exact
-    // Y/Cb/Cr planes directly with ZERO hidden RGB->YUV gamma/range washout!
-    uint32_t pix_fmt = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-    int32_t pw = static_cast<int32_t>(width_);
-    int32_t ph = static_cast<int32_t>(height_);
-    CFNumberRef fmtNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pix_fmt);
-    CFNumberRef wNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pw);
-    CFNumberRef hNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &ph);
-    const void* pkeys[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey};
-    const void* pvals[] = {fmtNum, wNum, hNum};
-    CFDictionaryRef poolAttrs = CFDictionaryCreate(
-        kCFAllocatorDefault, pkeys, pvals, 3,
-        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CVPixelBufferPoolCreate(kCFAllocatorDefault, nullptr, poolAttrs, &impl_->pixel_pool);
-    CFRelease(poolAttrs);
-    CFRelease(fmtNum);
-    CFRelease(wNum);
-    CFRelease(hNum);
-
-    uint32_t init_q = (bitrate_kbps_ <= 4500) ? 56 : (bitrate_kbps_ <= 9000) ? 74 : (bitrate_kbps_ <= 18000) ? 86 : 94;
-    SetDynamicRate(bitrate_kbps_, init_q);
+    SetDynamicRate(bitrate_kbps_, 0);
     VTCompressionSessionPrepareToEncodeFrames(impl_->session);
     return true;
 }
 
 void MacH264Encoder::UpdateBitrate(uint32_t bitrate_kbps) {
-    uint32_t q = (bitrate_kbps <= 4500) ? 56 : (bitrate_kbps <= 9000) ? 74 : (bitrate_kbps <= 18000) ? 86 : 94;
-    SetDynamicRate(bitrate_kbps, q);
+    SetDynamicRate(bitrate_kbps, 0);
 }
 
-void MacH264Encoder::SetDynamicRate(uint32_t bitrate_kbps, uint32_t quality_0_100) {
+void MacH264Encoder::SetDynamicRate(uint32_t bitrate_kbps, uint32_t /*quality_0_100*/) {
     bitrate_kbps_ = std::max<uint32_t>(500, std::min<uint32_t>(80000, bitrate_kbps));
     if (!impl_ || !impl_->session) return;
 
@@ -362,9 +239,9 @@ void MacH264Encoder::SetDynamicRate(uint32_t bitrate_kbps, uint32_t quality_0_10
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_AverageBitRate, bpsRef);
     CFRelease(bpsRef);
 
-    // Allow clean 1.6x burst headroom over 0.5s so Blu-ray 30M IDR & text-sharpening frames use full bitrate
-    double bytes_per_window = (static_cast<double>(bps) / 8.0) * 0.5 * 1.6;
-    double window_sec = 0.5;
+    // At most 1.3x the average within any quarter second, so one big change cannot clog the link
+    double window_sec = 0.25;
+    double bytes_per_window = (static_cast<double>(bps) / 8.0) * window_sec * 1.3;
     CFNumberRef bytesRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &bytes_per_window);
     CFNumberRef secRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &window_sec);
     const void* lims[2] = {bytesRef, secRef};
@@ -373,42 +250,21 @@ void MacH264Encoder::SetDynamicRate(uint32_t bitrate_kbps, uint32_t quality_0_10
     CFRelease(limArr);
     CFRelease(bytesRef);
     CFRelease(secRef);
-
-    float q = std::max(0.25f, std::min(0.98f, static_cast<float>(quality_0_100) / 100.0f));
-    CFNumberRef qRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &q);
-    VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_Quality, qRef);
-    CFRelease(qRef);
 }
 
-bool MacH264Encoder::EncodeBgra(
-    const uint8_t* bgra, uint32_t src_w, uint32_t src_h, uint32_t src_stride,
+bool MacH264Encoder::EncodePixelBuffer(
+    void* pixel_buffer,
     bool force_keyframe,
     std::vector<uint8_t>& out_annexb,
     bool& out_is_keyframe)
 {
-    if (!impl_ || !impl_->session || !bgra) return false;
-
-    CVPixelBufferRef pb = nullptr;
-    if (impl_->pixel_pool) {
-        if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, impl_->pixel_pool, &pb) != kCVReturnSuccess || !pb) {
-            return false;
-        }
-    } else if (CVPixelBufferCreate(kCFAllocatorDefault, width_, height_, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, nullptr, &pb) != kCVReturnSuccess || !pb) {
-        return false;
-    }
+    if (!impl_ || !impl_->session || !pixel_buffer) return false;
+    auto pb = static_cast<CVPixelBufferRef>(pixel_buffer);
 
     // Tag 420f Full-Range BT.709 / sRGB explicitly so HEVC/H.264 VUI writes video_full_range_flag=1
     CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-
-    CVPixelBufferLockBaseAddress(pb, 0);
-    uint8_t* y_dst = reinterpret_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
-    uint32_t y_stride = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(pb, 0));
-    uint8_t* uv_dst = reinterpret_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
-    uint32_t uv_stride = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(pb, 1));
-    BgraToNv12FullRangeBT709(bgra, src_w, src_h, src_stride, y_dst, y_stride, uv_dst, uv_stride, width_, height_);
-    CVPixelBufferUnlockBaseAddress(pb, 0);
 
     CFDictionaryRef props = nullptr;
     if (force_keyframe) {
@@ -423,7 +279,6 @@ bool MacH264Encoder::EncodeBgra(
     CMTime dur = CMTimeMake(1, static_cast<int32_t>(fps_));
     OSStatus st = VTCompressionSessionEncodeFrame(impl_->session, pb, pts, dur, props, nullptr, nullptr);
     if (props) CFRelease(props);
-    CVPixelBufferRelease(pb);
     if (st != noErr) return false;
 
     VTCompressionSessionCompleteFrames(impl_->session, pts);

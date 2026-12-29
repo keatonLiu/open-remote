@@ -210,6 +210,11 @@ void RemoteViewer::TryFecRecovery(FrameAssembly& fa) {
 }
 
 void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
+    if (transport_) {
+        VideoAckPayload ack{};
+        ack.frame_id = fa.frame_id;
+        transport_->SendAppPacket(PKT_VIDEO_ACK, FLAG_NONE, &ack, sizeof(ack), pkt_seq_.fetch_add(1));
+    }
     if (!got_first_keyframe_ && !fa.is_keyframe) {
         int64_t now = NowMs();
         if (now - last_idr_req_ms_ > 500) {

@@ -204,4 +204,19 @@ if(WIN32 OR APPLE)
         target_compile_definitions(host_services_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(host_services_test PRIVATE ws2_32 iphlpapi shell32 advapi32)
     endif()
+
+    # Adaptive bitrate against simulated links
+    add_executable(rate_controller_test tests/rate_controller_test.cpp)
+    target_include_directories(rate_controller_test PRIVATE engine)
+    if(WIN32)
+        target_compile_definitions(rate_controller_test PRIVATE NOMINMAX)
+    endif()
+
+    if(APPLE)
+        # Real hardware encoder: small frames while moving, sharp once still
+        add_executable(mac_encoder_test tests/mac_encoder_test.mm engine/mac_h264_codec.mm)
+        target_include_directories(mac_encoder_test PRIVATE common engine)
+        target_link_libraries(mac_encoder_test PRIVATE "-framework Foundation" "-framework CoreFoundation"
+            "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox")
+    endif()
 endif()

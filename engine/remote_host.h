@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "host_services.h"
+#include "link_rate_controller.h"
 #include "platform_engine.h"
 #include "privacy_screen.h"
 #include "protocol.h"
@@ -74,6 +75,7 @@ private:
     void StreamLoop();
     void OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len);
     bool ReinitEncoderForCurrentDisplay();
+    bool EncodeCaptured(const CapturedFrame& cap, bool force_keyframe, std::vector<uint8_t>& out, bool& is_keyframe);
     void SendDisplayList();
     void SendPrivacyState();
     void SendStreamMeta();
@@ -133,6 +135,7 @@ private:
     std::atomic<uint32_t> max_height_{1080};
     std::atomic<uint8_t>  target_codec_{CODEC_H264};
     std::atomic<bool> fec_enabled_{true};
+    LinkRateController rate_ctl_;
     std::atomic<int64_t> last_idr_req_ms_{0};
 
     std::mutex rect_mtx_;

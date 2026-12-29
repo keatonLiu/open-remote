@@ -38,7 +38,7 @@ struct StreamFrameBox {
     uint64_t started_us = 0;
     std::atomic<bool> alive{true};
     std::atomic<bool> stream_failed{false};
-    std::vector<uint8_t> bgra;
+    std::shared_ptr<void> pixels; // newest CVPixelBufferRef
 };
 
 void ComputeCappedCaptureSize(uint32_t raw_w, uint32_t raw_h, uint32_t max_w, uint32_t max_h,
@@ -103,13 +103,16 @@ SCStreamConfiguration* MakeStreamConfig(uint32_t cap_w, uint32_t cap_h, int fps)
     SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
     cfg.width = cap_w;
     cfg.height = cap_h;
-    cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+    // The encoder's own format: the GPU converts, and frames reach the encoder without touching the CPU
+    cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
     cfg.minimumFrameInterval = CMTimeMake(1, fps > 0 ? fps : 60);
     cfg.showsCursor = NO;
     // Map Display P3 desktop cleanly into sRGB for accurate, vivid BT.709 encoding on all receivers
     cfg.colorSpaceName = kCGColorSpaceSRGB;
-    // IMPORTANT: queueDepth >= 4 prevents macOS ScreenCaptureKit IOSurface starvation/stalls!
-    cfg.queueDepth = 5;
+    // We hold up to three buffers (newest, being encoded, last static picture); leave ScreenCaptureKit enough
+    // free ones or it stalls. 8 is the maximum.
+    cfg.queueDepth = 8;
     return cfg;
 }
 
@@ -157,15 +160,13 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!imgBuf) return;
 
-    CVPixelBufferLockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
     uint32_t w = static_cast<uint32_t>(CVPixelBufferGetWidth(imgBuf));
     uint32_t h = static_cast<uint32_t>(CVPixelBufferGetHeight(imgBuf));
-    size_t stride = CVPixelBufferGetBytesPerRow(imgBuf);
-    const uint8_t* src = reinterpret_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(imgBuf));
 
-    if (src && w > 0 && h > 0) {
-        size_t row_bytes = static_cast<size_t>(w) * 4;
+    if (w > 0 && h > 0) {
         uint64_t now = NowUs();
+        std::shared_ptr<void> pixels(CVPixelBufferRetain(imgBuf),
+                                     [](void* p) { CVPixelBufferRelease(static_cast<CVPixelBufferRef>(p)); });
         std::lock_guard<std::mutex> lk(box->mtx);
         if (box->alive.load()) {
             if (!self.loggedFirstFrame) {
@@ -176,10 +177,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             box->width = w;
             box->height = h;
             box->ts_us = now;
-            box->bgra.resize(row_bytes * h);
-            for (uint32_t y = 0; y < h; ++y) {
-                std::memcpy(box->bgra.data() + y * row_bytes, src + y * stride, row_bytes);
-            }
+            box->pixels = std::move(pixels);
             box->seq++;
             box->cb_count++;
             if (now - box->last_stat_us >= 3000000ULL) {
@@ -193,7 +191,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             box->cv.notify_all();
         }
     }
-    CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
 }
 
 @end
@@ -764,7 +761,7 @@ bool MacScreenCapturer::Capture(CapturedFrame& out_frame, int timeout_ms, bool f
         lk, std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 16),
         [&]() { return !box->alive.load() || box->seq > box->consumed_seq; });
 
-    if (!box->alive.load() || box->bgra.empty()) {
+    if (!box->alive.load() || !box->pixels) {
         out_frame.changed = false;
         return false;
     }
@@ -781,10 +778,9 @@ bool MacScreenCapturer::Capture(CapturedFrame& out_frame, int timeout_ms, bool f
     height_ = box->height;
     out_frame.width = box->width;
     out_frame.height = box->height;
-    out_frame.stride = box->width * 4;
     out_frame.capture_ts_us = box->ts_us;
     out_frame.changed = actually_changed;
-    out_frame.bgra = box->bgra;
+    out_frame.native = box->pixels;
     return true;
 }
 

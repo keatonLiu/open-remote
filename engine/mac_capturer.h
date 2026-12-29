@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "privacy_screen.h"
@@ -10,10 +11,12 @@ namespace openremote {
 struct CapturedFrame {
     uint32_t width = 0;
     uint32_t height = 0;
-    uint32_t stride = 0; // bytes per row (BGRA32)
     uint64_t capture_ts_us = 0;
     bool changed = false;
-    std::vector<uint8_t> bgra;
+    std::shared_ptr<void> native; // retained CVPixelBufferRef (NV12), straight from ScreenCaptureKit without a copy
+
+    bool Empty() const { return !native; }
+    void Clear() { native.reset(); }
 };
 
 // macOS native multi-display capturer using ScreenCaptureKit (SCStream):

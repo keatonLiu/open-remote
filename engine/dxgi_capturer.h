@@ -17,6 +17,9 @@ struct CapturedFrame {
     uint64_t capture_ts_us = 0;
     bool changed = false;
     std::vector<uint8_t> bgra;
+
+    bool Empty() const { return bgra.empty(); }
+    void Clear() { bgra.clear(); }
 };
 
 // Low-latency Windows multi-display screen capturer:

@@ -139,7 +139,8 @@ private:
 
     RemoteViewer* viewer_ = nullptr;
     mutable QMutex frame_mtx_;
-    QImage frame_;
+    QImage frame_;          // picture on screen
+    QImage back_[2];        // spare buffers, so a new picture never has to copy one that is being painted
     QString status_text_{QStringLiteral("正在进行 P2P 打洞并等待远端首帧画面...")};
     QString notice_;
     std::atomic<bool> paint_pending_{false};

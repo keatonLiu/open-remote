@@ -42,6 +42,7 @@ enum PacketType : uint8_t {
     PKT_SVC_DATA        = 31, // Reliable multiplexed service frame (File Transfer / Terminal / Tunnel / Quick Launch)
     PKT_SVC_ACK         = 32, // Cumulative + SACK ack for PKT_SVC_DATA
     PKT_HOST_STATUS     = 33, // Host -> Viewer: why there is no picture yet (older viewers ignore it)
+    PKT_VIDEO_ACK       = 34, // Viewer -> Host: frame fully received, drives the adaptive bitrate
 };
 
 enum HostCaptureState : uint8_t {
@@ -287,6 +288,10 @@ struct StreamMetaPayload {
     uint8_t reserved;
     char    host_os[40];
     char    host_version[20];
+};
+
+struct VideoAckPayload {
+    uint32_t frame_id;
 };
 
 struct HostStatusPayload {
