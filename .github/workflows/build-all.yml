@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Qt 6.8.3 MSVC qtbase via aqt
         shell: pwsh
@@ -33,7 +35,7 @@ jobs:
           $qtDir = "C:\Qt\6.8.3\msvc2022_64"
 
           $shortSha = "${{ github.sha }}".Substring(0, 7)
-          $buildNum = "${{ github.run_number }}"
+          $buildNum = (git rev-list --count HEAD).Trim()
 
           $bat = @"
           @echo off
@@ -69,6 +71,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Prepare Qt 6 & macOS Toolchain
         run: |
@@ -127,10 +131,10 @@ jobs:
       - name: Build macOS arm64 OpenRemote.app and package DMG
         env:
           OSX_ARCHS: "arm64"
-          OPENREMOTE_BUILD_NUMBER: ${{ github.run_number }}
           OPENREMOTE_GIT_COMMIT: ${{ github.sha }}
         run: |
           export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          export OPENREMOTE_BUILD_NUMBER="$(git rev-list --count HEAD)"
           export OPENREMOTE_GIT_COMMIT="${OPENREMOTE_GIT_COMMIT:0:7}"
           rm -rf build_macos dist_macos
           chmod +x build_macos.sh
@@ -152,6 +156,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -161,9 +167,9 @@ jobs:
       - name: Generate version.json & publish rolling latest release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BUILD_NUM: ${{ github.run_number }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
+          BUILD_NUM="$(git rev-list --count HEAD)"
           mkdir -p release_out
           cp release_assets/OpenRemote-Windows-x86_64/OpenRemote-Windows-x86_64.zip release_out/
           cp release_assets/OpenRemote-macOS-arm64/OpenRemote-macOS-arm64.dmg release_out/

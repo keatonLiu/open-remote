@@ -1265,10 +1265,13 @@ void MainWindow::CheckForUpdates(bool silent) {
 #endif
 
         bool has_update = false;
-        if (kOpenRemoteBuildNumber > 0) {
+        const QString local_commit = QString::fromLatin1(kOpenRemoteGitCommit);
+        if (!remote_commit.isEmpty() && remote_commit == local_commit) {
+            has_update = false;
+        } else if (kOpenRemoteBuildNumber > 0) {
             has_update = (remote_build > kOpenRemoteBuildNumber);
         } else {
-            has_update = (remote_build > 0 && remote_commit != QString::fromLatin1(kOpenRemoteGitCommit));
+            has_update = (remote_build > 0 && remote_commit != local_commit);
         }
 
         if (!has_update) {
@@ -2210,61 +2213,77 @@ void MainWindow::BuildUi() {
     fav_lay->addWidget(fav_card, 1);
     pages_->addWidget(fav_page);
 
-    // ========== Page 3: Settings ==========
-    auto* set_page = new QWidget(pages_);
+    // ========== Page 3: Settings (Scrollable so inputs & buttons never squish vertically) ==========
+    auto* set_scroll = new QScrollArea(pages_);
+    set_scroll->setWidgetResizable(true);
+    set_scroll->setFrameShape(QFrame::NoFrame);
+    set_scroll->setStyleSheet("QScrollArea { background:#FFFFFF; border:none; }");
+
+    auto* set_page = new QWidget(set_scroll);
     set_page->setProperty("page", true);
     auto* set_lay = new QVBoxLayout(set_page);
-    set_lay->setContentsMargins(34, 24, 34, 22);
+    set_lay->setContentsMargins(34, 24, 34, 26);
     set_lay->setSpacing(16);
 
     auto* set_card = new QFrame(set_page);
     set_card->setProperty("class", "Card");
     auto* sc_lay = new QVBoxLayout(set_card);
-    sc_lay->setContentsMargins(22, 20, 22, 20);
-    sc_lay->setSpacing(14);
+    sc_lay->setContentsMargins(24, 22, 24, 22);
+    sc_lay->setSpacing(16);
 
     auto* st_title = new QLabel(QStringLiteral("服务器与网络设置"), set_card);
     st_title->setProperty("class", "CardTitle");
     sc_lay->addWidget(st_title);
 
     auto* form = new QFormLayout();
-    form->setSpacing(12);
+    form->setHorizontalSpacing(14);
+    form->setVerticalSpacing(12);
+    form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 
     server_host_edit_ = new QLineEdit(set_card);
+    server_host_edit_->setMinimumHeight(34);
     form->addRow(QStringLiteral("服务器 IP / 域名:"), server_host_edit_);
 
     signal_port_spin_ = new QSpinBox(set_card);
     signal_port_spin_->setRange(1, 65535);
     signal_port_spin_->setValue(kDefaultSignalPort);
+    signal_port_spin_->setMinimumHeight(34);
     form->addRow(QStringLiteral("信令 TCP 端口:"), signal_port_spin_);
 
     stun1_port_spin_ = new QSpinBox(set_card);
     stun1_port_spin_->setRange(1, 65535);
     stun1_port_spin_->setValue(kDefaultStunPort1);
+    stun1_port_spin_->setMinimumHeight(34);
     form->addRow(QStringLiteral("STUN UDP 主端口:"), stun1_port_spin_);
 
     stun2_port_spin_ = new QSpinBox(set_card);
     stun2_port_spin_->setRange(1, 65535);
     stun2_port_spin_->setValue(kDefaultStunPort2);
+    stun2_port_spin_->setMinimumHeight(34);
     form->addRow(QStringLiteral("STUN UDP 副端口 (对称NAT检测):"), stun2_port_spin_);
 
     relay_port_spin_ = new QSpinBox(set_card);
     relay_port_spin_->setRange(1, 65535);
     relay_port_spin_->setValue(kDefaultRelayPort);
+    relay_port_spin_->setMinimumHeight(34);
     form->addRow(QStringLiteral("Relay 中继 UDP 端口:"), relay_port_spin_);
 
     max_res_combo_ = new QComboBox(set_card);
     max_res_combo_->addItem(QStringLiteral("原始 / 4K Retina (推荐蓝光)"), 0);
     max_res_combo_->addItem(QStringLiteral("2560 x 1440 (2K)"), 1440);
     max_res_combo_->addItem(QStringLiteral("1920 x 1080 (1080P)"), 1080);
+    max_res_combo_->setMinimumHeight(34);
     form->addRow(QStringLiteral("被控端最大编码分辨率:"), max_res_combo_);
 
     fec_chk_ = new QCheckBox(QStringLiteral("启用视频块级 FEC 前向纠错"), set_card);
     fec_chk_->setChecked(true);
+    fec_chk_->setMinimumHeight(24);
     form->addRow(QStringLiteral("弱网抗丢包:"), fec_chk_);
 
     prevent_sleep_chk_ = new QCheckBox(QStringLiteral("阻止系统自动休眠（息屏时保持在线可被控，推荐）"), set_card);
     prevent_sleep_chk_->setChecked(true);
+    prevent_sleep_chk_->setMinimumHeight(24);
     prevent_sleep_chk_->setToolTip(QStringLiteral("允许显示器正常息屏节能，但阻止系统断网休眠与 macOS App Nap，来电时自动唤醒屏幕"));
     connect(prevent_sleep_chk_, &QCheckBox::toggled, this, [this](bool) {
         UpdatePowerAssertion();
@@ -2274,11 +2293,13 @@ void MainWindow::BuildUi() {
 
     close_to_tray_chk_ = new QCheckBox(QStringLiteral("点击关闭按钮 (✕) 时隐藏到系统托盘继续后台运行"), set_card);
     close_to_tray_chk_->setChecked(true);
+    close_to_tray_chk_->setMinimumHeight(24);
     connect(close_to_tray_chk_, &QCheckBox::toggled, this, [this](bool) { SaveSettings(); });
     form->addRow(QStringLiteral("后台常驻:"), close_to_tray_chk_);
 
     auto_start_chk_ = new QCheckBox(QStringLiteral("开机自动启动并后台静默常驻（推荐）"), set_card);
     auto_start_chk_->setChecked(true);
+    auto_start_chk_->setMinimumHeight(24);
     connect(auto_start_chk_, &QCheckBox::toggled, this, [this](bool on) {
         ApplyAutoStart(on);
         UpdateTrayStatus();
@@ -2288,29 +2309,38 @@ void MainWindow::BuildUi() {
 
     auto_update_chk_ = new QCheckBox(QStringLiteral("启动时自动检查新版本"), set_card);
     auto_update_chk_->setChecked(true);
+    auto_update_chk_->setMinimumHeight(24);
     connect(auto_update_chk_, &QCheckBox::toggled, this, [this](bool) { SaveSettings(); });
     form->addRow(QStringLiteral("自动检查更新:"), auto_update_chk_);
 
-    auto* ver_row = new QHBoxLayout();
-    ver_row->setSpacing(10);
+    auto* ver_wrap = new QWidget(set_card);
+    ver_wrap->setStyleSheet("background:transparent;");
+    ver_wrap->setMinimumHeight(34);
+    auto* ver_row = new QHBoxLayout(ver_wrap);
+    ver_row->setContentsMargins(0, 0, 0, 0);
+    ver_row->setSpacing(12);
     version_lbl_ = new QLabel(
         QStringLiteral("OpenRemote v%1 (%2)")
             .arg(QString::fromLatin1(kOpenRemoteVersion), QString::fromLatin1(kOpenRemoteGitCommit)),
-        set_card);
-    version_lbl_->setStyleSheet("color:#4E5969; font-weight:600; background:transparent;");
+        ver_wrap);
+    version_lbl_->setStyleSheet("color:#4E5969; font-size:13px; font-weight:600; background:transparent;");
     ver_row->addWidget(version_lbl_);
-    check_update_btn_ = new QPushButton(QStringLiteral("检查更新"), set_card);
+    check_update_btn_ = new QPushButton(QStringLiteral("检查更新"), ver_wrap);
     check_update_btn_->setProperty("class", "SecondaryBtn");
+    check_update_btn_->setMinimumHeight(32);
+    check_update_btn_->setMinimumWidth(92);
     connect(check_update_btn_, &QPushButton::clicked, this, [this]() { CheckForUpdates(false); });
     ver_row->addWidget(check_update_btn_);
     ver_row->addStretch(1);
-    form->addRow(QStringLiteral("当前版本:"), ver_row);
+    form->addRow(QStringLiteral("当前版本:"), ver_wrap);
 
     sc_lay->addLayout(form);
 
     auto* apply_row = new QHBoxLayout();
+    apply_row->setSpacing(10);
     auto* apply_btn = new QPushButton(QStringLiteral("保存并重新探测 NAT / 重连"), set_card);
     apply_btn->setProperty("class", "PrimaryBtn");
+    apply_btn->setMinimumHeight(34);
     connect(apply_btn, &QPushButton::clicked, this, [this]() {
         SaveSettings();
         onProbeAndRegister();
@@ -2319,12 +2349,14 @@ void MainWindow::BuildUi() {
 
     auto* open_log_btn = new QPushButton(QStringLiteral("查看链路日志"), set_card);
     open_log_btn->setProperty("class", "SecondaryBtn");
+    open_log_btn->setMinimumHeight(34);
     connect(open_log_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(4); });
     apply_row->addWidget(open_log_btn);
 
 #ifdef _WIN32
     auto* fw_btn = new QPushButton(QStringLiteral("放行防火墙 (启用 P2P)"), set_card);
     fw_btn->setProperty("class", "SecondaryBtn");
+    fw_btn->setMinimumHeight(34);
     fw_btn->setToolTip(QStringLiteral("为 OpenRemote 添加 Windows 防火墙入站放行规则，避免对称 NAT 回退到中继"));
     connect(fw_btn, &QPushButton::clicked, this, [this]() {
         QString exePath = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
@@ -2355,7 +2387,8 @@ void MainWindow::BuildUi() {
 
     set_lay->addWidget(set_card);
     set_lay->addStretch(1);
-    pages_->addWidget(set_page);
+    set_scroll->setWidget(set_page);
+    pages_->addWidget(set_scroll);
 
     // ========== Page 4: Logs ==========
     auto* log_page = new QWidget(pages_);

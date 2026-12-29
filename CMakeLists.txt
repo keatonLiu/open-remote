@@ -14,8 +14,35 @@ if(MSVC)
     add_compile_options(/utf-8)
 endif()
 
-set(OPENREMOTE_BUILD_NUMBER "0" CACHE STRING "Monotonic CI build number for in-app update checks")
+set(OPENREMOTE_BUILD_NUMBER "0" CACHE STRING "Monotonic build number for in-app update checks")
 set(OPENREMOTE_GIT_COMMIT "local" CACHE STRING "Short git commit hash")
+
+if(OPENREMOTE_BUILD_NUMBER STREQUAL "0" OR OPENREMOTE_BUILD_NUMBER STREQUAL "")
+    execute_process(
+        COMMAND git rev-list --count HEAD
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        OUTPUT_VARIABLE _GIT_BUILD_NUM
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    if(_GIT_BUILD_NUM MATCHES "^[0-9]+$")
+        set(OPENREMOTE_BUILD_NUMBER "${_GIT_BUILD_NUM}")
+    endif()
+endif()
+
+if(OPENREMOTE_GIT_COMMIT STREQUAL "local" OR OPENREMOTE_GIT_COMMIT STREQUAL "")
+    execute_process(
+        COMMAND git rev-parse --short=7 HEAD
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        OUTPUT_VARIABLE _GIT_SHORT_SHA
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    if(_GIT_SHORT_SHA)
+        set(OPENREMOTE_GIT_COMMIT "${_GIT_SHORT_SHA}")
+    endif()
+endif()
+
 add_compile_definitions(
     OPENREMOTE_BUILD_NUMBER=${OPENREMOTE_BUILD_NUMBER}
     OPENREMOTE_GIT_COMMIT="${OPENREMOTE_GIT_COMMIT}"

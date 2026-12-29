@@ -45,13 +45,21 @@ if command -v ninja >/dev/null 2>&1; then
     GEN="Ninja"
 fi
 
+if [ -z "${OPENREMOTE_BUILD_NUMBER:-}" ] || [ "${OPENREMOTE_BUILD_NUMBER:-0}" = "0" ]; then
+    OPENREMOTE_BUILD_NUMBER="$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo 0)"
+fi
+if [ -z "${OPENREMOTE_GIT_COMMIT:-}" ] || [ "${OPENREMOTE_GIT_COMMIT:-local}" = "local" ]; then
+    OPENREMOTE_GIT_COMMIT="$(git -C "$ROOT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo local)"
+fi
+echo "Version: v1.2.${OPENREMOTE_BUILD_NUMBER} (${OPENREMOTE_GIT_COMMIT})"
+
 cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -G "$GEN" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_PREFIX_PATH="$QT_PREFIX" \
     -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
     -DCMAKE_OSX_ARCHITECTURES="$OSX_ARCHS" \
-    -DOPENREMOTE_BUILD_NUMBER="${OPENREMOTE_BUILD_NUMBER:-0}" \
-    -DOPENREMOTE_GIT_COMMIT="${OPENREMOTE_GIT_COMMIT:-local}"
+    -DOPENREMOTE_BUILD_NUMBER="$OPENREMOTE_BUILD_NUMBER" \
+    -DOPENREMOTE_GIT_COMMIT="$OPENREMOTE_GIT_COMMIT"
 
 cmake --build "$BUILD_DIR" --parallel
 
