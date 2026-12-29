@@ -1,6 +1,7 @@
 #include "video_window.h"
 #include "logger.h"
 #include "theme.h"
+#include "version.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -1382,7 +1383,7 @@ void VideoWindow::BuildLatencyPopover() {
         {QStringLiteral("采集方式:"), &pop_capture_val_},
     });
 
-    pop_version_val_->setText(QStringLiteral("1.1.0"));
+    pop_version_val_->setText(QString::fromLatin1(kOpenRemoteVersion));
     pop_os_val_->setText(QSysInfo::prettyProductName());
     pop_ctrl_ip_val_->setText(local_pub_ip_.isEmpty() ? QStringLiteral("127.0.0.1") : local_pub_ip_);
     pop_host_ip_val_->setText(remote_pub_ip_.isEmpty() ? QStringLiteral("--") : remote_pub_ip_);

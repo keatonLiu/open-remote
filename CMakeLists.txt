@@ -11,6 +11,13 @@ set(CMAKE_OBJCXX_STANDARD 17)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
+set(OPENREMOTE_BUILD_NUMBER "0" CACHE STRING "Monotonic CI build number for in-app update checks")
+set(OPENREMOTE_GIT_COMMIT "local" CACHE STRING "Short git commit hash")
+add_compile_definitions(
+    OPENREMOTE_BUILD_NUMBER=${OPENREMOTE_BUILD_NUMBER}
+    OPENREMOTE_GIT_COMMIT="${OPENREMOTE_GIT_COMMIT}"
+)
+
 # Auto-detect bundled Qt 6.5.3 MSVC SDK on Windows
 if(WIN32 AND NOT CMAKE_PREFIX_PATH AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/Qt/6.5.3/msvc2019_64")
     list(APPEND CMAKE_PREFIX_PATH "${CMAKE_SOURCE_DIR}/third_party/Qt/6.5.3/msvc2019_64")

@@ -1,15 +1,20 @@
 #pragma once
 
+#include <QAction>
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QFrame>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
+#include <QMenu>
+#include <QNetworkAccessManager>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QSystemTrayIcon>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QVector>
@@ -37,6 +42,12 @@ public:
     explicit MainWindow(const QString& profile_name = "default", QWidget* parent = nullptr);
     ~MainWindow() override;
 
+    void ShowAndActivate();
+    void PrepareQuit();
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
+
 private slots:
     void onSwitchPage(int index);
     void onSelectSidebarDevice(const QString& dev_id);
@@ -58,6 +69,11 @@ private:
     void LoadSettings();
     void SaveSettings();
     void UpdatePowerAssertion();
+    void SetupSystemTray();
+    void UpdateTrayStatus();
+    void ApplyAutoStart(bool enable);
+    void CheckForUpdates(bool silent);
+    void StartDownloadAndInstallUpdate(const QString& url_str, const QString& remote_version);
     void SaveDevicesStore();
     void UpsertDeviceRecord(const QString& dev_id, const QString& pwd, const QString& alias, bool mark_favorite_if_new);
     void ToggleFavoriteDevice(const QString& dev_id);
@@ -149,7 +165,23 @@ private:
     QComboBox* max_res_combo_ = nullptr;
     QCheckBox* fec_chk_ = nullptr;
     QCheckBox* prevent_sleep_chk_ = nullptr;
+    QCheckBox* close_to_tray_chk_ = nullptr;
+    QCheckBox* auto_start_chk_ = nullptr;
+    QCheckBox* auto_update_chk_ = nullptr;
+    QLabel* version_lbl_ = nullptr;
+    QPushButton* check_update_btn_ = nullptr;
     QLabel* endpoint_detail_lbl_ = nullptr;
+
+    // Background System Tray / macOS Menu Bar Icon & Updater
+    QSystemTrayIcon* tray_icon_ = nullptr;
+    QMenu* tray_menu_ = nullptr;
+    QAction* tray_id_act_ = nullptr;
+    QAction* tray_allow_act_ = nullptr;
+    QAction* tray_autostart_act_ = nullptr;
+    QNetworkAccessManager* net_mgr_ = nullptr;
+    bool checking_update_ = false;
+    bool really_quit_ = false;
+    bool tray_hint_shown_ = false;
 
     // Page 4: Logs
     QPlainTextEdit* log_edit_ = nullptr;

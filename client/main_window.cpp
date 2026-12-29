@@ -1,5 +1,6 @@
 #include "main_window.h"
 #include "theme.h"
+#include "version.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -8,21 +9,20 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <QBuffer>
-#include <QCoreApplication>
-#include <QProcess>
 #endif
 
 #ifdef __APPLE__
 #include "mac_permissions.h"
 #include "mac_wallpaper.h"
 #include <QDialog>
-#include <QProcess>
 #include <functional>
 #endif
 
 #include <QApplication>
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFormLayout>
@@ -38,7 +38,14 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QProcess>
+#include <QProgressDialog>
+#include <QStandardPaths>
+#include <QTextStream>
 #include <QThread>
+#include <QUrl>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
@@ -626,7 +633,10 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     connect(&host_stats_timer_, &QTimer::timeout, this, &MainWindow::onHostStatsTick);
     host_stats_timer_.start();
 
+    net_mgr_ = new QNetworkAccessManager(this);
+    SetupSystemTray();
     UpdatePowerAssertion();
+    ApplyAutoStart(auto_start_chk_ && auto_start_chk_->isChecked());
     power_mgr_.StartWakeObserver([this]() {
         QMetaObject::invokeMethod(this, [this]() {
             onAppendLog(QStringLiteral("[电源] 检测到系统/屏幕唤醒，立即刷新 NAT 映射并重连信令..."));
@@ -635,6 +645,9 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     });
 
     QTimer::singleShot(150, this, &MainWindow::onProbeAndRegister);
+    if (auto_update_chk_ && auto_update_chk_->isChecked()) {
+        QTimer::singleShot(4500, this, [this]() { CheckForUpdates(true); });
+    }
 #ifdef _WIN32
     QTimer::singleShot(350, this, [this]() {
         QString exePath = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
@@ -663,10 +676,7 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
 }
 
 MainWindow::~MainWindow() {
-    SaveSettings();
-    power_mgr_.StopWakeObserver();
-    power_mgr_.SetKeepDisplayAwake(false);
-    power_mgr_.SetPreventSystemSleep(false);
+    PrepareQuit();
     if (video_window_) {
         video_window_->close();
         video_window_ = nullptr;
@@ -675,10 +685,415 @@ MainWindow::~MainWindow() {
     signal_client_.DisconnectFromServer();
 }
 
+void MainWindow::ShowAndActivate() {
+    if (isMinimized()) showNormal();
+    show();
+    raise();
+    activateWindow();
+}
+
+void MainWindow::PrepareQuit() {
+    if (really_quit_) return;
+    really_quit_ = true;
+    SaveSettings();
+    power_mgr_.StopWakeObserver();
+    power_mgr_.SetKeepDisplayAwake(false);
+    power_mgr_.SetPreventSystemSleep(false);
+    if (tray_icon_) {
+        tray_icon_->hide();
+    }
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    if (!really_quit_ && close_to_tray_chk_ && close_to_tray_chk_->isChecked() &&
+        tray_icon_ && QSystemTrayIcon::isSystemTrayAvailable()) {
+        event->ignore();
+        hide();
+        if (!tray_hint_shown_) {
+            tray_hint_shown_ = true;
+            tray_icon_->showMessage(
+                QStringLiteral("OpenRemote 已转入后台常驻运行"),
+                QStringLiteral("本机仍保持在线可接受远程控制；点击托盘图标可重新打开界面，右键可彻底退出。"),
+                QSystemTrayIcon::Information, 3500);
+        }
+        return;
+    }
+    PrepareQuit();
+    QMainWindow::closeEvent(event);
+    QCoreApplication::quit();
+}
+
+void MainWindow::SetupSystemTray() {
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) return;
+    tray_icon_ = new QSystemTrayIcon(CreateAppIcon(), this);
+    tray_menu_ = new QMenu(this);
+
+    auto* show_act = tray_menu_->addAction(QStringLiteral("显示主界面"));
+    connect(show_act, &QAction::triggered, this, &MainWindow::ShowAndActivate);
+
+    tray_id_act_ = tray_menu_->addAction(QStringLiteral("本机控制码: %1 (点击复制)").arg(FormatDeviceId(device_id_)));
+    connect(tray_id_act_, &QAction::triggered, this, [this]() {
+        QApplication::clipboard()->setText(device_id_);
+        if (tray_icon_) {
+            tray_icon_->showMessage(QStringLiteral("已复制本机控制码"),
+                                    QStringLiteral("设备识别码 %1 已复制到剪贴板").arg(FormatDeviceId(device_id_)),
+                                    QSystemTrayIcon::Information, 2000);
+        }
+    });
+
+    tray_menu_->addSeparator();
+
+    tray_allow_act_ = tray_menu_->addAction(QStringLiteral("允许被远控"));
+    tray_allow_act_->setCheckable(true);
+    tray_allow_act_->setChecked(allow_control_chk_ ? allow_control_chk_->isChecked() : true);
+    connect(tray_allow_act_, &QAction::toggled, this, [this](bool on) {
+        if (allow_control_chk_ && allow_control_chk_->isChecked() != on) {
+            allow_control_chk_->setChecked(on);
+        }
+    });
+
+    tray_autostart_act_ = tray_menu_->addAction(QStringLiteral("开机自动启动"));
+    tray_autostart_act_->setCheckable(true);
+    tray_autostart_act_->setChecked(auto_start_chk_ ? auto_start_chk_->isChecked() : true);
+    connect(tray_autostart_act_, &QAction::toggled, this, [this](bool on) {
+        if (auto_start_chk_ && auto_start_chk_->isChecked() != on) {
+            auto_start_chk_->setChecked(on);
+        }
+    });
+
+    auto* update_act = tray_menu_->addAction(QStringLiteral("检查更新..."));
+    connect(update_act, &QAction::triggered, this, [this]() { CheckForUpdates(false); });
+
+    tray_menu_->addSeparator();
+
+    auto* quit_act = tray_menu_->addAction(QStringLiteral("退出 OpenRemote"));
+    connect(quit_act, &QAction::triggered, this, [this]() {
+        PrepareQuit();
+        QCoreApplication::quit();
+    });
+
+    tray_icon_->setContextMenu(tray_menu_);
+    connect(tray_icon_, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
+            ShowAndActivate();
+        }
+    });
+    UpdateTrayStatus();
+    tray_icon_->show();
+}
+
+void MainWindow::UpdateTrayStatus() {
+    if (!tray_icon_) return;
+    QString st = remote_host_.IsRunning()
+        ? QStringLiteral("被控中")
+        : (signal_client_.IsConnected() ? QStringLiteral("在线待机") : QStringLiteral("连接中"));
+    tray_icon_->setToolTip(QStringLiteral("OpenRemote v%1 · %2 (%3)")
+        .arg(QString::fromLatin1(kOpenRemoteVersion), FormatDeviceId(device_id_), st));
+    if (tray_id_act_) {
+        tray_id_act_->setText(QStringLiteral("本机控制码: %1 (点击复制)").arg(FormatDeviceId(device_id_)));
+    }
+    if (tray_allow_act_ && allow_control_chk_) {
+        QSignalBlocker b(tray_allow_act_);
+        tray_allow_act_->setChecked(allow_control_chk_->isChecked());
+    }
+    if (tray_autostart_act_ && auto_start_chk_) {
+        QSignalBlocker b(tray_autostart_act_);
+        tray_autostart_act_->setChecked(auto_start_chk_->isChecked());
+    }
+}
+
+void MainWindow::ApplyAutoStart(bool enable) {
+    // Only manage OS startup entries for the default profile so multi-instance dev profiles never collide
+    if (profile_name_ != "default") return;
+#ifdef _WIN32
+    QSettings runReg(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                     QSettings::NativeFormat);
+    if (enable) {
+        QString exePath = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+        runReg.setValue(QStringLiteral("OpenRemote"), QStringLiteral("\"%1\" --background").arg(exePath));
+    } else {
+        runReg.remove(QStringLiteral("OpenRemote"));
+    }
+#elif defined(__APPLE__)
+    QString dirPath = QDir::homePath() + QStringLiteral("/Library/LaunchAgents");
+    QString plistPath = dirPath + QStringLiteral("/com.openremote.client.plist");
+    if (enable) {
+        QDir().mkpath(dirPath);
+        QString exePath = QCoreApplication::applicationFilePath();
+        QFile f(plistPath);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            QTextStream ts(&f);
+            ts << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+               << "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+               << "<plist version=\"1.0\">\n<dict>\n"
+               << "  <key>Label</key><string>com.openremote.client</string>\n"
+               << "  <key>ProgramArguments</key>\n  <array>\n"
+               << "    <string>" << exePath.toHtmlEscaped() << "</string>\n"
+               << "    <string>--background</string>\n"
+               << "  </array>\n"
+               << "  <key>RunAtLoad</key><true/>\n"
+               << "  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n"
+               << "  <key>LimitLoadToSessionType</key><string>Aqua</string>\n"
+               << "  <key>ProcessType</key><string>Interactive</string>\n"
+               << "</dict>\n</plist>\n";
+            f.close();
+        }
+    } else {
+        QFile::remove(plistPath);
+    }
+#else
+    (void)enable;
+#endif
+}
+
+void MainWindow::CheckForUpdates(bool silent) {
+    if (checking_update_ || !net_mgr_) return;
+    checking_update_ = true;
+    if (check_update_btn_) {
+        check_update_btn_->setEnabled(false);
+        check_update_btn_->setText(QStringLiteral("检查中..."));
+    }
+
+    QNetworkRequest req{QUrl(QString::fromLatin1(kOpenRemoteUpdateManifestUrl))};
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setHeader(QNetworkRequest::UserAgentHeader,
+                  QStringLiteral("OpenRemote/%1").arg(QString::fromLatin1(kOpenRemoteVersion)));
+    req.setTransferTimeout(12000);
+
+    QNetworkReply* reply = net_mgr_->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, silent]() {
+        checking_update_ = false;
+        if (check_update_btn_) {
+            check_update_btn_->setEnabled(true);
+            check_update_btn_->setText(QStringLiteral("检查更新"));
+        }
+
+        const auto err = reply->error();
+        const QString err_str = reply->errorString();
+        const QByteArray body = reply->readAll();
+        reply->deleteLater();
+
+        if (err != QNetworkReply::NoError || body.isEmpty()) {
+            onAppendLog(QStringLiteral("[更新] 检查更新失败: %1").arg(err_str));
+            if (!silent) {
+                QMessageBox::warning(this, QStringLiteral("检查更新失败"),
+                    QStringLiteral("无法连接到更新服务器（GitHub Releases）：\n%1\n\n请检查网络或稍后重试。").arg(err_str));
+            }
+            return;
+        }
+
+        QJsonParseError pe{};
+        QJsonDocument doc = QJsonDocument::fromJson(body, &pe);
+        if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+            if (!silent) {
+                QMessageBox::warning(this, QStringLiteral("检查更新失败"),
+                                     QStringLiteral("版本清单格式无效，请稍后重试。"));
+            }
+            return;
+        }
+
+        QJsonObject o = doc.object();
+        QString remote_ver = o.value("version").toString();
+        int remote_build = o.value("build").toInt(0);
+        QString remote_commit = o.value("commit").toString();
+        QString notes = o.value("notes").toString();
+#ifdef __APPLE__
+        QString dl_url = o.value("macos_url").toString();
+#else
+        QString dl_url = o.value("windows_url").toString();
+#endif
+
+        bool has_update = false;
+        if (kOpenRemoteBuildNumber > 0) {
+            has_update = (remote_build > kOpenRemoteBuildNumber);
+        } else {
+            has_update = (remote_build > 0 && remote_commit != QString::fromLatin1(kOpenRemoteGitCommit));
+        }
+
+        if (!has_update) {
+            onAppendLog(QStringLiteral("[更新] 当前已是最新版本 v%1 (%2)")
+                .arg(QString::fromLatin1(kOpenRemoteVersion), QString::fromLatin1(kOpenRemoteGitCommit)));
+            if (!silent) {
+                QMessageBox::information(this, QStringLiteral("检查更新"),
+                    QStringLiteral("当前已是最新版本！\n\n当前版本：v%1 (%2)\n最新构建：v%3 (%4)")
+                        .arg(QString::fromLatin1(kOpenRemoteVersion),
+                             QString::fromLatin1(kOpenRemoteGitCommit),
+                             remote_ver.isEmpty() ? QString::fromLatin1(kOpenRemoteVersion) : remote_ver,
+                             remote_commit));
+            }
+            return;
+        }
+
+        onAppendLog(QStringLiteral("[更新] 发现新版本 v%1 (%2): %3").arg(remote_ver, remote_commit, notes));
+
+        if (silent && !isVisible() && tray_icon_) {
+            tray_icon_->showMessage(
+                QStringLiteral("发现 OpenRemote 新版本 v%1").arg(remote_ver),
+                notes.isEmpty() ? QStringLiteral("右键托盘菜单点击「检查更新」可一键升级。") : notes,
+                QSystemTrayIcon::Information, 5000);
+            return;
+        }
+
+        QMessageBox box(this);
+        box.setWindowTitle(QStringLiteral("发现新版本 OpenRemote v%1").arg(remote_ver));
+        box.setIcon(QMessageBox::Information);
+        box.setText(QStringLiteral("检测到新版本 <b>v%1</b>（当前 v%2）")
+            .arg(remote_ver, QString::fromLatin1(kOpenRemoteVersion)));
+        box.setInformativeText(QStringLiteral("提交：%1\n更新说明：%2\n\n是否立即下载并自动更新？")
+            .arg(remote_commit, notes.isEmpty() ? QStringLiteral("性能优化与问题修复") : notes));
+        QPushButton* btn_now = box.addButton(QStringLiteral("立即下载并更新"), QMessageBox::AcceptRole);
+        QPushButton* btn_web = box.addButton(QStringLiteral("浏览器打开"), QMessageBox::ActionRole);
+        box.addButton(QStringLiteral("稍后再说"), QMessageBox::RejectRole);
+        box.exec();
+
+        if (box.clickedButton() == btn_now && !dl_url.isEmpty()) {
+            StartDownloadAndInstallUpdate(dl_url, remote_ver);
+        } else if (box.clickedButton() == btn_web) {
+            QDesktopServices::openUrl(QUrl(QString::fromLatin1(kOpenRemoteReleasesPageUrl)));
+        }
+    });
+}
+
+void MainWindow::StartDownloadAndInstallUpdate(const QString& url_str, const QString& remote_version) {
+    if (!net_mgr_ || url_str.isEmpty()) return;
+
+    QString tmp_dir = QStandardPaths::writableLocation(QStandardPaths::TempLocation) + QStringLiteral("/OpenRemoteUpdate");
+    QDir().mkpath(tmp_dir);
+#ifdef __APPLE__
+    QString pkg_path = tmp_dir + QStringLiteral("/OpenRemote-macOS-arm64.dmg");
+#else
+    QString pkg_path = tmp_dir + QStringLiteral("/OpenRemote-Windows-x86_64.zip");
+#endif
+    QFile::remove(pkg_path);
+    auto* out_file = new QFile(pkg_path, this);
+    if (!out_file->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        out_file->deleteLater();
+        QMessageBox::warning(this, QStringLiteral("更新失败"),
+                             QStringLiteral("无法写入临时下载文件：%1").arg(pkg_path));
+        return;
+    }
+
+    auto* dlg = new QProgressDialog(
+        QStringLiteral("正在下载 OpenRemote v%1 ...").arg(remote_version),
+        QStringLiteral("取消"), 0, 100, this);
+    dlg->setWindowTitle(QStringLiteral("应用内更新"));
+    dlg->setWindowModality(Qt::WindowModal);
+    dlg->setMinimumWidth(380);
+    dlg->setAutoClose(false);
+    dlg->setAutoReset(false);
+    dlg->show();
+
+    QNetworkRequest req{QUrl(url_str)};
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setHeader(QNetworkRequest::UserAgentHeader,
+                  QStringLiteral("OpenRemote/%1").arg(QString::fromLatin1(kOpenRemoteVersion)));
+
+    QNetworkReply* reply = net_mgr_->get(req);
+    connect(dlg, &QProgressDialog::canceled, reply, &QNetworkReply::abort);
+
+    connect(reply, &QNetworkReply::readyRead, this, [reply, out_file]() {
+        if (out_file->isOpen()) out_file->write(reply->readAll());
+    });
+
+    connect(reply, &QNetworkReply::downloadProgress, this, [dlg, remote_version](qint64 recvd, qint64 total) {
+        if (total > 0) {
+            int pct = static_cast<int>((recvd * 100) / total);
+            dlg->setValue(std::clamp(pct, 0, 100));
+            dlg->setLabelText(QStringLiteral("正在下载 OpenRemote v%1 ... %2 MB / %3 MB")
+                .arg(remote_version)
+                .arg(recvd / (1024.0 * 1024.0), 0, 'f', 1)
+                .arg(total / (1024.0 * 1024.0), 0, 'f', 1));
+        } else {
+            dlg->setRange(0, 0);
+            dlg->setLabelText(QStringLiteral("正在下载 OpenRemote v%1 ... %2 MB")
+                .arg(remote_version)
+                .arg(recvd / (1024.0 * 1024.0), 0, 'f', 1));
+        }
+    });
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply, out_file, dlg, pkg_path, tmp_dir]() {
+        if (out_file->isOpen()) {
+            out_file->write(reply->readAll());
+            out_file->flush();
+            out_file->close();
+        }
+        const auto err = reply->error();
+        const QString err_str = reply->errorString();
+        reply->deleteLater();
+        out_file->deleteLater();
+        dlg->close();
+        dlg->deleteLater();
+
+        if (err != QNetworkReply::NoError) {
+            QFile::remove(pkg_path);
+            if (err != QNetworkReply::OperationCanceledError) {
+                QMessageBox::warning(this, QStringLiteral("下载失败"),
+                    QStringLiteral("下载更新包失败：%1").arg(err_str));
+            }
+            return;
+        }
+
+        const qint64 pid = QCoreApplication::applicationPid();
+#ifdef _WIN32
+        QString install_dir = QDir::toNativeSeparators(QCoreApplication::applicationDirPath());
+        QString exe_path = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+        QString zip_native = QDir::toNativeSeparators(pkg_path);
+        QString stage_dir = QDir::toNativeSeparators(tmp_dir + QStringLiteral("/stage"));
+        QString ps_path = QDir::toNativeSeparators(tmp_dir + QStringLiteral("/apply_update.ps1"));
+
+        QFile ps(ps_path);
+        if (ps.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            QTextStream ts(&ps);
+            ts << "$ErrorActionPreference = 'SilentlyContinue'\n"
+               << "Wait-Process -Id " << pid << " -Timeout 10\n"
+               << "Start-Sleep -Milliseconds 600\n"
+               << "Remove-Item -Recurse -Force '" << stage_dir << "'\n"
+               << "Expand-Archive -Path '" << zip_native << "' -DestinationPath '" << stage_dir << "' -Force\n"
+               << "Copy-Item -Path '" << stage_dir << "\\*' -Destination '" << install_dir << "' -Recurse -Force\n"
+               << "Start-Process -FilePath '" << exe_path << "' -WorkingDirectory '" << install_dir << "'\n"
+               << "Remove-Item -Recurse -Force '" << stage_dir << "'\n";
+            ps.close();
+        }
+        QProcess::startDetached(QStringLiteral("powershell.exe"),
+            {QStringLiteral("-NoProfile"), QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"),
+             QStringLiteral("-WindowStyle"), QStringLiteral("Hidden"), QStringLiteral("-File"), ps_path});
+        PrepareQuit();
+        QCoreApplication::quit();
+#elif defined(__APPLE__)
+        QString sh_path = tmp_dir + QStringLiteral("/apply_update.sh");
+        QFile sh(sh_path);
+        if (sh.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            QTextStream ts(&sh);
+            ts << "#!/bin/bash\n"
+               << "for i in $(seq 1 40); do kill -0 " << pid << " 2>/dev/null || break; sleep 0.2; done\n"
+               << "MNT=\"$(mktemp -d /tmp/openremote_mnt.XXXXXX)\"\n"
+               << "if hdiutil attach -nobrowse -quiet -mountpoint \"$MNT\" \"" << pkg_path << "\"; then\n"
+               << "  if [ -d \"$MNT/OpenRemote.app\" ] && [ -w \"/Applications\" ]; then\n"
+               << "    rm -rf /Applications/OpenRemote.app\n"
+               << "    cp -R \"$MNT/OpenRemote.app\" /Applications/OpenRemote.app\n"
+               << "    xattr -cr /Applications/OpenRemote.app 2>/dev/null || true\n"
+               << "    hdiutil detach -quiet \"$MNT\" || true\n"
+               << "    open /Applications/OpenRemote.app\n"
+               << "    exit 0\n"
+               << "  fi\n"
+               << "  hdiutil detach -quiet \"$MNT\" || true\n"
+               << "fi\n"
+               << "open \"" << pkg_path << "\"\n";
+            sh.close();
+            sh.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+        QProcess::startDetached(QStringLiteral("/bin/bash"), {sh_path});
+        PrepareQuit();
+        QCoreApplication::quit();
+#endif
+    });
+}
+
 void MainWindow::UpdatePowerAssertion() {
     bool keep_online = allow_control_chk_ && allow_control_chk_->isChecked() &&
                        prevent_sleep_chk_ && prevent_sleep_chk_->isChecked();
     power_mgr_.SetPreventSystemSleep(keep_online);
+    UpdateTrayStatus();
 }
 
 QString MainWindow::GenerateDeviceId() const {
@@ -803,7 +1218,7 @@ void MainWindow::BuildUi() {
     auto* close_btn = new QPushButton(QStringLiteral("✕"), top_bar);
     close_btn->setProperty("class", "WinCloseBtn");
     close_btn->setFixedSize(46, 44);
-    close_btn->setToolTip(QStringLiteral("关闭"));
+    close_btn->setToolTip(QStringLiteral("关闭到后台托盘（右键托盘可退出）"));
     connect(close_btn, &QPushButton::clicked, this, &QWidget::close);
     tb_lay->addWidget(close_btn);
 
@@ -1454,6 +1869,40 @@ void MainWindow::BuildUi() {
     });
     form->addRow(QStringLiteral("电源保活:"), prevent_sleep_chk_);
 
+    close_to_tray_chk_ = new QCheckBox(QStringLiteral("点击关闭按钮 (✕) 时隐藏到系统托盘继续后台运行"), set_card);
+    close_to_tray_chk_->setChecked(true);
+    connect(close_to_tray_chk_, &QCheckBox::toggled, this, [this](bool) { SaveSettings(); });
+    form->addRow(QStringLiteral("后台常驻:"), close_to_tray_chk_);
+
+    auto_start_chk_ = new QCheckBox(QStringLiteral("开机自动启动并后台静默常驻（推荐）"), set_card);
+    auto_start_chk_->setChecked(true);
+    connect(auto_start_chk_, &QCheckBox::toggled, this, [this](bool on) {
+        ApplyAutoStart(on);
+        UpdateTrayStatus();
+        SaveSettings();
+    });
+    form->addRow(QStringLiteral("开机自启:"), auto_start_chk_);
+
+    auto_update_chk_ = new QCheckBox(QStringLiteral("启动时自动检查新版本"), set_card);
+    auto_update_chk_->setChecked(true);
+    connect(auto_update_chk_, &QCheckBox::toggled, this, [this](bool) { SaveSettings(); });
+    form->addRow(QStringLiteral("自动检查更新:"), auto_update_chk_);
+
+    auto* ver_row = new QHBoxLayout();
+    ver_row->setSpacing(10);
+    version_lbl_ = new QLabel(
+        QStringLiteral("OpenRemote v%1 (%2)")
+            .arg(QString::fromLatin1(kOpenRemoteVersion), QString::fromLatin1(kOpenRemoteGitCommit)),
+        set_card);
+    version_lbl_->setStyleSheet("color:#4E5969; font-weight:600; background:transparent;");
+    ver_row->addWidget(version_lbl_);
+    check_update_btn_ = new QPushButton(QStringLiteral("检查更新"), set_card);
+    check_update_btn_->setProperty("class", "SecondaryBtn");
+    connect(check_update_btn_, &QPushButton::clicked, this, [this]() { CheckForUpdates(false); });
+    ver_row->addWidget(check_update_btn_);
+    ver_row->addStretch(1);
+    form->addRow(QStringLiteral("当前版本:"), ver_row);
+
     sc_lay->addLayout(form);
 
     auto* apply_row = new QHBoxLayout();
@@ -1647,6 +2096,9 @@ void MainWindow::LoadSettings() {
     relay_port_spin_->setValue(s.value("relay_port", kDefaultRelayPort).toInt());
     fec_chk_->setChecked(s.value("fec_enabled", true).toBool());
     prevent_sleep_chk_->setChecked(s.value("prevent_sleep", true).toBool());
+    close_to_tray_chk_->setChecked(s.value("close_to_tray", true).toBool());
+    auto_start_chk_->setChecked(s.value("auto_start", true).toBool());
+    auto_update_chk_->setChecked(s.value("auto_update", true).toBool());
     auto_clip_chk_->setChecked(s.value("auto_clipboard", true).toBool());
     default_privacy_chk_->setChecked(s.value("default_privacy", false).toBool());
 
@@ -1693,6 +2145,9 @@ void MainWindow::SaveSettings() {
     s.setValue("relay_port", relay_port_spin_->value());
     s.setValue("fec_enabled", fec_chk_->isChecked());
     s.setValue("prevent_sleep", prevent_sleep_chk_->isChecked());
+    s.setValue("close_to_tray", close_to_tray_chk_->isChecked());
+    s.setValue("auto_start", auto_start_chk_->isChecked());
+    s.setValue("auto_update", auto_update_chk_->isChecked());
     s.setValue("auto_clipboard", auto_clip_chk_->isChecked());
     s.setValue("default_privacy", default_privacy_chk_->isChecked());
     s.setValue("init_bitrate_kbps", init_quality_combo_->currentData().toInt());
@@ -1953,6 +2408,7 @@ void MainWindow::onProbeAndRegister() {
 void MainWindow::onSignalStateChanged(bool /*connected*/) {
     RebuildDeviceViews();
     RefreshSelectedDeviceHero();
+    UpdateTrayStatus();
 }
 
 void MainWindow::onRegistered(bool ok, const QString& obs_ip, quint16 relay_port, const QString& error) {
@@ -1961,6 +2417,7 @@ void MainWindow::onRegistered(bool ok, const QString& obs_ip, quint16 relay_port
     } else {
         onAppendLog(QStringLiteral("[信令] 注册失败: %1").arg(error));
     }
+    UpdateTrayStatus();
 }
 
 void MainWindow::onQuickConnectDevice(const QString& dev_id, const QString& pwd, const QString& alias, bool view_only) {
@@ -2164,6 +2621,7 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
         selected_device_id_ = kSelfDeviceKey;
         RebuildDeviceViews();
         RefreshSelectedDeviceHero();
+        UpdateTrayStatus();
         onAppendLog(QStringLiteral("[被控] 推流引擎已启动（硬件光标同步 + 多屏 + 隐私屏 + 自动剪贴板）"));
     } else {
         power_mgr_.SetKeepDisplayAwake(false);
@@ -2179,6 +2637,7 @@ void MainWindow::onPeerDisconnected(const QString& session_id) {
         active_host_peer_id_.clear();
         RebuildDeviceViews();
         RefreshSelectedDeviceHero();
+        UpdateTrayStatus();
         onAppendLog(QStringLiteral("[被控] 主控端已断开 session=%1").arg(session_id));
     }
     if (video_window_ && video_window_->SessionId() == session_id) {
@@ -2195,6 +2654,7 @@ void MainWindow::onKickHostSession() {
         active_host_peer_id_.clear();
         RebuildDeviceViews();
         RefreshSelectedDeviceHero();
+        UpdateTrayStatus();
         onAppendLog(QStringLiteral("[被控] 已主动断开当前远程控制会话"));
     }
 }

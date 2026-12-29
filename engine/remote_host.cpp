@@ -3,6 +3,7 @@
 #include "fec_xor.h"
 #include "input_injector.h"
 #include "logger.h"
+#include "version.h"
 #ifdef __APPLE__
 #include "mac_cursor.h"
 #endif
@@ -224,7 +225,7 @@ void RemoteHost::SendStreamMeta() {
     meta.capture_type = CAPTURE_GDI;
     std::strncpy(meta.host_os, "Linux 64-bit", sizeof(meta.host_os) - 1);
 #endif
-    std::strncpy(meta.host_version, "1.1.0", sizeof(meta.host_version) - 1);
+    std::strncpy(meta.host_version, kOpenRemoteVersion, sizeof(meta.host_version) - 1);
     transport_->SendAppPacket(PKT_STREAM_META, FLAG_NONE, &meta, sizeof(meta), pkt_seq_.fetch_add(1));
 }
 
