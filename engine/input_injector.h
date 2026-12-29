@@ -13,6 +13,10 @@ public:
 
     // Safely releases any held mouse buttons or modifier keys (on disconnect or display switch).
     static void ReleaseAll();
+
+    // Activates the front-most application window on target_display without clicking anything, so the keyboard
+    // follows a display switch. Does nothing when that display shows no window.
+    static void FocusDisplay(const DisplayRect& target_display);
 };
 
 } // namespace openremote

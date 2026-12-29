@@ -256,7 +256,8 @@ struct DisplayListPayload {
 
 struct SwitchDisplayPayload {
     uint8_t  display_index;
-    uint8_t  reserved[3];
+    uint8_t  take_focus;  // 1 = also move keyboard focus to the front window on that display (0 from older viewers)
+    uint8_t  reserved[2];
     uint32_t display_id; // Exact hardware display ID (0 = fallback to display_index)
 };
 

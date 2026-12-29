@@ -1,9 +1,11 @@
 #include "input_injector.h"
+#include "logger.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dwmapi.h>
 
 #include <algorithm>
 
@@ -25,7 +27,49 @@ void MapNormalizedToPixel(uint16_t nx, uint16_t ny, const DisplayRect& target, i
     }
 }
 
+struct FrontWindowSearch {
+    HMONITOR monitor = nullptr;
+    HWND found = nullptr;
+};
+
+BOOL CALLBACK FindFrontWindowOnMonitor(HWND hwnd, LPARAM lp) {
+    auto* s = reinterpret_cast<FrontWindowSearch*>(lp);
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || !IsWindowEnabled(hwnd)) return TRUE;
+    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId()) return TRUE;
+    DWORD cloaked = 0; // suspended store apps and windows on other virtual desktops
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r) || r.right - r.left < 60 || r.bottom - r.top < 40) return TRUE;
+    if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != s->monitor) return TRUE;
+    s->found = hwnd;
+    return FALSE;
+}
+
 } // namespace
+
+void InputInjector::FocusDisplay(const DisplayRect& target) {
+    if (target.width == 0 || target.height == 0) return;
+    RECT r{target.left, target.top, target.left + static_cast<LONG>(target.width),
+           target.top + static_cast<LONG>(target.height)};
+    FrontWindowSearch s;
+    s.monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+    if (!s.monitor) return;
+    EnumWindows(FindFrontWindowOnMonitor, reinterpret_cast<LPARAM>(&s)); // front-to-back order
+    if (!s.found) {
+        Logf("Input", "FocusDisplay: no window on that display");
+        return;
+    }
+    if (GetForegroundWindow() == s.found) return;
+    // Windows only lets the process behind the latest input change the foreground window: send an empty event
+    INPUT nudge{};
+    nudge.type = INPUT_MOUSE;
+    SendInput(1, &nudge, sizeof(INPUT));
+    BOOL ok = SetForegroundWindow(s.found);
+    Logf("Input", "FocusDisplay: activate window ok=%d", ok ? 1 : 0);
+}
 
 void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& target_display) {
     INPUT inp{};

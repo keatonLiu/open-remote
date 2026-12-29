@@ -104,6 +104,7 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
     force_idr_.store(true);
     pending_display_switch_.store(-1);
     pending_display_switch_id_.store(0);
+    pending_display_focus_.store(false);
     pending_privacy_cmd_.store(cfg.initial_privacy_screen ? 1 : -1);
     pending_virtual_disp_cmd_.store(-1);
     pending_qos_update_.store(false);
@@ -373,6 +374,7 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
             Logf("Host", "RX PKT_SWITCH_DISPLAY idx=%u id=%u seq=%u (current_idx=%d current_id=%u)",
                  sp.display_index, sp.display_id, hdr.seq,
                  capturer_.ActiveOutputIndex(), capturer_.ActiveDisplayId());
+            pending_display_focus_.store(sp.take_focus != 0);
             pending_display_switch_id_.store(sp.display_id);
             pending_display_switch_.store(static_cast<int>(sp.display_index));
         }
@@ -794,6 +796,14 @@ void RemoteHost::StreamLoop() {
 
             if (capturer_.SwitchOutputById(sw_id, sw_disp >= 0 ? sw_disp : 0)) {
                 ReinitEncoderForCurrentDisplay();
+                if (pending_display_focus_.exchange(false) && allow_input_.load()) {
+                    DisplayRect rect{};
+                    {
+                        std::lock_guard<std::mutex> lk(rect_mtx_);
+                        rect = active_rect_;
+                    }
+                    InputInjector::FocusDisplay(rect);
+                }
                 SendDisplayList();
                 force_idr_.store(true);
                 // Grab & push the first keyframe of the new display immediately (wait up to 250ms for fresh SCStream frame)

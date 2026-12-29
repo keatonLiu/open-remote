@@ -147,7 +147,7 @@ if(WIN32 OR APPLE)
         target_include_directories(openremote_selftest PRIVATE common engine)
         target_compile_definitions(openremote_selftest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(openremote_selftest PRIVATE
-            ws2_32 iphlpapi shell32 d3d11 dxgi gdi32 user32 mfplat mfuuid wmcodecdspuuid ole32
+            ws2_32 iphlpapi shell32 dwmapi d3d11 dxgi gdi32 user32 mfplat mfuuid wmcodecdspuuid ole32
         )
     elseif(APPLE)
         add_executable(OpenRemote MACOSX_BUNDLE

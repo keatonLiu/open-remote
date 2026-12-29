@@ -611,6 +611,11 @@ void ScreenTabBarWidget::mousePressEvent(QMouseEvent* event) {
         } else if (hit == -2) {
             emit virtualDisplayToggled(!virtual_active_);
         }
+        if (hit != -1) {
+            // An unhandled press would reach the title bar underneath and start dragging the whole window
+            event->accept();
+            return;
+        }
     }
     QWidget::mousePressEvent(event);
 }
@@ -1292,7 +1297,7 @@ void VideoWindow::BuildFloatingTopBar() {
             }
         }
         Logf("UI", "User clicked browser display tab %u (idx=%u id=%u)", idx + 1, idx, did);
-        viewer_.SwitchDisplay(idx, did);
+        viewer_.SwitchDisplay(idx, did, !view_only_);
         if (canvas_) canvas_->setFocus();
     });
     connect(screen_tab_bar_, &ScreenTabBarWidget::virtualDisplayToggled, this, [this](bool want) {
@@ -1869,7 +1874,8 @@ void VideoWindow::RebuildDisplayButtons(const DisplayListPayload& list) {
                     }
                 }
                 Logf("UI", "User clicked CC display button %u (idx=%u id=%u)", idx + 1, idx, did);
-                viewer_.SwitchDisplay(idx, did);
+                viewer_.SwitchDisplay(idx, did, !view_only_);
+                if (canvas_) canvas_->setFocus();
             });
             display_btn_layout_->addWidget(btn);
         }

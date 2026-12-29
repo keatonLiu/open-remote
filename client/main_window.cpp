@@ -1702,23 +1702,6 @@ void MainWindow::BuildUi() {
     connect(min_btn, &QPushButton::clicked, this, &QWidget::showMinimized);
     tb_lay->addWidget(min_btn);
 
-    auto* max_btn = new QPushButton(top_bar);
-    max_btn->setProperty("class", "WinCtrlBtn");
-    max_btn->setFixedSize(44, 48);
-    max_btn->setIcon(MakeChromeVectorIcon(ChromeIconKind::WinMax, QColor(78, 89, 105), 14));
-    max_btn->setIconSize(QSize(14, 14));
-    max_btn->setToolTip(QStringLiteral("最大化 / 还原"));
-    connect(max_btn, &QPushButton::clicked, this, [this, max_btn]() {
-        if (isMaximized()) {
-            showNormal();
-            max_btn->setIcon(MakeChromeVectorIcon(ChromeIconKind::WinMax, QColor(78, 89, 105), 14));
-        } else {
-            showMaximized();
-            max_btn->setIcon(MakeChromeVectorIcon(ChromeIconKind::WinRestore, QColor(78, 89, 105), 14));
-        }
-    });
-    tb_lay->addWidget(max_btn);
-
     auto* close_btn = new SmoothCloseButton("WinCloseBtn", 46, 48, top_bar);
     close_btn->setToolTip(QStringLiteral("关闭到后台托盘（右键托盘可退出）"));
     connect(close_btn, &QPushButton::clicked, this, &QWidget::close);

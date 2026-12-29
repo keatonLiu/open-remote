@@ -6,8 +6,12 @@
 #import <IOKit/hidsystem/IOLLEvent.h>
 
 #include <chrono>
+#include <algorithm>
 #include <cmath>
 #include <mutex>
+
+#include <dispatch/dispatch.h>
+#include <unistd.h>
 
 namespace openremote {
 
@@ -244,7 +248,91 @@ MacInputState& State() {
     return s;
 }
 
+bool AxWindowMatches(AXUIElementRef win, const CGRect& want) {
+    CFTypeRef pos_v = nullptr, size_v = nullptr;
+    CGPoint pos = CGPointZero;
+    CGSize size = CGSizeZero;
+    bool ok = AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &pos_v) == kAXErrorSuccess &&
+              AXUIElementCopyAttributeValue(win, kAXSizeAttribute, &size_v) == kAXErrorSuccess &&
+              AXValueGetValue(static_cast<AXValueRef>(pos_v), static_cast<AXValueType>(kAXValueCGPointType), &pos) &&
+              AXValueGetValue(static_cast<AXValueRef>(size_v), static_cast<AXValueType>(kAXValueCGSizeType), &size);
+    if (pos_v) CFRelease(pos_v);
+    if (size_v) CFRelease(size_v);
+    return ok && std::fabs(pos.x - want.origin.x) < 3 && std::fabs(pos.y - want.origin.y) < 3 &&
+           std::fabs(size.width - want.size.width) < 3 && std::fabs(size.height - want.size.height) < 3;
+}
+
+// Front-most normal window that lies mostly on the given display
+bool FindFrontWindowOn(const CGRect& display, pid_t& out_pid, CGRect& out_bounds) {
+    CFArrayRef list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!list) return false;
+    bool found = false;
+    for (CFIndex i = 0; i < CFArrayGetCount(list) && !found; ++i) { // front-to-back order
+        auto info = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(list, i));
+        int layer = -1, pid = 0;
+        double alpha = 1.0;
+        CGRect b = CGRectZero;
+        auto layer_n = static_cast<CFNumberRef>(CFDictionaryGetValue(info, kCGWindowLayer));
+        auto pid_n = static_cast<CFNumberRef>(CFDictionaryGetValue(info, kCGWindowOwnerPID));
+        auto alpha_n = static_cast<CFNumberRef>(CFDictionaryGetValue(info, kCGWindowAlpha));
+        auto bounds_d = static_cast<CFDictionaryRef>(CFDictionaryGetValue(info, kCGWindowBounds));
+        if (!layer_n || !pid_n || !bounds_d) continue;
+        CFNumberGetValue(layer_n, kCFNumberIntType, &layer);
+        CFNumberGetValue(pid_n, kCFNumberIntType, &pid);
+        if (alpha_n) CFNumberGetValue(alpha_n, kCFNumberDoubleType, &alpha);
+        if (layer != 0 || pid == getpid() || alpha < 0.05) continue;
+        if (!CGRectMakeWithDictionaryRepresentation(bounds_d, &b)) continue;
+        if (b.size.width < 60 || b.size.height < 40) continue;
+        CGRect on = CGRectIntersection(b, display);
+        if (CGRectIsNull(on) || on.size.width * on.size.height < 0.5 * b.size.width * b.size.height) continue;
+        out_pid = static_cast<pid_t>(pid);
+        out_bounds = b;
+        found = true;
+    }
+    CFRelease(list);
+    return found;
+}
+
+void FocusFrontWindowOn(const CGRect& display) {
+    pid_t pid = 0;
+    CGRect bounds = CGRectZero;
+    if (!FindFrontWindowOn(display, pid, bounds)) {
+        Logf("MacInput", "FocusDisplay: no window on that display");
+        return;
+    }
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) return;
+    AXUIElementSetMessagingTimeout(app, 0.5f); // a hung app must not hold up later switches
+    // Pick the exact window first: the app may have others on the previous display
+    bool raised = false;
+    CFTypeRef wins = nullptr;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &wins) == kAXErrorSuccess && wins) {
+        auto arr = static_cast<CFArrayRef>(wins);
+        for (CFIndex i = 0; i < CFArrayGetCount(arr); ++i) {
+            auto win = static_cast<AXUIElementRef>(CFArrayGetValueAtIndex(arr, i));
+            if (!AxWindowMatches(win, bounds)) continue;
+            AXUIElementSetAttributeValue(win, kAXMainAttribute, kCFBooleanTrue);
+            raised = AXUIElementPerformAction(win, kAXRaiseAction) == kAXErrorSuccess;
+            break;
+        }
+    }
+    if (wins) CFRelease(wins);
+    AXError err = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute, kCFBooleanTrue);
+    Logf("MacInput", "FocusDisplay: pid=%d raised=%d frontmost err=%d", static_cast<int>(pid), raised ? 1 : 0,
+         static_cast<int>(err));
+    CFRelease(app);
+}
+
 } // namespace
+
+void InputInjector::FocusDisplay(const DisplayRect& target) {
+    if (target.width == 0 || target.height == 0) return;
+    CGRect display = CGRectMake(target.left, target.top, target.width, target.height);
+    // Accessibility calls wait on the other app, so keep them off the video thread; serial = last switch wins
+    static dispatch_queue_t queue = dispatch_queue_create("openremote.focus", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(queue, ^{ FocusFrontWindowOn(display); });
+}
 
 void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& target_display) {
     auto& st = State();

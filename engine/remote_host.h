@@ -117,6 +117,7 @@ private:
     bool auto_virtual_tried_ = false;
     std::atomic<int> pending_display_switch_{-1};
     std::atomic<uint32_t> pending_display_switch_id_{0};
+    std::atomic<bool> pending_display_focus_{false};
     std::atomic<int> pending_privacy_cmd_{-1}; // -1=none, 0=off, 1=on
     std::atomic<int> pending_virtual_disp_cmd_{-1}; // -1=none, 0=destroy, 1=create
     std::atomic<uint16_t> pending_virtual_w_{1920};

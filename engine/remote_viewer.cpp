@@ -137,11 +137,12 @@ void RemoteViewer::SendQosConfig(const QosConfigPayload& cfg) {
     transport_->SendAppPacket(PKT_QOS_CONFIG, FLAG_NONE, &cfg, sizeof(cfg), seq);
 }
 
-void RemoteViewer::SwitchDisplay(uint8_t display_index, uint32_t display_id) {
+void RemoteViewer::SwitchDisplay(uint8_t display_index, uint32_t display_id, bool take_focus) {
     if (!running_.load() || !transport_) return;
     SwitchDisplayPayload sp{};
     sp.display_index = display_index;
     sp.display_id = display_id;
+    sp.take_focus = take_focus ? 1 : 0;
     uint32_t seq = pkt_seq_.fetch_add(1);
     Logf("Viewer", "TX PKT_SWITCH_DISPLAY idx=%u id=%u seq=%u", display_index, display_id, seq);
     transport_->SendAppPacket(PKT_SWITCH_DISPLAY, FLAG_NONE, &sp, sizeof(sp), seq);

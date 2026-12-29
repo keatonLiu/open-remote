@@ -68,7 +68,7 @@ public:
     void SendInputEvent(const InputEventPayload& ev, bool critical = false);
     void SendClipboard(const std::string& utf8_text);
     void SendQosConfig(const QosConfigPayload& cfg);
-    void SwitchDisplay(uint8_t display_index, uint32_t display_id = 0);
+    void SwitchDisplay(uint8_t display_index, uint32_t display_id = 0, bool take_focus = false);
     void SetVirtualDisplay(bool enable, uint16_t width = 1920, uint16_t height = 1080);
     void SetPrivacyScreen(bool enable);
     void RequestKeyFrame();
