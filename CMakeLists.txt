@@ -210,6 +210,15 @@ if(WIN32 OR APPLE)
     target_include_directories(rate_controller_test PRIVATE engine)
     if(WIN32)
         target_compile_definitions(rate_controller_test PRIVATE NOMINMAX)
+
+        # Needs a real screen and GPU, so it is not run on CI
+        add_executable(motion_session_test tests/motion_session_test.cpp common/logger.cpp common/udp_transport.cpp
+            engine/dxgi_capturer.cpp engine/host_services.cpp engine/mf_h264_codec.cpp engine/input_injector.cpp
+            engine/privacy_screen_win.cpp engine/remote_host.cpp engine/remote_viewer.cpp)
+        target_include_directories(motion_session_test PRIVATE common engine)
+        target_compile_definitions(motion_session_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(motion_session_test PRIVATE
+            ws2_32 iphlpapi shell32 dwmapi d3d11 dxgi gdi32 user32 mfplat mfuuid wmcodecdspuuid ole32)
     endif()
 
     if(APPLE)

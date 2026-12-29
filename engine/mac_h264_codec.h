@@ -16,7 +16,8 @@ public:
     bool Initialize(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps, uint8_t codec_type = 1);
     void Shutdown();
 
-    // pixel_buffer: CVPixelBufferRef, NV12 full range BT.709 (what MacScreenCapturer delivers)
+    // pixel_buffer: CVPixelBufferRef, NV12 full range BT.709 (what MacScreenCapturer delivers); scaled if it has
+    // another size than the encoder
     bool EncodePixelBuffer(
         void* pixel_buffer,
         bool force_keyframe,
@@ -46,7 +47,7 @@ private:
     uint32_t bitrate_kbps_ = 8000;
     uint8_t codec_type_ = 1;
     bool low_latency_rc_ = false;
-    uint64_t frame_index_ = 0;
+    int64_t last_pts_us_ = 0;
 };
 
 // macOS Apple VideoToolbox Hardware-Accelerated Low-Latency H.264 / H.265 (HEVC) Decoder

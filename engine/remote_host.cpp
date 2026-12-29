@@ -15,6 +15,10 @@
 #include <windows.h>
 #endif
 
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -37,6 +41,7 @@ RemoteHost::~RemoteHost() {
 }
 
 bool RemoteHost::ReinitEncoderForCurrentDisplay() {
+    low_res_ = false;
     uint32_t enc_w = capturer_.Width();
     uint32_t enc_h = capturer_.Height();
     if (enc_w == 0 || enc_h == 0) return false;
@@ -172,6 +177,8 @@ void RemoteHost::Stop() {
     // Not only here, because that thread can be blocked in a tunnel send() that the first call wakes up.
     host_services_.StopAll();
     encoder_.Shutdown();
+    motion_encoder_.Shutdown();
+    low_res_ = false;
     capturer_.Shutdown();
     capture_ready_.store(false);
     std::lock_guard<std::mutex> lk(cache_mtx_);
@@ -481,10 +488,44 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
 bool RemoteHost::EncodeCaptured(const CapturedFrame& cap, bool force_keyframe,
                                 std::vector<uint8_t>& out, bool& is_keyframe) {
 #ifdef __APPLE__
-    return encoder_.EncodePixelBuffer(cap.native.get(), force_keyframe, out, is_keyframe);
+    return ActiveEncoder().EncodePixelBuffer(cap.native.get(), force_keyframe, out, is_keyframe);
 #else
-    return encoder_.EncodeBgra(cap.bgra.data(), cap.width, cap.height, cap.stride, force_keyframe, out, is_keyframe);
+    return ActiveEncoder().EncodeBgra(cap.bgra.data(), cap.width, cap.height, cap.stride, force_keyframe, out, is_keyframe);
 #endif
+}
+
+double RemoteHost::ChangedShare(const CapturedFrame& cap) {
+    constexpr uint32_t kStep = 12;
+#ifdef __APPLE__
+    auto pb = static_cast<CVPixelBufferRef>(cap.native.get());
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return 1.0;
+    const auto* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0)); // luma
+    const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    constexpr size_t kPixel = 1;
+#else
+    const uint8_t* base = cap.bgra.data() + 1; // green
+    const size_t stride = cap.stride;
+    constexpr size_t kPixel = 4;
+#endif
+    const size_t cols = cap.width / kStep;
+    const size_t rows = cap.height / kStep;
+    const bool comparable = change_samples_.size() == cols * rows;
+    if (!comparable) change_samples_.assign(cols * rows, 0);
+    size_t changed = 0;
+    for (size_t r = 0; base && r < rows; ++r) {
+        const size_t shift = (r * 5) % kStep; // no straight columns: thin vertical content is seen too
+        const uint8_t* src = base + r * kStep * stride + shift * kPixel;
+        uint8_t* old = change_samples_.data() + r * cols;
+        for (size_t c = 0; c < cols; ++c) {
+            const uint8_t v = src[c * kStep * kPixel];
+            changed += (v != old[c]);
+            old[c] = v;
+        }
+    }
+#ifdef __APPLE__
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+#endif
+    return (comparable && cols * rows > 0) ? static_cast<double>(changed) / static_cast<double>(cols * rows) : 1.0;
 }
 
 void RemoteHost::SendEncodedFrame(
@@ -523,7 +564,7 @@ void RemoteHost::SendEncodedFrame(
         fh.frame_size = static_cast<uint32_t>(annexb.size());
         fh.capture_ts_us = capture_ts_us;
         fh.encode_ms = encode_ms;
-        fh.codec_id = static_cast<uint16_t>(encoder_.CodecType() | (encoder_.IsFullRange() ? 0x0100u : 0u));
+        fh.codec_id = static_cast<uint16_t>(ActiveEncoder().CodecType() | (ActiveEncoder().IsFullRange() ? 0x0100u : 0u));
 
         std::vector<uint8_t> pkt(sizeof(VideoFragHeader) + clen);
         std::memcpy(pkt.data(), &fh, sizeof(VideoFragHeader));
@@ -566,7 +607,7 @@ void RemoteHost::SendEncodedFrame(
                 fech.frame_size = static_cast<uint32_t>(annexb.size());
                 fech.capture_ts_us = capture_ts_us;
                 fech.encode_ms = encode_ms;
-                fech.codec_id = static_cast<uint16_t>(encoder_.CodecType() | (encoder_.IsFullRange() ? 0x0100u : 0u));
+                fech.codec_id = static_cast<uint16_t>(ActiveEncoder().CodecType() | (ActiveEncoder().IsFullRange() ? 0x0100u : 0u));
 
                 std::vector<uint8_t> fpkt(sizeof(VideoFecHeader) + sizeof(uint16_t) + parity.parity_data.size());
                 std::memcpy(fpkt.data(), &fech, sizeof(VideoFecHeader));
@@ -688,19 +729,43 @@ void RemoteHost::StreamLoop() {
     // Fluid first, sharp second: while the picture changes, every frame is kept within what the link carries, so
     // changed areas may look soft. Once it stands still, the same picture is encoded again and again, each pass
     // sharper, until another pass has nothing left to add.
-    constexpr int kMaxRefinePasses = 14;
+    constexpr int kMaxRefinePasses = 30;
     int refine_passes_left = 0;
     int converged_passes = 0;
     int64_t next_refine_ms = 0;
     uint32_t applied_kbps = 0;
     uint32_t applied_quality = 0;
     bool rate_ctl_ready = false;
+
+    // At a given resolution an encoder can only get so coarse; beyond that it drops frames and motion stutters.
+    // Then half the resolution goes out until the picture settles.
+    int too_heavy = 0;
+    int64_t last_big_change_ms = 0;
+    auto set_low_res = [&](bool on) {
+        too_heavy = 0;
+        if (on == low_res_) return;
+        if (on) {
+            const uint32_t w = (encoder_.Width() / 2) & ~1u;
+            const uint32_t h = (encoder_.Height() / 2) & ~1u;
+            if (encoder_.Width() * encoder_.Height() <= 1280u * 720u) return;
+            if ((motion_encoder_.Width() != w || motion_encoder_.Height() != h ||
+                 motion_encoder_.CodecType() != encoder_.CodecType()) &&
+                !motion_encoder_.Initialize(w, h, target_fps_.load(), rate_ctl_.RateKbps(), encoder_.CodecType())) {
+                return;
+            }
+        }
+        low_res_ = on;
+        applied_kbps = 0;
+        force_idr_.store(true);
+        Logf("Host", "%s: %ux%u at %u kbps", on ? "Heavy motion, reduced resolution" : "Back to full resolution",
+             ActiveEncoder().Width(), ActiveEncoder().Height(), rate_ctl_.RateKbps());
+    };
     auto apply_rate = [&](uint32_t kbps, uint32_t quality) {
         const uint32_t diff = kbps > applied_kbps ? kbps - applied_kbps : applied_kbps - kbps;
         if (quality == applied_quality && diff * 20 < applied_kbps) return; // ignore changes below 5%
         applied_kbps = kbps;
         applied_quality = quality;
-        encoder_.SetDynamicRate(kbps, quality);
+        ActiveEncoder().SetDynamicRate(kbps, quality);
     };
 
     while (running_.load()) {
@@ -780,7 +845,7 @@ void RemoteHost::StreamLoop() {
                 bool is_kf = false;
                 if (EncodeCaptured(cap, true, encoded, is_kf)) {
                     uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
-                    SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
+                    SendEncodedFrame(frame_id++, encoded, is_kf, ActiveEncoder().Width(), ActiveEncoder().Height(), cap.capture_ts_us, enc_ms);
                     last_sent_ms = NowMs();
                     force_idr_.store(false);
                 }
@@ -851,7 +916,7 @@ void RemoteHost::StreamLoop() {
                     bool is_kf = false;
                     if (EncodeCaptured(cap, true, encoded, is_kf)) {
                         uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
-                        SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
+                        SendEncodedFrame(frame_id++, encoded, is_kf, ActiveEncoder().Width(), ActiveEncoder().Height(), cap.capture_ts_us, enc_ms);
                         last_sent_ms = NowMs();
                         force_idr_.store(false);
                         Logf("Host", "Sent immediate new-display keyframe frame_id=%u id=%u %ux%u bytes=%zu enc_ms=%u",
@@ -903,6 +968,12 @@ void RemoteHost::StreamLoop() {
             continue;
         }
 
+        if (low_res_ && loop_start - last_big_change_ms >= 250) {
+            set_low_res(false); // settled: now a full-size keyframe, refined by the passes below
+            refine_passes_left = kMaxRefinePasses;
+            converged_passes = 0;
+        }
+
         bool need_idr = force_idr_.exchange(false);
         bool periodic_refresh = (loop_start - last_sent_ms >= 1500);
         bool got_cap = capturer_.Capture(cap, static_cast<int>(frame_interval_ms), need_idr || periodic_refresh);
@@ -918,20 +989,31 @@ void RemoteHost::StreamLoop() {
                 refine_passes_left = kMaxRefinePasses;
                 converged_passes = 0;
                 next_refine_ms = NowMs() + 40;
+                // A blinking caret or a clock must not keep the whole picture soft
+                if (ChangedShare(cap) > 0.04) last_big_change_ms = NowMs();
             }
             apply_rate(live_kbps, cap.changed ? 64 : 88);
 
             int64_t t0 = NowMs();
             bool is_kf = false;
-            if (EncodeCaptured(cap, need_idr, encoded, is_kf)) {
+            const bool encoded_ok = EncodeCaptured(cap, need_idr, encoded, is_kf);
+            if (encoded_ok) {
                 uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
-                SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
+                SendEncodedFrame(frame_id++, encoded, is_kf, ActiveEncoder().Width(), ActiveEncoder().Height(), cap.capture_ts_us, enc_ms);
                 last_sent_ms = NowMs();
                 stat_frames++;
                 stat_bytes += encoded.size();
                 stat_encode_ms_sum += enc_ms;
             } else if (need_idr) {
                 force_idr_.store(true); // the encoder skipped this frame; the viewer still waits for a keyframe
+            }
+            if (cap.changed && !need_idr && !is_kf) {
+                const size_t budget = static_cast<size_t>(live_kbps) * 125 / std::min<uint32_t>(fps, 30);
+                if (!low_res_) {
+                    if (!encoded_ok || encoded.size() > budget * 3 / 2) too_heavy++;
+                    else if (too_heavy > 0) too_heavy--;
+                    if (too_heavy >= 4) set_low_res(true);
+                }
             }
         } else if (need_idr) {
             force_idr_.store(true);
@@ -943,7 +1025,7 @@ void RemoteHost::StreamLoop() {
             next_refine_ms = t0 + 33;
             if (EncodeCaptured(last_static_cap, false, encoded, is_kf)) {
                 uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
-                SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(),
+                SendEncodedFrame(frame_id++, encoded, is_kf, ActiveEncoder().Width(), ActiveEncoder().Height(),
                                  last_static_cap.capture_ts_us, enc_ms);
                 last_sent_ms = NowMs();
                 stat_frames++;

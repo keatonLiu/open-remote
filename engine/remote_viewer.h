@@ -94,14 +94,19 @@ private:
         bool is_full_range = false;
         bool is_keyframe = false;
         int64_t first_rx_ms = 0;
+        int64_t last_rx_ms = 0;
+        uint16_t seen_end = 0; // one past the highest fragment the host has sent so far
         int64_t last_nack_ms = 0;
         std::vector<std::vector<uint8_t>> frags;
         std::vector<bool> received_mask;
         std::vector<FecParityPacket> fec_packets;
+
+        bool Complete() const { return frag_count > 0 && received_count == frag_count; }
     };
 
     void OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len);
     void TryFecRecovery(FrameAssembly& fa);
+    std::vector<FrameAssembly> TakeReadyFrames(); // rx_mtx_ held
     void DeliverCompleteFrame(const FrameAssembly& fa);
     void WatchdogLoop();
 

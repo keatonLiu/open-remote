@@ -94,6 +94,12 @@ private:
     UdpP2PTransport* transport_ = nullptr;
     PlatformCapturer capturer_;
     PlatformH264Encoder encoder_;
+    PlatformH264Encoder motion_encoder_; // half size, for motion the link cannot carry in full resolution
+    bool low_res_ = false;               // stream thread only
+    std::vector<uint8_t> change_samples_; // stream thread only
+    // Share of the picture (0..1) that differs from the previous call, from a grid of sample points
+    double ChangedShare(const CapturedFrame& cap);
+    PlatformH264Encoder& ActiveEncoder() { return low_res_ ? motion_encoder_ : encoder_; }
     PrivacyScreenController privacy_screen_;
     ReliableChannel svc_channel_;
     HostServices host_services_;

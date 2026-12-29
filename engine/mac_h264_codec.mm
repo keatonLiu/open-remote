@@ -7,6 +7,7 @@
 #import <dispatch/dispatch.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 
@@ -59,6 +60,8 @@ std::vector<NalUnit> SplitAnnexB(const uint8_t* data, size_t len, bool is_hevc) 
 
 struct MacH264Encoder::Impl {
     VTCompressionSessionRef session = nullptr;
+    VTPixelTransferSessionRef scaler = nullptr; // only when the picture and the encoder differ in size
+    CVPixelBufferPoolRef scaled_pool = nullptr;
     bool is_hevc = false;
     std::vector<uint8_t> out_buf;
     bool out_kf = false;
@@ -148,9 +151,17 @@ void MacH264Encoder::Shutdown() {
         CFRelease(impl_->session);
         impl_->session = nullptr;
     }
+    if (impl_ && impl_->scaler) {
+        VTPixelTransferSessionInvalidate(impl_->scaler);
+        CFRelease(impl_->scaler);
+        impl_->scaler = nullptr;
+    }
+    if (impl_ && impl_->scaled_pool) {
+        CVPixelBufferPoolRelease(impl_->scaled_pool);
+        impl_->scaled_pool = nullptr;
+    }
     width_ = 0;
     height_ = 0;
-    frame_index_ = 0;
 }
 
 bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps, uint8_t codec_type) {
@@ -260,6 +271,42 @@ bool MacH264Encoder::EncodePixelBuffer(
 {
     if (!impl_ || !impl_->session || !pixel_buffer) return false;
     auto pb = static_cast<CVPixelBufferRef>(pixel_buffer);
+    CVPixelBufferRef scaled = nullptr;
+    if (CVPixelBufferGetWidth(pb) != width_ || CVPixelBufferGetHeight(pb) != height_) {
+        if (!impl_->scaler) {
+            if (VTPixelTransferSessionCreate(kCFAllocatorDefault, &impl_->scaler) != noErr) return false;
+            VTSessionSetProperty(impl_->scaler, kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_Normal);
+        }
+        if (!impl_->scaled_pool) {
+            int32_t fmt = static_cast<int32_t>(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+            int32_t pw = static_cast<int32_t>(width_);
+            int32_t ph = static_cast<int32_t>(height_);
+            CFNumberRef nums[] = {CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmt),
+                                  CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pw),
+                                  CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &ph)};
+            CFDictionaryRef surface = CFDictionaryCreate(kCFAllocatorDefault, nullptr, nullptr, 0,
+                                                         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            const void* keys[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey,
+                                  kCVPixelBufferIOSurfacePropertiesKey};
+            const void* vals[] = {nums[0], nums[1], nums[2], surface};
+            CFDictionaryRef attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 4,
+                                                       &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            CVPixelBufferPoolCreate(kCFAllocatorDefault, nullptr, attrs, &impl_->scaled_pool);
+            CFRelease(attrs);
+            CFRelease(surface);
+            for (CFNumberRef n : nums) CFRelease(n);
+            if (!impl_->scaled_pool) return false;
+        }
+        if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, impl_->scaled_pool, &scaled) != kCVReturnSuccess ||
+            !scaled) {
+            return false;
+        }
+        if (VTPixelTransferSessionTransferImage(impl_->scaler, pb, scaled) != noErr) {
+            CVPixelBufferRelease(scaled);
+            return false;
+        }
+        pb = scaled;
+    }
 
     // Tag 420f Full-Range BT.709 / sRGB explicitly so HEVC/H.264 VUI writes video_full_range_flag=1
     CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
@@ -275,10 +322,15 @@ bool MacH264Encoder::EncodePixelBuffer(
     }
 
     impl_->got_frame = false;
-    CMTime pts = CMTimeMake(static_cast<int64_t>(frame_index_++), static_cast<int32_t>(fps_));
+    // Real time, not a frame count: the rate control must know how much time each frame has to be sent
+    const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    last_pts_us_ = std::max(last_pts_us_ + 1000, now_us);
+    CMTime pts = CMTimeMake(last_pts_us_, 1000000);
     CMTime dur = CMTimeMake(1, static_cast<int32_t>(fps_));
     OSStatus st = VTCompressionSessionEncodeFrame(impl_->session, pb, pts, dur, props, nullptr, nullptr);
     if (props) CFRelease(props);
+    if (scaled) CVPixelBufferRelease(scaled);
     if (st != noErr) return false;
 
     VTCompressionSessionCompleteFrames(impl_->session, pts);

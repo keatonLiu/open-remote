@@ -209,6 +209,28 @@ void RemoteViewer::TryFecRecovery(FrameAssembly& fa) {
     }
 }
 
+std::vector<RemoteViewer::FrameAssembly> RemoteViewer::TakeReadyFrames() {
+    // A complete keyframe makes everything before it unnecessary
+    uint32_t newest_key = 0;
+    for (const auto& kv : assemblies_) {
+        if (kv.second.is_keyframe && kv.second.Complete()) newest_key = kv.first;
+    }
+    while (!assemblies_.empty() && assemblies_.begin()->first < newest_key) {
+        assemblies_.erase(assemblies_.begin());
+        std::lock_guard<std::mutex> slk(stats_mtx_);
+        dropped_frames_++;
+    }
+    // Otherwise each frame builds on the one before: wait for a missing piece (resent within a round trip, given
+    // up by the watchdog) rather than decode a broken picture
+    std::vector<FrameAssembly> ready;
+    while (!assemblies_.empty() && assemblies_.begin()->second.Complete()) {
+        last_delivered_frame_id_ = std::max(last_delivered_frame_id_, assemblies_.begin()->first);
+        ready.push_back(std::move(assemblies_.begin()->second));
+        assemblies_.erase(assemblies_.begin());
+    }
+    return ready;
+}
+
 void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
     if (transport_) {
         VideoAckPayload ack{};
@@ -403,8 +425,7 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
         std::memcpy(&fh, payload, sizeof(fh));
         if (fh.frag_count == 0 || fh.frag_idx >= fh.frag_count) return;
 
-        bool ready = false;
-        FrameAssembly ready_frame;
+        std::vector<FrameAssembly> ready;
         {
             std::lock_guard<std::mutex> lk(rx_mtx_);
             if (fh.frame_id <= last_delivered_frame_id_) return; // Already rendered/skipped
@@ -425,6 +446,9 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
                 fa.received_mask.assign(fh.frag_count, false);
             }
 
+            if (fh.frag_count != fa.frag_count) return;
+            fa.last_rx_ms = NowMs();
+            fa.seen_end = std::max<uint16_t>(fa.seen_end, fh.frag_idx + 1);
             if (!fa.received_mask[fh.frag_idx]) {
                 const uint8_t* chunk = payload + sizeof(VideoFragHeader);
                 size_t clen = len - sizeof(VideoFragHeader);
@@ -439,27 +463,9 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
                 TryFecRecovery(fa);
             }
 
-            if (fa.received_count == fa.frag_count) {
-                ready = true;
-                ready_frame = std::move(fa);
-                last_delivered_frame_id_ = fh.frame_id;
-                // Zero-Playout-Delay: immediately drop any older incomplete frames
-                for (auto it = assemblies_.begin(); it != assemblies_.end();) {
-                    if (it->first <= fh.frame_id) {
-                        if (it->first < fh.frame_id) {
-                            std::lock_guard<std::mutex> slk(stats_mtx_);
-                            dropped_frames_++;
-                        }
-                        it = assemblies_.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
+            if (fa.Complete()) ready = TakeReadyFrames();
         }
-        if (ready) {
-            DeliverCompleteFrame(ready_frame);
-        }
+        for (const auto& f : ready) DeliverCompleteFrame(f);
         return;
     }
 
@@ -474,8 +480,7 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
         size_t plen = len - sizeof(VideoFecHeader) - sizeof(uint16_t);
         if (plen < fech.max_frag_len) return;
 
-        bool ready = false;
-        FrameAssembly ready_frame;
+        std::vector<FrameAssembly> ready;
         {
             std::lock_guard<std::mutex> lk(rx_mtx_);
             if (fech.frame_id <= last_delivered_frame_id_) return;
@@ -496,6 +501,8 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
                 fa.received_mask.assign(fech.frag_count, false);
             }
 
+            fa.last_rx_ms = NowMs();
+            fa.seen_end = fa.frag_count; // parity follows the last fragment
             FecParityPacket fp;
             fp.group_start_idx = fech.group_start_idx;
             fp.group_count = fech.group_count;
@@ -505,19 +512,9 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
             fa.fec_packets.push_back(std::move(fp));
 
             TryFecRecovery(fa);
-            if (fa.received_count == fa.frag_count) {
-                ready = true;
-                ready_frame = std::move(fa);
-                last_delivered_frame_id_ = fech.frame_id;
-                for (auto it = assemblies_.begin(); it != assemblies_.end();) {
-                    if (it->first <= fech.frame_id) it = assemblies_.erase(it);
-                    else ++it;
-                }
-            }
+            if (fa.Complete()) ready = TakeReadyFrames();
         }
-        if (ready) {
-            DeliverCompleteFrame(ready_frame);
-        }
+        for (const auto& f : ready) DeliverCompleteFrame(f);
     }
 }
 
@@ -536,7 +533,13 @@ void RemoteViewer::WatchdogLoop() {
             for (auto it = assemblies_.begin(); it != assemblies_.end();) {
                 auto& fa = it->second;
                 int64_t age = now - fa.first_rx_ms;
-                if (age > 220) {
+                if (fa.Complete()) { // waiting for an earlier frame
+                    ++it;
+                    continue;
+                }
+                // Large frames may take long on a slow link: only give up when nothing arrives any more
+                const int64_t silent = now - fa.last_rx_ms;
+                if (silent > 220 || age > 3000) {
                     // Frame timed out -> drop and ask for IDR if needed
                     if (fa.frame_id > last_delivered_frame_id_) {
                         last_delivered_frame_id_ = fa.frame_id;
@@ -550,7 +553,9 @@ void RemoteViewer::WatchdogLoop() {
                 }
                 if (age >= 20 && (now - fa.last_nack_ms >= 35)) {
                     std::vector<uint16_t> missing;
-                    for (uint16_t i = 0; i < fa.frag_count && missing.size() < 32; ++i) {
+                    // Fragments behind the newest one are probably still on their way
+                    const uint16_t end = silent >= 30 ? fa.frag_count : fa.seen_end;
+                    for (uint16_t i = 0; i < end && missing.size() < 32; ++i) {
                         if (!fa.received_mask[i]) missing.push_back(i);
                     }
                     if (!missing.empty()) {
