@@ -11,6 +11,7 @@
 #include <QMutex>
 #include <QPushButton>
 #include <QTimer>
+#include <QVariantAnimation>
 #include <QWidget>
 
 #include "remote_viewer.h"
@@ -61,6 +62,9 @@ private:
     QList<int> tab_widths_;
     int active_index_ = 0;
     int hover_hit_ = -1;
+    int prev_hover_hit_ = -1;
+    double hover_alpha_ = 0.0;
+    QVariantAnimation* hover_anim_ = nullptr;
     int max_avail_width_ = 960;
     bool show_plus_ = false;
     bool virtual_active_ = false;

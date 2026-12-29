@@ -1,5 +1,6 @@
 #include "main_window.h"
 #include "theme.h"
+#include "ui_effects.h"
 #include "version.h"
 
 #ifdef _WIN32
@@ -617,6 +618,7 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     }
 
     BuildUi();
+    ApplyNativeWindowChrome(this);
     LoadSettings();
     RebuildDeviceViews();
     RefreshSelectedDeviceHero();
@@ -686,10 +688,14 @@ MainWindow::~MainWindow() {
 }
 
 void MainWindow::ShowAndActivate() {
+    bool was_hidden = !isVisible();
     if (isMinimized()) showNormal();
     show();
     raise();
     activateWindow();
+    if (was_hidden) {
+        AnimateWindowReveal(this);
+    }
 }
 
 void MainWindow::PrepareQuit() {
@@ -1189,35 +1195,44 @@ void MainWindow::BuildUi() {
     connect(top_log_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(4); });
     tb_lay->addWidget(top_log_btn);
 
-    auto* top_set_btn = new QPushButton(QStringLiteral("≡"), top_bar);
+    auto* top_set_btn = new QPushButton(top_bar);
     top_set_btn->setProperty("class", "TopIconBtn");
     top_set_btn->setFixedSize(34, 32);
+    top_set_btn->setIcon(MakeChromeVectorIcon(ChromeIconKind::MenuLines, QColor(78, 89, 105), 15));
+    top_set_btn->setIconSize(QSize(15, 15));
     top_set_btn->setToolTip(QStringLiteral("网络与系统设置"));
     connect(top_set_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(3); });
     tb_lay->addWidget(top_set_btn);
 
     tb_lay->addSpacing(6);
 
-    auto* min_btn = new QPushButton(QStringLiteral("─"), top_bar);
+    auto* min_btn = new QPushButton(top_bar);
     min_btn->setProperty("class", "WinCtrlBtn");
     min_btn->setFixedSize(44, 44);
+    min_btn->setIcon(MakeChromeVectorIcon(ChromeIconKind::WinMin, QColor(78, 89, 105), 14));
+    min_btn->setIconSize(QSize(14, 14));
     min_btn->setToolTip(QStringLiteral("最小化"));
     connect(min_btn, &QPushButton::clicked, this, &QWidget::showMinimized);
     tb_lay->addWidget(min_btn);
 
-    auto* max_btn = new QPushButton(QStringLiteral("□"), top_bar);
+    auto* max_btn = new QPushButton(top_bar);
     max_btn->setProperty("class", "WinCtrlBtn");
     max_btn->setFixedSize(44, 44);
+    max_btn->setIcon(MakeChromeVectorIcon(ChromeIconKind::WinMax, QColor(78, 89, 105), 14));
+    max_btn->setIconSize(QSize(14, 14));
     max_btn->setToolTip(QStringLiteral("最大化 / 还原"));
-    connect(max_btn, &QPushButton::clicked, this, [this]() {
-        if (isMaximized()) showNormal();
-        else showMaximized();
+    connect(max_btn, &QPushButton::clicked, this, [this, max_btn]() {
+        if (isMaximized()) {
+            showNormal();
+            max_btn->setIcon(MakeChromeVectorIcon(ChromeIconKind::WinMax, QColor(78, 89, 105), 14));
+        } else {
+            showMaximized();
+            max_btn->setIcon(MakeChromeVectorIcon(ChromeIconKind::WinRestore, QColor(78, 89, 105), 14));
+        }
     });
     tb_lay->addWidget(max_btn);
 
-    auto* close_btn = new QPushButton(QStringLiteral("✕"), top_bar);
-    close_btn->setProperty("class", "WinCloseBtn");
-    close_btn->setFixedSize(46, 44);
+    auto* close_btn = new SmoothCloseButton("WinCloseBtn", 46, 44, top_bar);
     close_btn->setToolTip(QStringLiteral("关闭到后台托盘（右键托盘可退出）"));
     connect(close_btn, &QPushButton::clicked, this, &QWidget::close);
     tb_lay->addWidget(close_btn);
@@ -1434,6 +1449,7 @@ void MainWindow::BuildUi() {
     // Row 3: Rounded Hero Preview Card + White Bottom Action Bar (1:1 Screenshot!)
     auto* hero_card = new QFrame(hero_page);
     hero_card->setObjectName("HeroCard");
+    InstallCardHoverElevation(hero_card);
     auto* hc_lay = new QVBoxLayout(hero_card);
     hc_lay->setContentsMargins(1, 1, 1, 1);
     hc_lay->setSpacing(0);
@@ -1454,6 +1470,7 @@ void MainWindow::BuildUi() {
     hero_primary_btn_ = new QPushButton(QStringLiteral("发起远程控制"), backdrop);
     hero_primary_btn_->setProperty("class", "PrimaryBtn");
     hero_primary_btn_->setFixedSize(156, 38);
+    InstallPrimaryButtonGlow(hero_primary_btn_);
     connect(hero_primary_btn_, &QPushButton::clicked, this, [this]() {
         if (selected_device_id_ == kSelfDeviceKey) {
             if (remote_host_.IsRunning()) {
@@ -1981,7 +1998,11 @@ void MainWindow::BuildUi() {
 }
 
 void MainWindow::onSwitchPage(int index) {
+    bool changed = (pages_->currentIndex() != index);
     pages_->setCurrentIndex(index);
+    if (changed && isVisible()) {
+        AnimatePageFadeIn(pages_->currentWidget());
+    }
     auto set_active = [](QPushButton* b, bool on) {
         if (!b) return;
         b->setProperty("active", on);

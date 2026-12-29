@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <QCheckBox>
 #include <QEasingCurve>
+#include <QEvent>
 #include <QIcon>
 #include <QPainter>
 #include <QPainterPath>
@@ -10,8 +11,10 @@
 #include <QPointer>
 #include <QPolygonF>
 #include <QProxyStyle>
+#include <QPushButton>
 #include <QString>
 #include <QStyleOption>
+#include <QStyleOptionButton>
 #include <QVariantAnimation>
 
 namespace openremote {
@@ -55,7 +58,59 @@ inline QIcon CreateAppIcon() {
     return icon;
 }
 
-// Custom QProxyStyle to draw crisp rounded checkboxes WITH a smooth animated white checkmark stroke
+// Smooth 140ms OutCubic animated hover/press overlay filter installed automatically on QPushButtons
+class SmoothHoverOverlayFilter : public QObject {
+public:
+    explicit SmoothHoverOverlayFilter(QPushButton* btn) : QObject(btn), btn_(btn) {
+        anim_ = new QVariantAnimation(this);
+        anim_->setDuration(145);
+        anim_->setEasingCurve(QEasingCurve::OutCubic);
+        connect(anim_, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) {
+            if (btn_) {
+                btn_->setProperty("_or_hover_t", v.toDouble());
+                btn_->update();
+            }
+        });
+        btn->setProperty("_or_hover_t", 0.0);
+        btn->installEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject* obj, QEvent* ev) override {
+        if (obj == btn_ && btn_) {
+            if (ev->type() == QEvent::Enter && btn_->isEnabled()) {
+                AnimateTo(1.0, 140);
+            } else if (ev->type() == QEvent::Leave) {
+                AnimateTo(0.0, 165);
+            } else if (ev->type() == QEvent::Paint) {
+                // Draw subtle active indicator bar on active sidebar NavBtn
+                if (btn_->property("class").toString() == "NavBtn" && btn_->property("active").toBool()) {
+                    // Let Qt paint the button first, then draw the crisp left blue pill indicator after!
+                    return false;
+                }
+            }
+        }
+        return QObject::eventFilter(obj, ev);
+    }
+
+private:
+    void AnimateTo(double end_v, int dur) {
+        if (!btn_ || !anim_) return;
+        double cur = btn_->property("_or_hover_t").toDouble();
+        anim_->stop();
+        anim_->setDuration(dur);
+        anim_->setStartValue(cur);
+        anim_->setEndValue(end_v);
+        anim_->start();
+    }
+
+    QPointer<QPushButton> btn_;
+    QVariantAnimation* anim_ = nullptr;
+};
+
+// Custom QProxyStyle:
+// 1. Draws crisp rounded checkboxes WITH a smooth animated white checkmark stroke.
+// 2. Gives every button smooth 140ms OutCubic animated hover shading + active sidebar blue pill indicator!
 class OpenRemoteStyle : public QProxyStyle {
 public:
     OpenRemoteStyle() : QProxyStyle("fusion") {}
@@ -84,6 +139,58 @@ public:
                     anim->setEndValue(checked ? 1.0 : 0.0);
                     anim->start();
                 });
+            }
+        } else if (auto* btn = qobject_cast<QPushButton*>(widget)) {
+            if (!btn->property("_or_hover_hooked").toBool()) {
+                btn->setProperty("_or_hover_hooked", true);
+                QString cls = btn->property("class").toString();
+                if (!cls.isEmpty()) {
+                    btn->setCursor(Qt::PointingHandCursor);
+                    new SmoothHoverOverlayFilter(btn);
+                }
+            }
+        }
+    }
+
+    void drawControl(ControlElement elem, const QStyleOption* opt,
+                     QPainter* p, const QWidget* widget = nullptr) const override {
+        QProxyStyle::drawControl(elem, opt, p, widget);
+        if (elem == CE_PushButton && opt && widget) {
+            QString cls = widget->property("class").toString();
+            double ht = widget->property("_or_hover_t").toDouble();
+            bool pressed = (opt->state & State_Sunken) != 0;
+
+            // Smooth animated hover wash (bridges instant QSS states with fluid 140ms interpolation!)
+            if (ht > 0.01 && widget->isEnabled()) {
+                p->save();
+                p->setRenderHint(QPainter::Antialiasing, true);
+                p->setPen(Qt::NoPen);
+                if (cls == "PrimaryBtn") {
+                    QColor overlay = pressed ? QColor(12, 42, 110, 44) : QColor(255, 255, 255, static_cast<int>(26 * ht));
+                    p->setBrush(overlay);
+                    p->drawRoundedRect(QRectF(opt->rect), 7.0, 7.0);
+                } else if (cls == "NavBtn" || cls == "HeroActionBtn" || cls == "TopIconBtn" || cls == "HubBtn" || cls == "HubIconBtn") {
+                    qreal r = (cls == "TopIconBtn" || cls == "HubIconBtn" || cls == "HubBtn") ? 7.0 : 8.0;
+                    p->setBrush(QColor(37, 99, 235, static_cast<int>(14 * ht)));
+                    p->drawRoundedRect(QRectF(opt->rect), r, r);
+                } else if (cls == "TileBtn" || cls == "SegBtn" || cls == "SecondaryBtn" || cls == "BannerBtn") {
+                    qreal r = (cls == "TileBtn") ? 10.0 : 7.0;
+                    p->setBrush(QColor(43, 117, 243, static_cast<int>(14 * ht)));
+                    p->drawRoundedRect(QRectF(opt->rect).adjusted(0.5, 0.5, -0.5, -0.5), r, r);
+                }
+                p->restore();
+            }
+
+            // Iconic vertical blue pill indicator on active sidebar NavBtn (matches screenshot #2!)
+            if (cls == "NavBtn" && widget->property("active").toBool()) {
+                p->save();
+                p->setRenderHint(QPainter::Antialiasing, true);
+                p->setPen(Qt::NoPen);
+                p->setBrush(QColor(43, 117, 243));
+                qreal h = std::min<qreal>(18.0, opt->rect.height() - 14.0);
+                qreal y = opt->rect.top() + (opt->rect.height() - h) * 0.5;
+                p->drawRoundedRect(QRectF(opt->rect.left() + 2.0, y, 3.2, h), 1.6, 1.6);
+                p->restore();
             }
         }
     }
@@ -174,7 +281,7 @@ QWidget {
 
 #CentralRoot {
     background-color: #FFFFFF;
-    border: 1px solid #D8E0EC;
+    border: 1px solid #E2E7F0;
 }
 
 #ContentStack, QWidget[page="true"] {
@@ -367,18 +474,18 @@ QPushButton[class="PrimaryBtn"] {
     background-color: #2B75F3;
     color: #FFFFFF;
     border: none;
-    border-radius: 6px;
+    border-radius: 7px;
     padding: 7px 18px;
     font-size: 13px;
     font-weight: 600;
 }
 
 QPushButton[class="PrimaryBtn"]:hover {
-    background-color: #1D63DB;
+    background-color: #2468E6;
 }
 
 QPushButton[class="PrimaryBtn"]:pressed {
-    background-color: #1752BA;
+    background-color: #1A56CC;
 }
 
 QPushButton[class="SecondaryBtn"] {

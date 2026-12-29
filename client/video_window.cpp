@@ -1,6 +1,7 @@
 #include "video_window.h"
 #include "logger.h"
 #include "theme.h"
+#include "ui_effects.h"
 #include "version.h"
 
 #include <QApplication>
@@ -296,11 +297,7 @@ QFrame* MakeDivider(QWidget* parent) {
 }
 
 void ApplyPopoverShadow(QWidget* w) {
-    auto* shadow = new QGraphicsDropShadowEffect(w);
-    shadow->setBlurRadius(26);
-    shadow->setOffset(0, 6);
-    shadow->setColor(QColor(15, 23, 42, 48));
-    w->setGraphicsEffect(shadow);
+    ApplySoftShadow(w, 34, 9, QColor(15, 23, 42, 46));
 }
 
 enum class TopIconKind {
@@ -430,6 +427,14 @@ ScreenTabBarWidget::ScreenTabBarWidget(QWidget* parent) : QWidget(parent) {
     def.is_primary = true;
     def.model_name = QStringLiteral("主屏");
     tabs_.append(def);
+
+    hover_anim_ = new QVariantAnimation(this);
+    hover_anim_->setDuration(135);
+    hover_anim_->setEasingCurve(QEasingCurve::OutCubic);
+    connect(hover_anim_, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) {
+        hover_alpha_ = v.toDouble();
+        update();
+    });
     RecomputeLayout();
 }
 
@@ -537,7 +542,14 @@ int ScreenTabBarWidget::HitTest(const QPoint& pos) const {
 void ScreenTabBarWidget::mouseMoveEvent(QMouseEvent* event) {
     int hit = HitTest(event->pos());
     if (hit != hover_hit_) {
+        prev_hover_hit_ = hover_hit_;
         hover_hit_ = hit;
+        if (hover_anim_) {
+            hover_anim_->stop();
+            hover_anim_->setStartValue(hit == -1 ? hover_alpha_ : 0.0);
+            hover_anim_->setEndValue(hit == -1 ? 0.0 : 1.0);
+            hover_anim_->start();
+        }
         if (hit >= 0 && hit < tabs_.size()) {
             const auto& t = tabs_[hit];
             QString name = FormatParenthesisModel(t);
@@ -563,7 +575,14 @@ void ScreenTabBarWidget::mouseMoveEvent(QMouseEvent* event) {
 
 void ScreenTabBarWidget::leaveEvent(QEvent* event) {
     if (hover_hit_ != -1) {
+        prev_hover_hit_ = hover_hit_;
         hover_hit_ = -1;
+        if (hover_anim_) {
+            hover_anim_->stop();
+            hover_anim_->setStartValue(hover_alpha_);
+            hover_anim_->setEndValue(0.0);
+            hover_anim_->start();
+        }
         update();
     }
     QWidget::leaveEvent(event);
@@ -653,10 +672,13 @@ void ScreenTabBarWidget::paintEvent(QPaintEvent*) {
             p.setPen(QPen(QColor(208, 215, 226, 175), 0.9));
             p.setBrush(Qt::NoBrush);
             p.drawPath(edge);
-        } else if (hovered) {
-            p.setPen(Qt::NoPen);
-            p.setBrush(QColor(255, 255, 255, 145));
-            p.drawRoundedRect(r.adjusted(4, 6, -4, -6), 7.0, 7.0);
+        } else if (hovered || (hover_hit_ == -1 && prev_hover_hit_ == i && hover_alpha_ > 0.02)) {
+            int alpha = static_cast<int>(150.0 * hover_alpha_);
+            if (alpha > 2) {
+                p.setPen(Qt::NoPen);
+                p.setBrush(QColor(255, 255, 255, alpha));
+                p.drawRoundedRect(r.adjusted(4, 6, -4, -6), 7.0, 7.0);
+            }
         }
 
         // Content center Y (visually centered inside active tab y=5..38 -> center ~21.5)
@@ -1103,6 +1125,8 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
     BuildLatencyPopover();
     BuildControlCenterPanel();
     RepositionOverlays();
+    ApplyNativeWindowChrome(this);
+    AnimateWindowReveal(this);
 
     // Clicking canvas dismisses both popovers automatically
     connect(canvas_, &VideoCanvasWidget::canvasClicked, this, [this]() {
@@ -1801,18 +1825,26 @@ void VideoWindow::onToggleLatencyPopover() {
     if (!latency_popover_) return;
     bool show = !latency_popover_->isVisible();
     if (show && cc_panel_) cc_panel_->hide();
-    latency_popover_->setVisible(show);
-    RepositionOverlays();
-    if (!show && canvas_) canvas_->setFocus();
+    if (show) {
+        RepositionOverlays();
+        AnimatePopoverSlideIn(latency_popover_, latency_popover_->pos());
+    } else {
+        latency_popover_->hide();
+        if (canvas_) canvas_->setFocus();
+    }
 }
 
 void VideoWindow::onToggleControlCenter() {
     if (!cc_panel_) return;
     bool show = !cc_panel_->isVisible();
     if (show && latency_popover_) latency_popover_->hide();
-    cc_panel_->setVisible(show);
-    RepositionOverlays();
-    if (!show && canvas_) canvas_->setFocus();
+    if (show) {
+        RepositionOverlays();
+        AnimatePopoverSlideIn(cc_panel_, cc_panel_->pos());
+    } else {
+        cc_panel_->hide();
+        if (canvas_) canvas_->setFocus();
+    }
 }
 
 void VideoWindow::onTogglePrivacyScreen(bool checked) {
