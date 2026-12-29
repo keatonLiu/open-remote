@@ -232,6 +232,18 @@ uint32_t QtKeyToWinVk(const QKeyEvent* event, bool mac_key_map) {
 #else
     (void)mac_key_map;
 #endif
+    const bool is_keypad = (event->modifiers() & Qt::KeypadModifier) != 0;
+    if (is_keypad) {
+        if (k >= Qt::Key_0 && k <= Qt::Key_9) return static_cast<uint32_t>(0x60 + (k - Qt::Key_0));
+        switch (k) {
+        case Qt::Key_Asterisk: return 0x6A;
+        case Qt::Key_Plus:     return 0x6B;
+        case Qt::Key_Minus:    return 0x6D;
+        case Qt::Key_Period:   return 0x6E;
+        case Qt::Key_Slash:    return 0x6F;
+        default: break;
+        }
+    }
     if (k >= Qt::Key_A && k <= Qt::Key_Z) return static_cast<uint32_t>(k);
     if (k >= Qt::Key_0 && k <= Qt::Key_9) return static_cast<uint32_t>(k);
     if (k >= Qt::Key_F1 && k <= Qt::Key_F12) return static_cast<uint32_t>(0x70 + (k - Qt::Key_F1));
@@ -852,6 +864,15 @@ void VideoCanvasWidget::UpdateFrame(const QImage& img) {
     update();
 }
 
+void VideoCanvasWidget::SetStatusText(const QString& text) {
+    {
+        QMutexLocker lk(&frame_mtx_);
+        if (status_text_ == text) return;
+        status_text_ = text;
+    }
+    update();
+}
+
 void VideoCanvasWidget::UpdateFrameFromRaw(const uint8_t* bgra, uint32_t width, uint32_t height) {
     if (!bgra || width == 0 || height == 0) return;
     {
@@ -909,7 +930,12 @@ void VideoCanvasWidget::paintEvent(QPaintEvent*) {
         QFont f = p.font();
         f.setPointSize(13);
         p.setFont(f);
-        p.drawText(rect(), Qt::AlignCenter, QStringLiteral("正在进行 P2P 打洞并等待远端首帧画面..."));
+        QString msg;
+        {
+            QMutexLocker lk(&frame_mtx_);
+            msg = status_text_;
+        }
+        p.drawText(rect().adjusted(40, 20, -40, -20), Qt::AlignCenter | Qt::TextWordWrap, msg);
         return;
     }
 
@@ -2033,6 +2059,14 @@ void VideoWindow::onStatsTick() {
 
     // Format HH:MM:SS session elapsed timer (matches screenshot 00:09:23)
     qint64 secs = session_clock_.elapsed() / 1000;
+    if (canvas_ && secs >= 10 && st.width == 0 && st.transport.rtt_ms <= 0.01) {
+        canvas_->SetStatusText(QStringLiteral(
+            "等待被控端画面超时（%1s 无回包）\n\n"
+            "请检查：\n"
+            "1. 被控端是否保持在线且未处于深度断网休眠\n"
+            "2. 若被控端为 macOS 且刚更新过版本，请重新勾选「屏幕录制」权限并重启应用\n"
+            "3. 被控端是否已开启「允许被远控」").arg(secs));
+    }
     int hh = static_cast<int>(secs / 3600);
     int mm = static_cast<int>((secs % 3600) / 60);
     int ss = static_cast<int>(secs % 60);

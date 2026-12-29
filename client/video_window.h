@@ -109,6 +109,7 @@ public:
 
     void UpdateFrame(const QImage& img);
     void UpdateFrameFromRaw(const uint8_t* bgra, uint32_t width, uint32_t height);
+    void SetStatusText(const QString& text);
     QImage SnapshotFrame() const;
     void SetInputEnabled(bool enabled) { input_enabled_ = enabled; }
     bool IsInputEnabled() const { return input_enabled_; }
@@ -138,6 +139,7 @@ private:
     RemoteViewer* viewer_ = nullptr;
     mutable QMutex frame_mtx_;
     QImage frame_;
+    QString status_text_{QStringLiteral("正在进行 P2P 打洞并等待远端首帧画面...")};
     std::atomic<bool> paint_pending_{false};
     bool input_enabled_ = true;
 #ifdef _WIN32

@@ -34,6 +34,23 @@ int WinVkToMacKeyCode(uint32_t vk) {
     case 0x33: return kVK_ANSI_3; case 0x34: return kVK_ANSI_4; case 0x35: return kVK_ANSI_5;
     case 0x36: return kVK_ANSI_6; case 0x37: return kVK_ANSI_7; case 0x38: return kVK_ANSI_8;
     case 0x39: return kVK_ANSI_9;
+    // Full Numpad keys (VK_NUMPAD0..9, *, +, -, ., /, NumLock)
+    case 0x60: return kVK_ANSI_Keypad0;
+    case 0x61: return kVK_ANSI_Keypad1;
+    case 0x62: return kVK_ANSI_Keypad2;
+    case 0x63: return kVK_ANSI_Keypad3;
+    case 0x64: return kVK_ANSI_Keypad4;
+    case 0x65: return kVK_ANSI_Keypad5;
+    case 0x66: return kVK_ANSI_Keypad6;
+    case 0x67: return kVK_ANSI_Keypad7;
+    case 0x68: return kVK_ANSI_Keypad8;
+    case 0x69: return kVK_ANSI_Keypad9;
+    case 0x6A: return kVK_ANSI_KeypadMultiply;
+    case 0x6B: return kVK_ANSI_KeypadPlus;
+    case 0x6D: return kVK_ANSI_KeypadMinus;
+    case 0x6E: return kVK_ANSI_KeypadDecimal;
+    case 0x6F: return kVK_ANSI_KeypadDivide;
+    case 0x90: return kVK_ANSI_KeypadClear;
     case 0x0D: return kVK_Return;
     case 0x1B: return kVK_Escape;
     case 0x08: return kVK_Delete;
@@ -72,6 +89,32 @@ int WinVkToMacKeyCode(uint32_t vk) {
     case 0x5B: return kVK_Command;
     case 0x5C: return kVK_RightCommand;
     default: return -1;
+    }
+}
+
+bool IsMacKeypadKey(int mac_kc) {
+    switch (mac_kc) {
+    case kVK_ANSI_Keypad0:
+    case kVK_ANSI_Keypad1:
+    case kVK_ANSI_Keypad2:
+    case kVK_ANSI_Keypad3:
+    case kVK_ANSI_Keypad4:
+    case kVK_ANSI_Keypad5:
+    case kVK_ANSI_Keypad6:
+    case kVK_ANSI_Keypad7:
+    case kVK_ANSI_Keypad8:
+    case kVK_ANSI_Keypad9:
+    case kVK_ANSI_KeypadDecimal:
+    case kVK_ANSI_KeypadMultiply:
+    case kVK_ANSI_KeypadPlus:
+    case kVK_ANSI_KeypadClear:
+    case kVK_ANSI_KeypadDivide:
+    case kVK_ANSI_KeypadEnter:
+    case kVK_ANSI_KeypadMinus:
+    case kVK_ANSI_KeypadEquals:
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -375,6 +418,8 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
             CGEventFlags flags = st.mods.Flags();
             if (IsMacArrowOrNavKey(mac_kc)) {
                 flags |= (kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn);
+            } else if (IsMacKeypadKey(mac_kc)) {
+                flags |= kCGEventFlagMaskNumericPad;
             }
             if (st.mods.AnyHeld()) {
                 Logf("MacInput", "ComboKey vk=0x%02X mac_kc=%d down=%d flags=0x%llx",

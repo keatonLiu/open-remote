@@ -74,7 +74,7 @@ private slots:
     void onRegistered(bool ok, const QString& obs_ip, quint16 relay_port, const QString& error);
     void onIncomingCall(const IncomingCallInfo& info);
     void onConnectAck(const ConnectAckInfo& info);
-    void onPeerDisconnected(const QString& session_id);
+    void onPeerDisconnected(const QString& session_id, const QString& reason);
     void onHostStatsTick();
     void onAppendLog(const QString& msg);
 
@@ -133,9 +133,11 @@ private:
 
     bool ignore_next_host_clip_ = false;
     QString last_host_clip_;
+    bool loading_settings_ = false;
 
     // Left Sidebar (Screenshot-matched)
     QVBoxLayout* sidebar_devices_layout_ = nullptr;
+    QWidget* sidebar_devices_scroll_ = nullptr;
     QPushButton* nav_all_devices_btn_ = nullptr;
     QPushButton* nav_assist_btn_ = nullptr;
     QPushButton* nav_favorites_btn_ = nullptr;

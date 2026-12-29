@@ -43,7 +43,7 @@ public:
                         const QStringList& from_lan_ips, quint16 from_udp_port,
                         const QString& from_pub_ip, quint16 from_pub_port, const QString& from_nat_type,
                         int fps, int bitrate_kbps);
-    void SendDisconnect(const QString& session_id, const QString& target_id);
+    void SendDisconnect(const QString& session_id, const QString& target_id, const QString& reason = {});
     void DisconnectFromServer();
     void ForceReconnect();
 
@@ -55,7 +55,7 @@ signals:
     void registered(bool ok, const QString& obs_ip, quint16 relay_port, const QString& error);
     void incomingCall(const IncomingCallInfo& info);
     void connectAck(const ConnectAckInfo& info);
-    void peerDisconnected(const QString& session_id);
+    void peerDisconnected(const QString& session_id, const QString& reason);
     void logMessage(const QString& msg);
 
 private slots:

@@ -48,6 +48,7 @@
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QThread>
+#include <QToolTip>
 #include <QUrl>
 #include <QPainter>
 #include <QPainterPath>
@@ -78,7 +79,7 @@ public:
     explicit FramelessTitleBar(QWidget* window, QWidget* parent = nullptr)
         : QFrame(parent), window_(window) {
         setObjectName("TopHeaderBar");
-        setFixedHeight(44);
+        setFixedHeight(48);
     }
 
 protected:
@@ -159,38 +160,96 @@ QIcon MakeVectorIcon(const QString& kind, const QColor& color = QColor(43, 117, 
     pm.fill(Qt::transparent);
     QPainter p(&pm);
     p.setRenderHint(QPainter::Antialiasing, true);
+    p.scale(sz / 18.0, sz / 18.0); // all glyphs below are drawn on an 18x18 grid
 
     if (kind == "all_devices") {
         p.setPen(Qt::NoPen);
         p.setBrush(color);
-        p.drawEllipse(QRectF(2.5, 2.5, 5.5, 5.5));
-        p.drawEllipse(QRectF(10.0, 2.5, 5.5, 5.5));
-        p.drawEllipse(QRectF(2.5, 10.0, 5.5, 5.5));
-        p.setBrush(color.lighter(135));
-        p.drawEllipse(QRectF(10.0, 10.0, 5.5, 5.5));
+        p.drawEllipse(QRectF(0.8, 0.8, 7.4, 7.4));
+        p.drawEllipse(QRectF(0.8, 9.8, 7.4, 7.4));
+        p.drawEllipse(QRectF(9.8, 9.8, 7.4, 7.4));
+        p.setBrush(color.lighter(125));
+        p.drawEllipse(QRectF(9.8, 0.8, 7.4, 7.4));
     } else if (kind == "assist") {
+        // Two linked screens
         p.setPen(Qt::NoPen);
         p.setBrush(color);
-        p.drawRoundedRect(QRectF(2, 3, 9, 8), 2, 2);
-        p.setBrush(color.lighter(130));
-        p.drawRoundedRect(QRectF(7, 7, 9, 8), 2, 2);
+        p.drawRoundedRect(QRectF(7.6, 1.0, 9.6, 7.4), 1.6, 1.6);
+        p.drawRoundedRect(QRectF(0.8, 9.6, 9.6, 7.4), 1.6, 1.6);
+        p.setPen(QPen(color.lighter(125), 1.9, Qt::SolidLine, Qt::FlatCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        QPainterPath a;
+        a.moveTo(1.8, 8.0);
+        a.lineTo(1.8, 4.4);
+        a.quadTo(1.8, 2.6, 3.6, 2.6);
+        a.lineTo(6.0, 2.6);
+        a.moveTo(16.2, 10.0);
+        a.lineTo(16.2, 13.6);
+        a.quadTo(16.2, 15.4, 14.4, 15.4);
+        a.lineTo(12.0, 15.4);
+        p.drawPath(a);
     } else if (kind == "favorite") {
+        // Bookmark ribbon with a white star
+        QPainterPath b;
+        b.moveTo(1.8, 2.4);
+        b.quadTo(1.8, 0.8, 3.4, 0.8);
+        b.lineTo(14.6, 0.8);
+        b.quadTo(16.2, 0.8, 16.2, 2.4);
+        b.lineTo(16.2, 17.2);
+        b.lineTo(9.0, 14.4);
+        b.lineTo(1.8, 17.2);
+        b.closeSubpath();
         p.setPen(Qt::NoPen);
         p.setBrush(color);
-        p.drawRoundedRect(QRectF(3, 2, 12, 14), 2.5, 2.5);
+        p.drawPath(b);
         p.setBrush(Qt::white);
         QPolygonF star;
-        star << QPointF(9, 4.8) << QPointF(10.2, 7.4) << QPointF(13.0, 7.7)
-             << QPointF(10.9, 9.6) << QPointF(11.5, 12.3) << QPointF(9, 10.9)
-             << QPointF(6.5, 12.3) << QPointF(7.1, 9.6) << QPointF(5.0, 7.7)
-             << QPointF(7.8, 7.4);
+        star << QPointF(9, 3.6) << QPointF(10.2, 6.2) << QPointF(13.0, 6.5)
+             << QPointF(10.9, 8.4) << QPointF(11.5, 11.1) << QPointF(9, 9.7)
+             << QPointF(6.5, 11.1) << QPointF(7.1, 8.4) << QPointF(5.0, 6.5)
+             << QPointF(7.8, 6.2);
         p.drawPolygon(star);
     } else if (kind == "settings") {
-        QPen pen(color, 1.6);
-        p.setPen(pen);
+        // Rounded hexagonal nut
+        p.setPen(QPen(color, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.setBrush(Qt::NoBrush);
-        p.drawEllipse(QPointF(9, 9), 5.6, 5.6);
-        p.drawEllipse(QPointF(9, 9), 2.2, 2.2);
+        QPolygonF hex;
+        hex << QPointF(9, 1.4) << QPointF(15.6, 5.2) << QPointF(15.6, 12.8)
+            << QPointF(9, 16.6) << QPointF(2.4, 12.8) << QPointF(2.4, 5.2);
+        p.drawPolygon(hex);
+        p.drawEllipse(QPointF(9, 9), 2.6, 2.6);
+    } else if (kind == "devices") {
+        // Desktop screen with a smaller device in front
+        p.setPen(QPen(color, 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        QPainterPath d;
+        d.moveTo(7.6, 12.2);
+        d.lineTo(2.4, 12.2);
+        d.quadTo(1.2, 12.2, 1.2, 11.0);
+        d.lineTo(1.2, 4.0);
+        d.quadTo(1.2, 2.8, 2.4, 2.8);
+        d.lineTo(12.4, 2.8);
+        d.quadTo(13.6, 2.8, 13.6, 4.0);
+        d.lineTo(13.6, 5.0);
+        p.drawPath(d);
+        p.drawLine(QPointF(4.4, 15.2), QPointF(7.6, 15.2));
+        p.drawRoundedRect(QRectF(10.0, 7.4, 6.8, 7.8), 1.2, 1.2);
+    } else if (kind == "log") {
+        p.setPen(QPen(color, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(QRectF(2.8, 1.8, 12.4, 14.4), 2, 2);
+        p.drawLine(QPointF(6, 6), QPointF(12, 6));
+        p.drawLine(QPointF(6, 9), QPointF(12, 9));
+        p.drawLine(QPointF(6, 12), QPointF(9.6, 12));
+    } else if (kind == "refresh") {
+        p.setPen(QPen(color, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        p.drawArc(QRectF(3.2, 3.2, 11.6, 11.6), 40 * 16, 290 * 16);
+        p.drawPolyline(QPolygonF() << QPointF(14.4, 2.2) << QPointF(14.0, 5.6) << QPointF(10.6, 5.4));
+    } else if (kind == "more") {
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        for (qreal y : {3.6, 9.0, 14.4}) p.drawEllipse(QPointF(9, y), 1.4, 1.4);
     } else if (kind == "monitor_outline") {
         QPen pen(color, 1.5);
         p.setPen(pen);
@@ -282,6 +341,89 @@ QIcon MakeVectorIcon(const QString& kind, const QColor& color = QColor(43, 117, 
     return QIcon(pm);
 }
 
+// Shared sidebar row surface: neutral grey selection plus a short blue bar on the left edge
+void PaintSidebarRow(QPainter& p, const QRect& r, bool selected, bool hovered) {
+    p.setPen(Qt::NoPen);
+    if (selected || hovered) {
+        p.setBrush(selected ? QColor(228, 233, 235) : QColor(234, 239, 242));
+        p.drawRoundedRect(r, 4, 4);
+    }
+    if (selected) {
+        p.setBrush(QColor(58, 123, 252));
+        p.drawRoundedRect(QRectF(0, (r.height() - 16) / 2.0, 3.0, 16), 1.5, 1.5);
+    }
+}
+
+// Sidebar navigation row; its "active" property is driven by MainWindow::onSwitchPage
+class SidebarNavButton : public QPushButton {
+public:
+    SidebarNavButton(const QIcon& icon, int icon_size, int icon_x, int text_x,
+                     const QString& label, QWidget* parent)
+        : QPushButton(label, parent), icon_x_(icon_x), text_x_(text_x) {
+        setIcon(icon);
+        setIconSize(QSize(icon_size, icon_size));
+        setFixedHeight(40);
+        setCursor(Qt::PointingHandCursor);
+        setAttribute(Qt::WA_Hover);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        PaintSidebarRow(p, rect(), property("active").toBool(), underMouse());
+        icon().paint(&p, QRect(QPoint(icon_x_, (height() - iconSize().height()) / 2), iconSize()));
+        QFont f = font();
+        f.setPixelSize(14);
+        p.setFont(f);
+        p.setPen(QColor(22, 23, 23));
+        p.drawText(rect().adjusted(text_x_, 0, -8, 0), Qt::AlignVCenter | Qt::AlignLeft, text());
+    }
+
+private:
+    int icon_x_;
+    int text_x_;
+};
+
+// Collapsible sidebar group header (icon + title + chevron)
+class SidebarGroupHeader : public QPushButton {
+public:
+    SidebarGroupHeader(const QIcon& icon, const QString& label, QWidget* parent)
+        : QPushButton(label, parent) {
+        setIcon(icon);
+        setFixedHeight(40);
+        setCursor(Qt::PointingHandCursor);
+        connect(this, &QPushButton::clicked, this, [this]() {
+            collapsed_ = !collapsed_;
+            for (QWidget* w : members_) w->setVisible(!collapsed_);
+            update();
+        });
+    }
+    void AddMember(QWidget* w) { members_.push_back(w); }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        icon().paint(&p, QRect(13, (height() - 18) / 2, 18, 18));
+        QFont f = font();
+        f.setPixelSize(14);
+        p.setFont(f);
+        p.setPen(QColor(22, 23, 23));
+        p.drawText(rect().adjusted(40, 0, -32, 0), Qt::AlignVCenter | Qt::AlignLeft, text());
+
+        const qreal cx = width() - 20.0;
+        const qreal cy = height() / 2.0;
+        const qreal d = collapsed_ ? -2.0 : 2.0;
+        p.setPen(QPen(QColor(78, 84, 90), 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPolyline(QPolygonF() << QPointF(cx - 4, cy + d) << QPointF(cx, cy - d) << QPointF(cx + 4, cy + d));
+    }
+
+private:
+    QVector<QWidget*> members_;
+    bool collapsed_ = false;
+};
+
 // Screenshot-matched sidebar device row (left 3px blue bar + green dot + OS icon + name + session pill)
 class SidebarDeviceButton : public QPushButton {
 public:
@@ -290,7 +432,7 @@ public:
         : QPushButton(parent), dev_id_(dev_id), label_(label),
           online_(online), active_session_(active_session), is_mac_(is_mac_hint)
     {
-        setFixedHeight(38);
+        setFixedHeight(40);
         setCursor(Qt::PointingHandCursor);
         setProperty("dev_id", dev_id);
         setFlat(true);
@@ -316,40 +458,41 @@ protected:
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
 
-        // Background pill
-        if (selected_) {
-            p.setPen(Qt::NoPen);
-            p.setBrush(QColor(227, 236, 248));
-            p.drawRoundedRect(rect().adjusted(4, 1, -2, -1), 8, 8);
-
-            // Far-left crisp 3px vertical blue bar (matches screenshot)
-            p.setBrush(QColor(43, 117, 243));
-            p.drawRoundedRect(QRectF(0, 10, 3.2, height() - 20), 1.6, 1.6);
-        } else if (hovered_) {
-            p.setPen(Qt::NoPen);
-            p.setBrush(QColor(233, 239, 248));
-            p.drawRoundedRect(rect().adjusted(4, 1, -2, -1), 8, 8);
-        }
+        PaintSidebarRow(p, rect(), selected_, hovered_);
 
         // Tiny status dot
         if (online_) {
             p.setPen(Qt::NoPen);
-            p.setBrush(QColor(34, 197, 94));
-            p.drawEllipse(QPointF(15, height() / 2.0), 3.0, 3.0);
+            p.setBrush(QColor(51, 221, 54));
+            p.drawEllipse(QPointF(26, height() / 2.0), 3.0, 3.0);
         }
 
         // Rounded OS badge (20x20)
-        QRectF badge(24, (height() - 20) / 2.0, 20, 20);
+        QRectF badge(38, (height() - 20) / 2.0, 20, 20);
         p.setPen(Qt::NoPen);
-        p.setBrush(online_ ? QColor(43, 117, 243) : QColor(190, 197, 208));
-        p.drawRoundedRect(badge, 5, 5);
+        p.setBrush(online_ ? QColor(51, 131, 251) : QColor(173, 173, 178));
+        p.drawRoundedRect(badge, 4, 4);
 
         // Crisp white OS glyph inside badge
         p.setBrush(Qt::white);
         if (is_mac_) {
-            // Simple clean Apple/Mac rounded emblem
-            p.drawEllipse(QRectF(badge.x() + 5.2, badge.y() + 6.5, 9.6, 9.2));
-            p.drawRoundedRect(QRectF(badge.x() + 9.2, badge.y() + 3.5, 2.2, 3.2), 1.0, 1.0);
+            QPainterPath body;
+            body.addEllipse(QRectF(4.9, 6.9, 6.0, 8.4));
+            QPainterPath lobe;
+            lobe.addEllipse(QRectF(8.9, 6.9, 6.0, 8.4));
+            body = body.united(lobe);
+            QPainterPath bite;
+            bite.addEllipse(QPointF(15.4, 10.1), 2.3, 2.3);
+            body = body.subtracted(bite);
+            QPainterPath leaf;
+            leaf.moveTo(9.9, 6.3);
+            leaf.quadTo(9.8, 4.0, 12.2, 3.4);
+            leaf.quadTo(12.4, 5.8, 9.9, 6.3);
+            p.save();
+            p.translate(badge.topLeft());
+            p.drawPath(body);
+            p.drawPath(leaf);
+            p.restore();
         } else {
             // 4-pane Windows grid
             double bx = badge.x() + 5.0;
@@ -378,11 +521,10 @@ protected:
 
         // Device name (elided)
         QFont f = font();
-        f.setPixelSize(13);
-        f.setWeight(selected_ ? QFont::DemiBold : QFont::Normal);
+        f.setPixelSize(14);
         p.setFont(f);
-        p.setPen(online_ ? QColor(31, 35, 41) : QColor(126, 134, 148));
-        QRect text_rect(52, 0, qMax(20, right_limit - 52), height());
+        p.setPen(online_ ? QColor(22, 23, 23) : QColor(96, 101, 105));
+        QRect text_rect(70, 0, qMax(20, right_limit - 70), height());
         QString elided = p.fontMetrics().elidedText(label_, Qt::ElideRight, text_rect.width());
         p.drawText(text_rect, Qt::AlignVCenter | Qt::AlignLeft, elided);
     }
@@ -402,7 +544,7 @@ private:
 class HeroBackdropWidget : public QFrame {
 public:
     explicit HeroBackdropWidget(QWidget* parent = nullptr) : QFrame(parent) {
-        setMinimumHeight(248);
+        setFixedHeight(240);
         setCursor(Qt::PointingHandCursor);
         zoom_anim_ = new QVariantAnimation(this);
         zoom_anim_->setDuration(260);
@@ -449,7 +591,7 @@ protected:
 
         // Clean single-path clip: rounded top corners only, flush square bottom edge
         QPainterPath clip;
-        const qreal r = 11.0;
+        const qreal r = 3.0;
         const qreal w = static_cast<qreal>(width());
         const qreal h = static_cast<qreal>(height());
         clip.moveTo(0.0, h);
@@ -471,47 +613,44 @@ protected:
                        zoomed.width(), zoomed.height());
             p.drawPixmap(dst, cover_, QRectF(cover_.rect()));
 
-            // Subtle dark scrim softens gently on hover for a lively window-into-desktop feel
-            int scrim_alpha = static_cast<int>(106.0 - 28.0 * zoom_t_);
-            p.fillRect(rect(), QColor(14, 18, 26, scrim_alpha));
+            PaintBottomScrim(p);
             return;
         }
 
-        // Fallback atmospheric sunset-dusk backdrop also zooms smoothly around center on hover!
-        p.save();
+        // Fallback: calm blue dusk over water, zoomed the same way
         p.translate(w * 0.5, h * 0.5);
         p.scale(scale, scale);
         p.translate(-w * 0.5, -h * 0.5);
 
-        QLinearGradient sky(0, 0, w, h);
-        sky.setColorAt(0.0, QColor(88, 76, 66));
-        sky.setColorAt(0.35, QColor(122, 86, 56));
-        sky.setColorAt(0.70, QColor(68, 56, 52));
-        sky.setColorAt(1.0, QColor(28, 36, 48));
+        QLinearGradient sky(0, 0, 0, h);
+        sky.setColorAt(0.0, QColor(112, 146, 196));
+        sky.setColorAt(0.52, QColor(226, 205, 214));
+        sky.setColorAt(0.53, QColor(150, 184, 216));
+        sky.setColorAt(1.0, QColor(30, 88, 134));
         p.fillRect(QRectF(0, 0, w, h), sky);
 
-        QRadialGradient sun(w * 0.66, h * 0.56, w * 0.45);
-        sun.setColorAt(0.0, QColor(244, 174, 96, 115));
-        sun.setColorAt(0.55, QColor(178, 108, 62, 55));
-        sun.setColorAt(1.0, QColor(24, 32, 44, 0));
-        p.fillRect(QRectF(0, 0, w, h), sun);
-
         QPainterPath hills;
-        double hy = h * 0.68;
-        hills.moveTo(0, h);
-        hills.lineTo(0, hy + 8);
-        hills.quadTo(w * 0.25, hy - 14, w * 0.52, hy + 6);
-        hills.quadTo(w * 0.78, hy + 20, w, hy - 4);
-        hills.lineTo(w, h);
+        const qreal hy = h * 0.53;
+        hills.moveTo(0, hy);
+        hills.quadTo(w * 0.14, hy - 26, w * 0.30, hy - 8);
+        hills.quadTo(w * 0.48, hy - 22, w * 0.64, hy - 6);
+        hills.quadTo(w * 0.84, hy - 30, w, hy - 10);
+        hills.lineTo(w, hy);
         hills.closeSubpath();
-        p.fillPath(hills, QColor(22, 26, 34, 150));
-        p.restore();
-
-        int scrim_alpha = static_cast<int>(76.0 - 22.0 * zoom_t_);
-        p.fillRect(rect(), QColor(18, 22, 30, scrim_alpha));
+        p.fillPath(hills, QColor(92, 116, 158));
+        p.resetTransform();
+        PaintBottomScrim(p);
     }
 
 private:
+    // Keeps the wallpaper clear while the white caption at the bottom stays readable on bright images
+    void PaintBottomScrim(QPainter& p) {
+        QLinearGradient g(0, height() * 0.45, 0, height());
+        g.setColorAt(0.0, QColor(0, 0, 0, 0));
+        g.setColorAt(1.0, QColor(0, 0, 0, 125));
+        p.fillRect(rect(), g);
+    }
+
     void AnimateZoom(double target) {
         if (!zoom_anim_) return;
         zoom_anim_->stop();
@@ -535,7 +674,7 @@ public:
         : QPushButton(parent), icon_kind_(icon_kind), label_(label), badge_text_(badge_text)
     {
         setCursor(Qt::PointingHandCursor);
-        setFixedHeight(56);
+        setFixedHeight(50);
         setFlat(true);
         anim_ = new QVariantAnimation(this);
         anim_->setDuration(155);
@@ -579,7 +718,7 @@ protected:
         p.setRenderHint(QPainter::Antialiasing, true);
 
         const qreal lift = pressed_ ? 0.4 : (-1.4 * t_);
-        QRectF pill = QRectF(rect()).adjusted(6.0, 9.0 + lift, -6.0, -9.0 + lift);
+        QRectF pill = QRectF(rect()).adjusted(6.0, 7.0 + lift, -6.0, -7.0 + lift);
 
         // Multi-layer feathered soft drop shadow on hover (authentic elevated card feel!)
         if (t_ > 0.01) {
@@ -605,30 +744,28 @@ protected:
             p.drawRoundedRect(pill, 8.0, 8.0);
         }
 
-        // Interpolate icon & text color smoothly from #2E3646 -> #1D63DB
+        // Interpolate icon & text color smoothly from #161717 -> #1D63DB
         QColor fg(
-            static_cast<int>(46  + (29  - 46)  * t_),
-            static_cast<int>(54  + (99  - 54)  * t_),
-            static_cast<int>(70  + (219 - 70)  * t_));
+            static_cast<int>(22 + (29  - 22) * t_),
+            static_cast<int>(23 + (99  - 23) * t_),
+            static_cast<int>(23 + (219 - 23) * t_));
 
         QFont f = font();
-        f.setPixelSize(13);
-        f.setWeight(QFont::Medium);
+        f.setPixelSize(14);
         QFontMetrics fm(f);
 
-        const int icon_sz = 17;
+        const int icon_sz = 18;
         const int text_w = label_.isEmpty() ? 0 : fm.horizontalAdvance(label_);
-        const int gap_ico = label_.isEmpty() ? 0 : 7;
+        const int gap_ico = label_.isEmpty() ? 0 : 8;
 
         QFont bf = font();
         bf.setPixelSize(10);
-        bf.setBold(true);
         QFontMetrics bfm(bf);
-        const int badge_w = badge_text_.isEmpty() ? 0 : (bfm.horizontalAdvance(badge_text_) + 10);
-        const int gap_badge = badge_text_.isEmpty() ? 0 : 5;
+        const int badge_w = badge_text_.isEmpty() ? 0 : (bfm.horizontalAdvance(badge_text_) + 6);
 
-        const int total_w = icon_sz + gap_ico + text_w + gap_badge + badge_w;
+        const int total_w = icon_sz + gap_ico + text_w; // badge hangs off the top-right corner
         qreal x = pill.center().x() - total_w * 0.5;
+        if (badge_w > 0) x = std::min<qreal>(x, width() - total_w - badge_w - 3.0);
         const qreal cy = pill.center().y();
 
         QIcon ico = MakeVectorIcon(icon_kind_, fg, icon_sz);
@@ -642,14 +779,14 @@ protected:
             p.setPen(fg);
             p.drawText(QRectF(x, pill.top(), text_w + 4.0, pill.height()),
                        Qt::AlignVCenter | Qt::AlignLeft, label_);
-            x += text_w + gap_badge;
+            x += text_w;
         }
 
         if (!badge_text_.isEmpty()) {
-            QRectF br(x, cy - 8.5, badge_w, 16.5);
+            QRectF br(x + 1.0, cy - 15.0, badge_w, 13.0);
             p.setPen(Qt::NoPen);
-            p.setBrush(QColor(0xB5, 0x83, 0x3B));
-            p.drawRoundedRect(br, 3.5, 3.5);
+            p.setBrush(QColor(0xA2, 0x69, 0x34));
+            p.drawRoundedRect(br, 2.0, 2.0);
             p.setFont(bf);
             p.setPen(Qt::white);
             p.drawText(br, Qt::AlignCenter, badge_text_);
@@ -723,9 +860,9 @@ protected:
 
         if (is_add_) {
             QColor bg(
+                static_cast<int>(233 + (255 - 233) * t_),
                 static_cast<int>(236 + (255 - 236) * t_),
-                static_cast<int>(239 + (255 - 239) * t_),
-                static_cast<int>(245 + (255 - 245) * t_));
+                static_cast<int>(238 + (255 - 238) * t_));
             p.setBrush(bg);
             p.setPen(t_ > 0.05 ? QPen(QColor(43, 117, 243, static_cast<int>(150 * t_)), 1.2) : Qt::NoPen);
             p.drawEllipse(QPointF(cx, cy), rad, rad);
@@ -734,7 +871,7 @@ protected:
                 static_cast<int>(110 + (29 - 110) * t_),
                 static_cast<int>(120 + (99 - 120) * t_),
                 static_cast<int>(136 + (219 - 136) * t_));
-            p.setPen(QPen(pc, 2.0, Qt::SolidLine, Qt::RoundCap));
+            p.setPen(QPen(pc, 1.6, Qt::SolidLine, Qt::RoundCap));
             p.drawLine(QPointF(cx - 7.0, cy), QPointF(cx + 7.0, cy));
             p.drawLine(QPointF(cx, cy - 7.0), QPointF(cx, cy + 7.0));
         } else {
@@ -759,9 +896,9 @@ protected:
         lf.setWeight(t_ > 0.5 ? QFont::DemiBold : QFont::Normal);
         p.setFont(lf);
         p.setPen(is_add_
-            ? QColor(static_cast<int>(107 + (29 - 107) * t_),
-                     static_cast<int>(114 + (99 - 114) * t_),
-                     static_cast<int>(128 + (219 - 128) * t_))
+            ? QColor(static_cast<int>(22 + (29 - 22) * t_),
+                     static_cast<int>(23 + (99 - 23) * t_),
+                     static_cast<int>(23 + (219 - 23) * t_))
             : QColor(static_cast<int>(31 + (29 - 31) * t_),
                      static_cast<int>(35 + (99 - 35) * t_),
                      static_cast<int>(41 + (219 - 41) * t_)));
@@ -782,33 +919,6 @@ private:
     bool is_add_ = false;
     double t_ = 0.0;
     QVariantAnimation* anim_ = nullptr;
-};
-
-// Crisp white vector Monitor + Wi-Fi waves icon centered inside HeroBackdrop (exact match to screenshot)
-class HeroMonitorIcon : public QWidget {
-public:
-    explicit HeroMonitorIcon(QWidget* parent = nullptr) : QWidget(parent) {
-        setFixedSize(64, 56);
-        setStyleSheet("background:transparent;");
-    }
-
-protected:
-    void paintEvent(QPaintEvent*) override {
-        QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing, true);
-        QPen pen(QColor(255, 255, 255, 235), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-        p.setPen(pen);
-        p.setBrush(Qt::NoBrush);
-
-        // Wi-Fi / Remote signal arcs above monitor
-        p.drawArc(QRectF(24, 6, 16, 12), 30 * 16, 120 * 16);
-        p.drawArc(QRectF(18, 1, 28, 20), 32 * 16, 116 * 16);
-
-        // Rounded monitor screen frame
-        p.drawRoundedRect(QRectF(10, 18, 44, 28), 5.5, 5.5);
-        // Monitor stand bar
-        p.drawLine(QPointF(21, 52), QPointF(43, 52));
-    }
 };
 
 #ifdef __APPLE__
@@ -962,7 +1072,7 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowMinimizeButtonHint |
                    Qt::WindowMaximizeButtonHint | Qt::WindowSystemMenuHint);
     setWindowIcon(CreateAppIcon());
-    resize(1040, 690);
+    resize(960, 690);
     setMinimumSize(900, 600);
 
     host_transport_.BindLocal(0);
@@ -1504,6 +1614,11 @@ void MainWindow::CopyWithFeedback(const QString& text, QPushButton* btn, const Q
     onAppendLog(QStringLiteral("[剪贴板] 已复制: %1").arg(text));
 
     if (!btn) return;
+    if (!btn->isVisible() || btn->text().isEmpty()) {
+        // Icon-only button, or triggered from a menu: confirm with a tooltip instead of swapping the caption
+        QToolTip::showText(QCursor::pos(), done_text, this);
+        return;
+    }
     QString orig = btn->property("orig_text").toString();
     if (orig.isEmpty()) {
         orig = btn->text();
@@ -1527,7 +1642,7 @@ void MainWindow::BuildUi() {
     auto* top_bar = new FramelessTitleBar(this, central);
     auto* tb_lay = new QHBoxLayout(top_bar);
     tb_lay->setContentsMargins(16, 0, 0, 0);
-    tb_lay->setSpacing(6);
+    tb_lay->setSpacing(4);
 
     tb_lay->addWidget(new BrandLogoWidget(top_bar));
     auto* brand_title = new QLabel(QStringLiteral("OpenRemote"), top_bar);
@@ -1537,17 +1652,17 @@ void MainWindow::BuildUi() {
 
     auto* top_dev_btn = new QPushButton(top_bar);
     top_dev_btn->setProperty("class", "TopIconBtn");
-    top_dev_btn->setFixedSize(34, 32);
-    top_dev_btn->setIcon(MakeVectorIcon("assist", QColor(78, 89, 105), 16));
-    top_dev_btn->setIconSize(QSize(16, 16));
+    top_dev_btn->setFixedSize(36, 32);
+    top_dev_btn->setIcon(MakeVectorIcon("devices", QColor(40, 42, 44), 17));
+    top_dev_btn->setIconSize(QSize(17, 17));
     top_dev_btn->setToolTip(QStringLiteral("开始远程协助"));
     connect(top_dev_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(1); });
     tb_lay->addWidget(top_dev_btn);
 
     auto* top_log_btn = new QPushButton(top_bar);
     top_log_btn->setProperty("class", "TopIconBtn");
-    top_log_btn->setFixedSize(34, 32);
-    top_log_btn->setIcon(MakeVectorIcon("copy", QColor(78, 89, 105), 16));
+    top_log_btn->setFixedSize(36, 32);
+    top_log_btn->setIcon(MakeVectorIcon("log", QColor(40, 42, 44), 16));
     top_log_btn->setIconSize(QSize(16, 16));
     top_log_btn->setToolTip(QStringLiteral("实时链路与打洞日志"));
     connect(top_log_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(4); });
@@ -1555,18 +1670,23 @@ void MainWindow::BuildUi() {
 
     auto* top_set_btn = new QPushButton(top_bar);
     top_set_btn->setProperty("class", "TopIconBtn");
-    top_set_btn->setFixedSize(34, 32);
+    top_set_btn->setFixedSize(36, 32);
     top_set_btn->setIcon(MakeChromeVectorIcon(ChromeIconKind::MenuLines, QColor(78, 89, 105), 15));
     top_set_btn->setIconSize(QSize(15, 15));
     top_set_btn->setToolTip(QStringLiteral("网络与系统设置"));
     connect(top_set_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(3); });
     tb_lay->addWidget(top_set_btn);
 
-    tb_lay->addSpacing(6);
+    auto* tb_sep = new QFrame(top_bar);
+    tb_sep->setFixedSize(1, 18);
+    tb_sep->setStyleSheet("background-color:#D9DFE2; border:none;");
+    tb_lay->addSpacing(4);
+    tb_lay->addWidget(tb_sep);
+    tb_lay->addSpacing(4);
 
     auto* min_btn = new QPushButton(top_bar);
     min_btn->setProperty("class", "WinCtrlBtn");
-    min_btn->setFixedSize(44, 44);
+    min_btn->setFixedSize(44, 48);
     min_btn->setIcon(MakeChromeVectorIcon(ChromeIconKind::WinMin, QColor(78, 89, 105), 14));
     min_btn->setIconSize(QSize(14, 14));
     min_btn->setToolTip(QStringLiteral("最小化"));
@@ -1575,7 +1695,7 @@ void MainWindow::BuildUi() {
 
     auto* max_btn = new QPushButton(top_bar);
     max_btn->setProperty("class", "WinCtrlBtn");
-    max_btn->setFixedSize(44, 44);
+    max_btn->setFixedSize(44, 48);
     max_btn->setIcon(MakeChromeVectorIcon(ChromeIconKind::WinMax, QColor(78, 89, 105), 14));
     max_btn->setIconSize(QSize(14, 14));
     max_btn->setToolTip(QStringLiteral("最大化 / 还原"));
@@ -1590,7 +1710,7 @@ void MainWindow::BuildUi() {
     });
     tb_lay->addWidget(max_btn);
 
-    auto* close_btn = new SmoothCloseButton("WinCloseBtn", 46, 44, top_bar);
+    auto* close_btn = new SmoothCloseButton("WinCloseBtn", 46, 48, top_bar);
     close_btn->setToolTip(QStringLiteral("关闭到后台托盘（右键托盘可退出）"));
     connect(close_btn, &QPushButton::clicked, this, &QWidget::close);
     tb_lay->addWidget(close_btn);
@@ -1602,79 +1722,54 @@ void MainWindow::BuildUi() {
     body->setContentsMargins(0, 0, 0, 0);
     body->setSpacing(0);
 
-    // ---------- Left Sidebar (#F4F6FA, clean & faithful to screenshot) ----------
+    // ---------- Left Sidebar (UU metrics: 240 wide, 40px rows) ----------
     auto* sidebar = new QWidget(central);
     sidebar->setObjectName("Sidebar");
-    sidebar->setFixedWidth(232);
+    sidebar->setFixedWidth(240);
     auto* sb_lay = new QVBoxLayout(sidebar);
-    sb_lay->setContentsMargins(10, 12, 10, 10);
-    sb_lay->setSpacing(3);
+    sb_lay->setContentsMargins(4, 6, 4, 6);
+    sb_lay->setSpacing(0);
 
-    // Group 1 header: 我的设备  ^
-    auto* g1_row = new QHBoxLayout();
-    g1_row->setContentsMargins(6, 2, 8, 4);
-    auto* g1_ico = new QLabel(sidebar);
-    g1_ico->setPixmap(MakeVectorIcon("monitor_outline", QColor(78, 89, 105), 16).pixmap(16, 16));
-    g1_ico->setStyleSheet("background:transparent;");
-    g1_row->addWidget(g1_ico);
-    auto* g1_lbl = new QLabel(QStringLiteral("我的设备"), sidebar);
-    g1_lbl->setProperty("class", "GroupHeader");
-    g1_row->addWidget(g1_lbl);
-    g1_row->addStretch(1);
-    auto* g1_chev = new QLabel(QStringLiteral("⌃"), sidebar);
-    g1_chev->setStyleSheet("color:#86909C; font-size:12px; background:transparent;");
-    g1_row->addWidget(g1_chev);
-    sb_lay->addLayout(g1_row);
+    const QColor nav_blue(51, 131, 251);
+    const QColor nav_ink(40, 42, 44);
+
+    auto* g1_header = new SidebarGroupHeader(MakeVectorIcon("devices", nav_ink, 18), QStringLiteral("我的设备"), sidebar);
+    sb_lay->addWidget(g1_header);
 
     auto* dev_scroll = new QScrollArea(sidebar);
     dev_scroll->setWidgetResizable(true);
-    dev_scroll->setMaximumHeight(248);
+    dev_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    sidebar_devices_scroll_ = dev_scroll;
     auto* dev_holder = new QWidget(dev_scroll);
     dev_holder->setStyleSheet("background:transparent;");
     sidebar_devices_layout_ = new QVBoxLayout(dev_holder);
     sidebar_devices_layout_->setContentsMargins(0, 0, 0, 0);
-    sidebar_devices_layout_->setSpacing(2);
+    sidebar_devices_layout_->setSpacing(0);
     dev_scroll->setWidget(dev_holder);
     sb_lay->addWidget(dev_scroll);
 
-    nav_all_devices_btn_ = new QPushButton(QStringLiteral("  全部设备"), sidebar);
-    nav_all_devices_btn_->setProperty("class", "NavBtn");
-    nav_all_devices_btn_->setIcon(MakeVectorIcon("all_devices", QColor(43, 117, 243), 16));
-    nav_all_devices_btn_->setIconSize(QSize(16, 16));
+    g1_header->AddMember(dev_scroll);
+
+    nav_all_devices_btn_ = new SidebarNavButton(MakeVectorIcon("all_devices", nav_blue, 20), 20, 38, 70,
+                                                QStringLiteral("全部设备"), sidebar);
     connect(nav_all_devices_btn_, &QPushButton::clicked, this, [this]() { onSwitchPage(1); });
     sb_lay->addWidget(nav_all_devices_btn_);
+    g1_header->AddMember(nav_all_devices_btn_);
 
-    sb_lay->addSpacing(10);
+    auto* g2_header = new SidebarGroupHeader(MakeVectorIcon("grid", nav_ink, 18), QStringLiteral("远程协助"), sidebar);
+    sb_lay->addWidget(g2_header);
 
-    // Group 2 header: 远程协助  ^
-    auto* g2_row = new QHBoxLayout();
-    g2_row->setContentsMargins(6, 2, 8, 4);
-    auto* g2_ico = new QLabel(sidebar);
-    g2_ico->setPixmap(MakeVectorIcon("grid", QColor(78, 89, 105), 15).pixmap(15, 15));
-    g2_ico->setStyleSheet("background:transparent;");
-    g2_row->addWidget(g2_ico);
-    auto* g2_lbl = new QLabel(QStringLiteral("远程协助"), sidebar);
-    g2_lbl->setProperty("class", "GroupHeader");
-    g2_row->addWidget(g2_lbl);
-    g2_row->addStretch(1);
-    auto* g2_chev = new QLabel(QStringLiteral("⌃"), sidebar);
-    g2_chev->setStyleSheet("color:#86909C; font-size:12px; background:transparent;");
-    g2_row->addWidget(g2_chev);
-    sb_lay->addLayout(g2_row);
-
-    nav_assist_btn_ = new QPushButton(QStringLiteral("  开始协助"), sidebar);
-    nav_assist_btn_->setProperty("class", "NavBtn");
-    nav_assist_btn_->setIcon(MakeVectorIcon("assist", QColor(43, 117, 243), 16));
-    nav_assist_btn_->setIconSize(QSize(16, 16));
+    nav_assist_btn_ = new SidebarNavButton(MakeVectorIcon("assist", nav_blue, 20), 20, 38, 70,
+                                           QStringLiteral("开始协助"), sidebar);
     connect(nav_assist_btn_, &QPushButton::clicked, this, [this]() { onSwitchPage(1); });
     sb_lay->addWidget(nav_assist_btn_);
+    g2_header->AddMember(nav_assist_btn_);
 
-    nav_favorites_btn_ = new QPushButton(QStringLiteral("  收藏设备"), sidebar);
-    nav_favorites_btn_->setProperty("class", "NavBtn");
-    nav_favorites_btn_->setIcon(MakeVectorIcon("favorite", QColor(43, 117, 243), 16));
-    nav_favorites_btn_->setIconSize(QSize(16, 16));
+    nav_favorites_btn_ = new SidebarNavButton(MakeVectorIcon("favorite", nav_blue, 20), 20, 38, 70,
+                                              QStringLiteral("收藏设备"), sidebar);
     connect(nav_favorites_btn_, &QPushButton::clicked, this, [this]() { onSwitchPage(2); });
     sb_lay->addWidget(nav_favorites_btn_);
+    g2_header->AddMember(nav_favorites_btn_);
 
     sb_lay->addStretch(1);
 
@@ -1682,14 +1777,12 @@ void MainWindow::BuildUi() {
     auto* sb_div = new QFrame(sidebar);
     sb_div->setFrameShape(QFrame::HLine);
     sb_div->setFixedHeight(1);
-    sb_div->setStyleSheet("background-color:#E6EAF2; border:none;");
+    sb_div->setStyleSheet("background-color:#E1E6E8; border:none;");
     sb_lay->addWidget(sb_div);
     sb_lay->addSpacing(4);
 
-    nav_settings_btn_ = new QPushButton(QStringLiteral("  设置"), sidebar);
-    nav_settings_btn_->setProperty("class", "NavBtn");
-    nav_settings_btn_->setIcon(MakeVectorIcon("settings", QColor(78, 89, 105), 16));
-    nav_settings_btn_->setIconSize(QSize(16, 16));
+    nav_settings_btn_ = new SidebarNavButton(MakeVectorIcon("settings", nav_ink, 18), 18, 13, 40,
+                                             QStringLiteral("设置"), sidebar);
     connect(nav_settings_btn_, &QPushButton::clicked, this, [this]() { onSwitchPage(3); });
     sb_lay->addWidget(nav_settings_btn_);
 
@@ -1705,28 +1798,31 @@ void MainWindow::BuildUi() {
     auto* hero_scroll = new QScrollArea(pages_);
     hero_scroll->setWidgetResizable(true);
     hero_scroll->setFrameShape(QFrame::NoFrame);
-    hero_scroll->setStyleSheet("QScrollArea { background:#FFFFFF; border:none; }");
+    hero_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    hero_scroll->viewport()->setAutoFillBackground(false);
 
     auto* hero_page = new QWidget(hero_scroll);
     hero_page->setProperty("page", true);
     auto* hp_lay = new QVBoxLayout(hero_page);
-    hp_lay->setContentsMargins(38, 22, 38, 22);
+    hp_lay->setContentsMargins(40, 20, 40, 20);
     hp_lay->setSpacing(14);
 
     // Row 1: [● 在线] Device Name [⋮]
     auto* title_row = new QHBoxLayout();
     title_row->setSpacing(10);
 
-    hero_status_pill_ = new QLabel(QStringLiteral("<span style='color:#22C55E;'>●</span>&nbsp;在线"), hero_page);
+    hero_status_pill_ = new QLabel(QStringLiteral("<span style='color:#0EFFAF;'>●</span>&nbsp;在线"), hero_page);
     hero_status_pill_->setTextFormat(Qt::RichText);
-    hero_status_pill_->setStyleSheet("background-color:#181C22; color:#FFFFFF; border-radius:12px; padding:4px 11px; font-size:12px; font-weight:700;");
-    title_row->addWidget(hero_status_pill_);
+    hero_status_pill_->setStyleSheet("background-color:#191919; color:#FFFFFF; border-radius:11px; padding:3px 8px; font-size:12px;");
+    title_row->addWidget(hero_status_pill_, 0, Qt::AlignVCenter);
 
     hero_device_name_ = new QLabel(QSysInfo::machineHostName(), hero_page);
-    hero_device_name_->setStyleSheet("color:#111827; font-size:22px; font-weight:700; background:transparent;");
+    hero_device_name_->setStyleSheet("color:#161717; font-size:24px; font-weight:600; background:transparent;");
     title_row->addWidget(hero_device_name_);
 
-    hero_more_btn_ = new QPushButton(QStringLiteral("⋮"), hero_page);
+    hero_more_btn_ = new QPushButton(hero_page);
+    hero_more_btn_->setIcon(MakeVectorIcon("more", QColor(22, 23, 23), 18));
+    hero_more_btn_->setIconSize(QSize(18, 18));
     hero_more_btn_->setProperty("class", "IconDotBtn");
     hero_more_btn_->setFixedSize(28, 28);
     connect(hero_more_btn_, &QPushButton::clicked, this, [this]() {
@@ -1767,10 +1863,11 @@ void MainWindow::BuildUi() {
     title_row->addStretch(1);
     hp_lay->addLayout(title_row);
 
-    // Row 2: Light-Blue Status Banner (Matches "被控中  本机正在控制此电脑  [断开所有远控] ⌄")
+    // Row 2: Light-blue status banner, shown only while a session is active (Matches "被控中  本机正在控制此电脑  [断开所有远控] ⌄")
     hero_banner_ = new QFrame(hero_page);
     hero_banner_->setObjectName("InfoBanner");
-    hero_banner_->setFixedHeight(48);
+    hero_banner_->setFixedHeight(44);
+    hero_banner_->hide();
     auto* bn_lay = new QHBoxLayout(hero_banner_);
     bn_lay->setContentsMargins(16, 0, 14, 0);
     bn_lay->setSpacing(10);
@@ -1804,19 +1901,13 @@ void MainWindow::BuildUi() {
     });
     bn_lay->addWidget(hero_banner_btn_);
 
-    auto* bn_chev = new QLabel(QStringLiteral("⌄"), hero_banner_);
-    bn_chev->setStyleSheet("color:#4B7BE5; font-size:14px; background:transparent; padding-left:2px;");
-    bn_lay->addWidget(bn_chev);
     hp_lay->addWidget(hero_banner_);
 
     // Row 3: Rounded Hero Preview Card + Elevated 5-Action White Bar (Zero Jitter!)
     auto* hero_card = new QFrame(hero_page);
     hero_card->setObjectName("HeroCard");
-    // Static soft shadow on card container prevents QGraphicsEffect bounding-rect shimmer on hover;
-    // wallpaper zoom-in + bottom button hover shadows provide crisp, jitter-free feedback!
-    ApplySoftShadow(hero_card, 18, 4, QColor(15, 23, 42, 18));
     auto* hc_lay = new QVBoxLayout(hero_card);
-    hc_lay->setContentsMargins(1, 1, 1, 1);
+    hc_lay->setContentsMargins(0, 0, 0, 0);
     hc_lay->setSpacing(0);
 
     auto trigger_primary_action = [this]() {
@@ -1846,28 +1937,25 @@ void MainWindow::BuildUi() {
     hero_backdrop_ = backdrop;
     backdrop->SetOnBackdropClick(trigger_primary_action);
     auto* bd_lay = new QVBoxLayout(backdrop);
-    bd_lay->setAlignment(Qt::AlignCenter);
-    bd_lay->setSpacing(12);
-
-    bd_lay->addWidget(new HeroMonitorIcon(backdrop), 0, Qt::AlignCenter);
+    bd_lay->setContentsMargins(16, 16, 16, 30);
+    bd_lay->setSpacing(4);
+    bd_lay->addStretch(1);
 
     hero_center_status_lbl_ = new QLabel(QStringLiteral("本机已准备就绪，等待连接"), backdrop);
     hero_center_status_lbl_->setAlignment(Qt::AlignCenter);
-    hero_center_status_lbl_->setStyleSheet("color:#F8FAFC; font-size:15px; font-weight:500; background:transparent;");
+    hero_center_status_lbl_->setStyleSheet("color:#F8FAFC; font-size:13px; background:transparent;");
     bd_lay->addWidget(hero_center_status_lbl_);
 
-    hero_primary_btn_ = new QPushButton(QStringLiteral("进入桌面 →"), backdrop);
-    hero_primary_btn_->setProperty("class", "PrimaryBtn");
-    hero_primary_btn_->setFixedSize(156, 38);
-    InstallPrimaryButtonGlow(hero_primary_btn_);
+    hero_primary_btn_ = new QPushButton(QStringLiteral("进入桌面  →"), backdrop);
+    hero_primary_btn_->setProperty("class", "HeroEnterBtn");
     connect(hero_primary_btn_, &QPushButton::clicked, this, trigger_primary_action);
     bd_lay->addWidget(hero_primary_btn_, 0, Qt::AlignCenter);
     hc_lay->addWidget(backdrop);
 
     // Bottom White Action Bar: 文件传输 | 观看模式 [只读] | 终端 | 端口映射 | ⊞
     auto* bar = new QWidget(hero_card);
-    bar->setFixedHeight(58);
-    bar->setStyleSheet("background:#FFFFFF; border:none; border-top:1px solid #EEF1F6; border-bottom-left-radius:11px; border-bottom-right-radius:11px;");
+    bar->setFixedHeight(50);
+    bar->setStyleSheet("background:#FFFFFF; border:none; border-bottom-left-radius:3px; border-bottom-right-radius:3px;");
     auto* bar_lay = new QHBoxLayout(bar);
     bar_lay->setContentsMargins(8, 0, 8, 0);
     bar_lay->setSpacing(0);
@@ -1875,7 +1963,7 @@ void MainWindow::BuildUi() {
     auto make_vdiv = [bar]() {
         auto* d = new QFrame(bar);
         d->setFixedSize(1, 20);
-        d->setStyleSheet("background-color:#EAEEF5; border:none;");
+        d->setStyleSheet("background-color:#D9DCDF; border:none;");
         return d;
     };
 
@@ -1952,22 +2040,23 @@ void MainWindow::BuildUi() {
     quick_launch_section_ = new QWidget(hero_page);
     quick_launch_section_->setStyleSheet("background:transparent;");
     auto* ql_outer = new QVBoxLayout(quick_launch_section_);
-    ql_outer->setContentsMargins(0, 6, 0, 0);
+    ql_outer->setContentsMargins(0, 2, 0, 0);
     ql_outer->setSpacing(10);
 
     auto* ql_title = new QLabel(QStringLiteral("快速启动"), quick_launch_section_);
-    ql_title->setStyleSheet("color:#1F2329; font-size:15px; font-weight:600; background:transparent;");
+    ql_title->setStyleSheet("color:#161717; font-size:14px; background:transparent;");
     ql_outer->addWidget(ql_title);
 
     auto* ql_box = new QFrame(quick_launch_section_);
-    ql_box->setMinimumHeight(114);
+    ql_box->setMinimumHeight(108);
+    quick_launch_section_->setMaximumHeight(200);
     ql_box->setStyleSheet(
-        "QFrame { background-color:#FAFBFD; border:1.5px dashed #DCE2EC; border-radius:12px; }");
+        "QFrame { background-color:transparent; border:1.5px dashed #E0E5E8; border-radius:6px; }");
     quick_launch_row_ = new QHBoxLayout(ql_box);
     quick_launch_row_->setContentsMargins(20, 12, 20, 12);
     quick_launch_row_->setSpacing(14);
-    ql_outer->addWidget(ql_box);
-    hp_lay->addWidget(quick_launch_section_);
+    ql_outer->addWidget(ql_box, 1);
+    hp_lay->addWidget(quick_launch_section_, 1);
 
     // Row 4: Clean Copyable Local Control Code & Password Bar (Visible when Local Machine selected)
     self_cred_panel_ = new QFrame(hero_page);
@@ -1979,7 +2068,7 @@ void MainWindow::BuildUi() {
     auto* cred_row = new QHBoxLayout();
     cred_row->setSpacing(8);
 
-    auto* id_cap = new QLabel(QStringLiteral("本机控制码:"), self_cred_panel_);
+    auto* id_cap = new QLabel(QStringLiteral("控制码"), self_cred_panel_);
     id_cap->setProperty("class", "Muted");
     cred_row->addWidget(id_cap);
 
@@ -1990,8 +2079,16 @@ void MainWindow::BuildUi() {
     device_id_lbl_->setCursor(Qt::IBeamCursor);
     cred_row->addWidget(device_id_lbl_);
 
-    auto* copy_id_btn = new QPushButton(QStringLiteral("复制"), self_cred_panel_);
-    copy_id_btn->setProperty("class", "SecondaryBtn");
+    auto make_icon_btn = [this](const char* icon, const QString& tip) {
+        auto* b = new QPushButton(self_cred_panel_);
+        b->setProperty("class", "TopIconBtn");
+        b->setFixedSize(28, 28);
+        b->setIcon(MakeVectorIcon(icon, QColor(78, 84, 90), 16));
+        b->setIconSize(QSize(16, 16));
+        b->setToolTip(tip);
+        return b;
+    };
+    auto* copy_id_btn = make_icon_btn("copy", QStringLiteral("复制控制码"));
     connect(copy_id_btn, &QPushButton::clicked, this, [this, copy_id_btn]() {
         CopyWithFeedback(device_id_, copy_id_btn, QStringLiteral("✓ 已复制"));
     });
@@ -1999,7 +2096,7 @@ void MainWindow::BuildUi() {
 
     cred_row->addSpacing(12);
 
-    auto* pwd_cap = new QLabel(QStringLiteral("连接密码:"), self_cred_panel_);
+    auto* pwd_cap = new QLabel(QStringLiteral("密码"), self_cred_panel_);
     pwd_cap->setProperty("class", "Muted");
     cred_row->addWidget(pwd_cap);
 
@@ -2007,15 +2104,13 @@ void MainWindow::BuildUi() {
     password_edit_->setFixedWidth(96);
     cred_row->addWidget(password_edit_);
 
-    auto* copy_pwd_btn = new QPushButton(QStringLiteral("复制密码"), self_cred_panel_);
-    copy_pwd_btn->setProperty("class", "SecondaryBtn");
+    auto* copy_pwd_btn = make_icon_btn("copy", QStringLiteral("复制密码"));
     connect(copy_pwd_btn, &QPushButton::clicked, this, [this, copy_pwd_btn]() {
         CopyWithFeedback(password_edit_->text(), copy_pwd_btn, QStringLiteral("✓ 已复制"));
     });
     cred_row->addWidget(copy_pwd_btn);
 
-    auto* rand_pwd_btn = new QPushButton(QStringLiteral("刷新"), self_cred_panel_);
-    rand_pwd_btn->setProperty("class", "SecondaryBtn");
+    auto* rand_pwd_btn = make_icon_btn("refresh", QStringLiteral("换一个随机密码"));
     connect(rand_pwd_btn, &QPushButton::clicked, this, [this]() {
         password_edit_->setText(GeneratePassword());
         SaveSettings();
@@ -2034,8 +2129,8 @@ void MainWindow::BuildUi() {
         QString combined = QStringLiteral("设备ID: %1  密码: %2").arg(device_id_, password_edit_->text());
         CopyWithFeedback(combined, copy_both_btn, QStringLiteral("✓ 已复制"));
     });
-    cred_row->addWidget(copy_both_btn);
     cred_row->addStretch(1);
+    cred_row->addWidget(copy_both_btn);
     scp->addLayout(cred_row);
 
     connect(password_edit_, &QLineEdit::editingFinished, this, [this]() {
@@ -2068,7 +2163,7 @@ void MainWindow::BuildUi() {
     scp->addLayout(tog_row);
 
     hp_lay->addWidget(self_cred_panel_);
-    hp_lay->addStretch(1);
+    hp_lay->addStretch(0);
     hero_scroll->setWidget(hero_page);
     pages_->addWidget(hero_scroll);
 
@@ -2076,7 +2171,7 @@ void MainWindow::BuildUi() {
     auto* assist_page = new QWidget(pages_);
     assist_page->setProperty("page", true);
     auto* assist_lay = new QVBoxLayout(assist_page);
-    assist_lay->setContentsMargins(34, 24, 34, 22);
+    assist_lay->setContentsMargins(40, 24, 40, 24);
     assist_lay->setSpacing(14);
 
     // Compact self control code bar on Assist page too
@@ -2172,8 +2267,9 @@ void MainWindow::BuildUi() {
 
     auto* hist_scroll = new QScrollArea(hist_card);
     hist_scroll->setWidgetResizable(true);
+    hist_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     auto* hist_holder = new QWidget(hist_scroll);
-    hist_holder->setStyleSheet("background:transparent;");
+    hist_holder->setProperty("page", true); // transparent via theme; an unscoped sheet here would cascade into the buttons
     history_cards_layout_ = new QVBoxLayout(hist_holder);
     history_cards_layout_->setContentsMargins(0, 0, 4, 0);
     history_cards_layout_->setSpacing(8);
@@ -2187,7 +2283,7 @@ void MainWindow::BuildUi() {
     auto* fav_page = new QWidget(pages_);
     fav_page->setProperty("page", true);
     auto* fav_lay = new QVBoxLayout(fav_page);
-    fav_lay->setContentsMargins(34, 24, 34, 22);
+    fav_lay->setContentsMargins(40, 24, 40, 24);
     fav_lay->setSpacing(14);
 
     auto* fav_card = new QFrame(fav_page);
@@ -2202,8 +2298,9 @@ void MainWindow::BuildUi() {
 
     auto* fav_scroll = new QScrollArea(fav_card);
     fav_scroll->setWidgetResizable(true);
+    fav_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     auto* fav_holder = new QWidget(fav_scroll);
-    fav_holder->setStyleSheet("background:transparent;");
+    fav_holder->setProperty("page", true); // transparent via theme; an unscoped sheet here would cascade into the buttons
     fav_cards_layout_ = new QVBoxLayout(fav_holder);
     fav_cards_layout_->setContentsMargins(0, 0, 4, 0);
     fav_cards_layout_->setSpacing(8);
@@ -2217,12 +2314,13 @@ void MainWindow::BuildUi() {
     auto* set_scroll = new QScrollArea(pages_);
     set_scroll->setWidgetResizable(true);
     set_scroll->setFrameShape(QFrame::NoFrame);
-    set_scroll->setStyleSheet("QScrollArea { background:#FFFFFF; border:none; }");
+    set_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    set_scroll->viewport()->setAutoFillBackground(false);
 
     auto* set_page = new QWidget(set_scroll);
     set_page->setProperty("page", true);
     auto* set_lay = new QVBoxLayout(set_page);
-    set_lay->setContentsMargins(34, 24, 34, 26);
+    set_lay->setContentsMargins(40, 24, 40, 24);
     set_lay->setSpacing(16);
 
     auto* set_card = new QFrame(set_page);
@@ -2394,7 +2492,7 @@ void MainWindow::BuildUi() {
     auto* log_page = new QWidget(pages_);
     log_page->setProperty("page", true);
     auto* log_lay = new QVBoxLayout(log_page);
-    log_lay->setContentsMargins(34, 24, 34, 22);
+    log_lay->setContentsMargins(40, 24, 40, 24);
     log_lay->setSpacing(10);
 
     auto* log_hdr = new QHBoxLayout();
@@ -2427,6 +2525,7 @@ void MainWindow::onSwitchPage(int index) {
         b->setProperty("active", on);
         b->style()->unpolish(b);
         b->style()->polish(b);
+        b->update();
     };
     set_active(nav_all_devices_btn_, false);
     set_active(nav_assist_btn_, index == 1);
@@ -2452,6 +2551,12 @@ void MainWindow::onSelectSidebarDevice(const QString& dev_id) {
 void MainWindow::RefreshSelectedDeviceHero() {
     bool is_self = (selected_device_id_ == kSelfDeviceKey);
     self_cred_panel_->setVisible(is_self);
+    const bool session_active = is_self
+        ? remote_host_.IsRunning()
+        : (video_window_ && video_window_->TargetId() == selected_device_id_);
+    hero_banner_->setVisible(session_active);
+    hero_center_status_lbl_->setVisible(session_active);
+    hero_device_name_->setToolTip(QString());
 
     // Load cached desktop cover image for the selected device into HeroBackdropWidget
     if (auto* hb = dynamic_cast<HeroBackdropWidget*>(hero_backdrop_)) {
@@ -2467,7 +2572,7 @@ void MainWindow::RefreshSelectedDeviceHero() {
         QString host_name = QSysInfo::machineHostName();
         hero_device_name_->setText(host_name);
         hero_status_pill_->setText(signal_client_.IsConnected()
-            ? QStringLiteral("<span style='color:#22C55E;'>●</span>&nbsp;在线")
+            ? QStringLiteral("<span style='color:#0EFFAF;'>●</span>&nbsp;在线")
             : QStringLiteral("<span style='color:#9CA3AF;'>●</span>&nbsp;离线"));
 
         if (remote_host_.IsRunning()) {
@@ -2483,8 +2588,7 @@ void MainWindow::RefreshSelectedDeviceHero() {
             hero_banner_tag_->setText(QStringLiteral("已就绪"));
             hero_banner_lbl_->setText(QStringLiteral("本机控制码 %1 · 允许远程控制已开启").arg(FormatDeviceId(device_id_)));
             hero_banner_btn_->setText(QStringLiteral("复制控制码"));
-            hero_center_status_lbl_->setText(QStringLiteral("本机已准备就绪，可复制控制码或发起远程控制"));
-            hero_primary_btn_->setText(QStringLiteral("控制其他设备"));
+            hero_primary_btn_->setText(QStringLiteral("控制其他设备  →"));
         }
         RebuildQuickLaunchPanel();
         return;
@@ -2496,7 +2600,7 @@ void MainWindow::RefreshSelectedDeviceHero() {
     }
     QString title = cur.alias.isEmpty() ? QStringLiteral("设备 %1").arg(cur.device_id) : cur.alias;
     hero_device_name_->setText(title);
-    hero_status_pill_->setText(QStringLiteral("<span style='color:#22C55E;'>●</span>&nbsp;在线"));
+    hero_status_pill_->setText(QStringLiteral("<span style='color:#0EFFAF;'>●</span>&nbsp;在线"));
 
     bool viewing_this = (video_window_ && video_window_->TargetId() == cur.device_id);
     if (viewing_this) {
@@ -2510,8 +2614,8 @@ void MainWindow::RefreshSelectedDeviceHero() {
         hero_banner_lbl_->setText(QStringLiteral("设备 ID: %1  ·  最近连接: %2")
             .arg(FormatDeviceId(cur.device_id), cur.last_connected.isEmpty() ? QStringLiteral("从未") : cur.last_connected));
         hero_banner_btn_->setText(QStringLiteral("复制控制码"));
-        hero_center_status_lbl_->setText(QStringLiteral("点击画面或下方按钮一键进入远端桌面"));
-        hero_primary_btn_->setText(QStringLiteral("进入桌面 →"));
+        hero_device_name_->setToolTip(hero_banner_lbl_->text());
+        hero_primary_btn_->setText(QStringLiteral("进入桌面  →"));
     }
     RebuildQuickLaunchPanel();
 }
@@ -2718,6 +2822,9 @@ void MainWindow::onTriggerDeviceTool(PendingToolAction act,
 }
 
 void MainWindow::LoadSettings() {
+    // Setting widget values below fires their change signals; saving at that point would
+    // overwrite the stored device list before it has been read.
+    loading_settings_ = true;
     QSettings s("OpenRemote", QString("Client_%1").arg(profile_name_));
     device_id_ = s.value("device_id").toString();
     if (device_id_.isEmpty()) {
@@ -2775,9 +2882,11 @@ void MainWindow::LoadSettings() {
             }
         }
     }
+    loading_settings_ = false;
 }
 
 void MainWindow::SaveSettings() {
+    if (loading_settings_) return;
     QSettings s("OpenRemote", QString("Client_%1").arg(profile_name_));
     s.setValue("device_id", device_id_);
     s.setValue("password", password_edit_->text());
@@ -2926,6 +3035,8 @@ void MainWindow::RebuildDeviceViews() {
         add_sidebar_item(d.device_id, label, true, viewing, is_mac);
     }
     sidebar_devices_layout_->addStretch(1);
+    // Exactly fit the rows (up to 7), then scroll
+    sidebar_devices_scroll_->setFixedHeight(40 * std::min(7, static_cast<int>(saved_devices_.size()) + 1));
 
     // 2. Rebuild History & Favorites Cards
     auto make_card = [this](const SavedDevice& d, QWidget* parent) -> QFrame* {
@@ -2947,6 +3058,9 @@ void MainWindow::RebuildDeviceViews() {
             : QStringLiteral("%1   (%2)").arg(d.alias, FormatDeviceId(d.device_id));
         auto* t_lbl = new QLabel(title, card);
         t_lbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        t_lbl->setToolTip(title);
+        // A long alias must not widen the card past the viewport and push the buttons out of reach
+        t_lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         t_lbl->setStyleSheet("color:#181D26; font-size:14px; font-weight:700; background:transparent;");
         info->addWidget(t_lbl);
 
@@ -2961,22 +3075,28 @@ void MainWindow::RebuildDeviceViews() {
         connect(star_btn, &QPushButton::clicked, this, [this, id = d.device_id]() { ToggleFavoriteDevice(id); });
         row->addWidget(star_btn);
 
-        auto* copy_btn = new QPushButton(QStringLiteral("复制ID"), card);
-        copy_btn->setProperty("class", "SecondaryBtn");
-        connect(copy_btn, &QPushButton::clicked, this, [this, id = d.device_id, copy_btn]() {
-            CopyWithFeedback(id, copy_btn, QStringLiteral("✓ 已复制"));
+        auto* more_btn = new QPushButton(card);
+        more_btn->setProperty("class", "TopIconBtn");
+        more_btn->setFixedSize(30, 30);
+        more_btn->setIcon(MakeVectorIcon("more", QColor(78, 84, 90), 16));
+        more_btn->setIconSize(QSize(16, 16));
+        more_btn->setToolTip(QStringLiteral("更多操作"));
+        connect(more_btn, &QPushButton::clicked, this, [this, dev_id = d.device_id, more_btn]() {
+            // The cards can be rebuilt while the menu is open, destroying this button and its captures
+            MainWindow* self = this;
+            const QString id = dev_id;
+            QPointer<QPushButton> btn(more_btn);
+            QMenu menu(self);
+            QAction* copy_act = menu.addAction(QStringLiteral("复制设备 ID"));
+            QAction* rename_act = menu.addAction(QStringLiteral("重命名设备备注"));
+            menu.addSeparator();
+            QAction* del_act = menu.addAction(QStringLiteral("从列表删除"));
+            QAction* chosen = menu.exec(more_btn->mapToGlobal(QPoint(0, more_btn->height() + 4)));
+            if (chosen == copy_act) self->CopyWithFeedback(id, btn);
+            else if (chosen == rename_act) self->RenameDevice(id);
+            else if (chosen == del_act) self->DeleteDevice(id);
         });
-        row->addWidget(copy_btn);
-
-        auto* edit_btn = new QPushButton(QStringLiteral("备注"), card);
-        edit_btn->setProperty("class", "SecondaryBtn");
-        connect(edit_btn, &QPushButton::clicked, this, [this, id = d.device_id]() { RenameDevice(id); });
-        row->addWidget(edit_btn);
-
-        auto* del_btn = new QPushButton(QStringLiteral("删除"), card);
-        del_btn->setProperty("class", "DangerBtn");
-        connect(del_btn, &QPushButton::clicked, this, [this, id = d.device_id]() { DeleteDevice(id); });
-        row->addWidget(del_btn);
+        row->addWidget(more_btn);
 
         auto* go_btn = new QPushButton(QStringLiteral("进入桌面"), card);
         go_btn->setProperty("class", "PrimaryBtn");
@@ -3203,6 +3323,8 @@ void MainWindow::onLocalClipboardChanged() {
 void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
     if (!allow_control_chk_->isChecked()) {
         onAppendLog(QStringLiteral("[被控] 已拒绝来自 %1 的远控请求").arg(info.peer_id));
+        signal_client_.SendDisconnect(info.session_id, info.peer_id,
+                                      QStringLiteral("被控端已关闭「允许被远控」开关"));
         return;
     }
 
@@ -3269,16 +3391,27 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
     active_host_session_id_ = info.session_id;
     active_host_peer_id_ = info.peer_id;
 
-    bool ok = remote_host_.Start(&host_transport_, info.candidates, cfg,
-        [this](const std::string& utf8_text) {
-            QString qtext = QString::fromUtf8(utf8_text.data(), static_cast<qsizetype>(utf8_text.size()));
-            QMetaObject::invokeMethod(this, [this, qtext]() {
-                if (!auto_clip_chk_->isChecked() || qtext.isEmpty() || qtext == last_host_clip_) return;
-                last_host_clip_ = qtext;
-                ignore_next_host_clip_ = true;
-                QApplication::clipboard()->setText(qtext);
-            }, Qt::QueuedConnection);
-        });
+    bool ok = false;
+    auto clip_cb = [this](const std::string& utf8_text) {
+        QString qtext = QString::fromUtf8(utf8_text.data(), static_cast<qsizetype>(utf8_text.size()));
+        QMetaObject::invokeMethod(this, [this, qtext]() {
+            if (!auto_clip_chk_->isChecked() || qtext.isEmpty() || qtext == last_host_clip_) return;
+            last_host_clip_ = qtext;
+            ignore_next_host_clip_ = true;
+            QApplication::clipboard()->setText(qtext);
+        }, Qt::QueuedConnection);
+    };
+#ifdef __APPLE__
+    for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
+        if (attempt > 0) {
+            power_mgr_.WakeDisplay();
+            QThread::msleep(350);
+        }
+        ok = remote_host_.Start(&host_transport_, info.candidates, cfg, clip_cb);
+    }
+#else
+    ok = remote_host_.Start(&host_transport_, info.candidates, cfg, clip_cb);
+#endif
 
     if (ok) {
         selected_device_id_ = kSelfDeviceKey;
@@ -3288,11 +3421,20 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
         onAppendLog(QStringLiteral("[被控] 推流引擎已启动（硬件光标同步 + 多屏 + 隐私屏 + 自动剪贴板）"));
     } else {
         power_mgr_.SetKeepDisplayAwake(false);
-        onAppendLog(QStringLiteral("[被控] 推流引擎启动失败！"));
+        QString reason = QStringLiteral("被控端屏幕采集或编码器初始化失败");
+#ifdef __APPLE__
+        if (!HasMacScreenRecordingPermission()) {
+            reason = QStringLiteral("被控端 macOS 缺少「屏幕录制」权限（更新后请在系统设置重新勾选并重启）");
+        } else {
+            reason = QStringLiteral("被控端 macOS 屏幕采集初始化失败（请确认已授予屏幕录制权限且屏幕已唤醒）");
+        }
+#endif
+        onAppendLog(QStringLiteral("[被控] 推流引擎启动失败：%1").arg(reason));
+        signal_client_.SendDisconnect(info.session_id, info.peer_id, reason);
     }
 }
 
-void MainWindow::onPeerDisconnected(const QString& session_id) {
+void MainWindow::onPeerDisconnected(const QString& session_id, const QString& reason) {
     if (session_id == active_host_session_id_ && remote_host_.IsRunning()) {
         remote_host_.Stop();
         power_mgr_.SetKeepDisplayAwake(false);
@@ -3305,6 +3447,10 @@ void MainWindow::onPeerDisconnected(const QString& session_id) {
     }
     if (video_window_ && video_window_->SessionId() == session_id) {
         video_window_->close();
+        if (!reason.isEmpty()) {
+            onAppendLog(QStringLiteral("[主控] 被控端返回断开原因: %1").arg(reason));
+            QMessageBox::warning(this, QStringLiteral("远程连接失败"), reason);
+        }
     }
 }
 

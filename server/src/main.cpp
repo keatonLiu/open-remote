@@ -453,6 +453,7 @@ void handle_signal_client(sock_t csock, sockaddr_in peer_addr, uint16_t relay_po
             } else if (mtype == "disconnect") {
                 std::string target_id = json_get_str(line, "target_id");
                 std::string session_id = json_get_str(line, "session_id");
+                std::string reason = json_get_str(line, "reason");
                 std::shared_ptr<DeviceInfo> target;
                 {
                     std::lock_guard<std::mutex> lk(g_dev_mtx);
@@ -461,7 +462,11 @@ void handle_signal_client(sock_t csock, sockaddr_in peer_addr, uint16_t relay_po
                 }
                 if (target) {
                     std::ostringstream oss;
-                    oss << "{\"type\":\"peer_disconnected\",\"session_id\":\"" << json_escape(session_id) << "\"}\n";
+                    oss << "{\"type\":\"peer_disconnected\",\"session_id\":\"" << json_escape(session_id) << "\"";
+                    if (!reason.empty()) {
+                        oss << ",\"reason\":\"" << json_escape(reason) << "\"";
+                    }
+                    oss << "}\n";
                     send_line(target, oss.str());
                 }
             }

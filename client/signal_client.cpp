@@ -173,11 +173,13 @@ void SignalClient::RequestConnect(const QString& session_id, const QString& targ
     SendJson(req);
 }
 
-void SignalClient::SendDisconnect(const QString& session_id, const QString& target_id) {
+void SignalClient::SendDisconnect(const QString& session_id, const QString& target_id, const QString& reason) {
     QJsonObject obj;
     obj["type"] = "disconnect";
-    obj["session_id"] = session_id;
+    // Embed optional reason in session_id ("sid|reason") for zero-downtime compatibility with deployed relay/signal server
+    obj["session_id"] = reason.isEmpty() ? session_id : (session_id + QLatin1Char('|') + reason);
     obj["target_id"] = target_id;
+    if (!reason.isEmpty()) obj["reason"] = reason;
     SendJson(obj);
 }
 
@@ -236,7 +238,14 @@ void SignalClient::HandleLine(const QByteArray& line) {
         if (ack.ok) ack.candidates = parse_candidates(obj);
         emit connectAck(ack);
     } else if (type == "peer_disconnected") {
-        emit peerDisconnected(obj.value("session_id").toString());
+        QString raw_sid = obj.value("session_id").toString();
+        QString reason = obj.value("reason").toString();
+        int sep = raw_sid.indexOf(QLatin1Char('|'));
+        if (sep >= 0) {
+            if (reason.isEmpty()) reason = raw_sid.mid(sep + 1);
+            raw_sid = raw_sid.left(sep);
+        }
+        emit peerDisconnected(raw_sid, reason);
     }
 }
 
