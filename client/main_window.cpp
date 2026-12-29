@@ -38,6 +38,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QThread>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
@@ -625,6 +626,14 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     connect(&host_stats_timer_, &QTimer::timeout, this, &MainWindow::onHostStatsTick);
     host_stats_timer_.start();
 
+    UpdatePowerAssertion();
+    power_mgr_.StartWakeObserver([this]() {
+        QMetaObject::invokeMethod(this, [this]() {
+            onAppendLog(QStringLiteral("[电源] 检测到系统/屏幕唤醒，立即刷新 NAT 映射并重连信令..."));
+            onProbeAndRegister();
+        }, Qt::QueuedConnection);
+    });
+
     QTimer::singleShot(150, this, &MainWindow::onProbeAndRegister);
 #ifdef _WIN32
     QTimer::singleShot(350, this, [this]() {
@@ -655,12 +664,21 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
 
 MainWindow::~MainWindow() {
     SaveSettings();
+    power_mgr_.StopWakeObserver();
+    power_mgr_.SetKeepDisplayAwake(false);
+    power_mgr_.SetPreventSystemSleep(false);
     if (video_window_) {
         video_window_->close();
         video_window_ = nullptr;
     }
     remote_host_.Stop();
     signal_client_.DisconnectFromServer();
+}
+
+void MainWindow::UpdatePowerAssertion() {
+    bool keep_online = allow_control_chk_ && allow_control_chk_->isChecked() &&
+                       prevent_sleep_chk_ && prevent_sleep_chk_->isChecked();
+    power_mgr_.SetPreventSystemSleep(keep_online);
 }
 
 QString MainWindow::GenerateDeviceId() const {
@@ -1213,6 +1231,7 @@ void MainWindow::BuildUi() {
     tog_row->setSpacing(18);
     allow_control_chk_ = new QCheckBox(QStringLiteral("允许被远控"), self_cred_panel_);
     allow_control_chk_->setChecked(true);
+    connect(allow_control_chk_, &QCheckBox::toggled, this, [this](bool) { UpdatePowerAssertion(); });
     allow_input_chk_ = new QCheckBox(QStringLiteral("允许键鼠操作"), self_cred_panel_);
     allow_input_chk_->setChecked(true);
     connect(allow_input_chk_, &QCheckBox::toggled, this, [this](bool on) { remote_host_.SetAllowInput(on); });
@@ -1426,6 +1445,15 @@ void MainWindow::BuildUi() {
     fec_chk_->setChecked(true);
     form->addRow(QStringLiteral("弱网抗丢包:"), fec_chk_);
 
+    prevent_sleep_chk_ = new QCheckBox(QStringLiteral("阻止系统自动休眠（息屏时保持在线可被控，推荐）"), set_card);
+    prevent_sleep_chk_->setChecked(true);
+    prevent_sleep_chk_->setToolTip(QStringLiteral("允许显示器正常息屏节能，但阻止系统断网休眠与 macOS App Nap，来电时自动唤醒屏幕"));
+    connect(prevent_sleep_chk_, &QCheckBox::toggled, this, [this](bool) {
+        UpdatePowerAssertion();
+        SaveSettings();
+    });
+    form->addRow(QStringLiteral("电源保活:"), prevent_sleep_chk_);
+
     sc_lay->addLayout(form);
 
     auto* apply_row = new QHBoxLayout();
@@ -1618,6 +1646,7 @@ void MainWindow::LoadSettings() {
     stun2_port_spin_->setValue(s.value("stun2_port", kDefaultStunPort2).toInt());
     relay_port_spin_->setValue(s.value("relay_port", kDefaultRelayPort).toInt());
     fec_chk_->setChecked(s.value("fec_enabled", true).toBool());
+    prevent_sleep_chk_->setChecked(s.value("prevent_sleep", true).toBool());
     auto_clip_chk_->setChecked(s.value("auto_clipboard", true).toBool());
     default_privacy_chk_->setChecked(s.value("default_privacy", false).toBool());
 
@@ -1663,6 +1692,7 @@ void MainWindow::SaveSettings() {
     s.setValue("stun2_port", stun2_port_spin_->value());
     s.setValue("relay_port", relay_port_spin_->value());
     s.setValue("fec_enabled", fec_chk_->isChecked());
+    s.setValue("prevent_sleep", prevent_sleep_chk_->isChecked());
     s.setValue("auto_clipboard", auto_clip_chk_->isChecked());
     s.setValue("default_privacy", default_privacy_chk_->isChecked());
     s.setValue("init_bitrate_kbps", init_quality_combo_->currentData().toInt());
@@ -2108,6 +2138,14 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
     }
 #endif
 
+    // Wake sleeping display & hold display-awake assertion for the duration of the remote session
+    power_mgr_.WakeDisplay();
+    power_mgr_.SetKeepDisplayAwake(true);
+#ifdef __APPLE__
+    // Give macOS WindowServer a brief moment to bring display-off surfaces back online for ScreenCaptureKit
+    QThread::msleep(180);
+#endif
+
     active_host_session_id_ = info.session_id;
     active_host_peer_id_ = info.peer_id;
 
@@ -2128,6 +2166,7 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
         RefreshSelectedDeviceHero();
         onAppendLog(QStringLiteral("[被控] 推流引擎已启动（硬件光标同步 + 多屏 + 隐私屏 + 自动剪贴板）"));
     } else {
+        power_mgr_.SetKeepDisplayAwake(false);
         onAppendLog(QStringLiteral("[被控] 推流引擎启动失败！"));
     }
 }
@@ -2135,6 +2174,7 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
 void MainWindow::onPeerDisconnected(const QString& session_id) {
     if (session_id == active_host_session_id_ && remote_host_.IsRunning()) {
         remote_host_.Stop();
+        power_mgr_.SetKeepDisplayAwake(false);
         active_host_session_id_.clear();
         active_host_peer_id_.clear();
         RebuildDeviceViews();
@@ -2150,6 +2190,7 @@ void MainWindow::onKickHostSession() {
     if (remote_host_.IsRunning()) {
         signal_client_.SendDisconnect(active_host_session_id_, active_host_peer_id_);
         remote_host_.Stop();
+        power_mgr_.SetKeepDisplayAwake(false);
         active_host_session_id_.clear();
         active_host_peer_id_.clear();
         RebuildDeviceViews();

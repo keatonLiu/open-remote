@@ -48,6 +48,17 @@ void SignalClient::DisconnectFromServer() {
     socket_.abort();
 }
 
+void SignalClient::ForceReconnect() {
+    if (!auto_reconnect_ || host_.isEmpty()) return;
+    heartbeat_timer_.stop();
+    reconnect_timer_.stop();
+    socket_.abort();
+    rx_buf_.clear();
+    emit connectionStateChanged(false);
+    emit logMessage(QStringLiteral("[信令] 检测到系统唤醒/网络恢复，立即重连信令服务器..."));
+    socket_.connectToHost(host_, port_);
+}
+
 void SignalClient::SendJson(const QJsonObject& obj) {
     if (socket_.state() != QAbstractSocket::ConnectedState) return;
     QByteArray line = QJsonDocument(obj).toJson(QJsonDocument::Compact);
@@ -57,6 +68,8 @@ void SignalClient::SendJson(const QJsonObject& obj) {
 }
 
 void SignalClient::onSocketConnected() {
+    socket_.setSocketOption(QAbstractSocket::KeepAliveOption, 1);
+    last_rx_timer_.restart();
     emit connectionStateChanged(true);
     heartbeat_timer_.start();
     emit logMessage(QStringLiteral("[信令] TCP 已连接，注册本机设备 %1 (NAT: %2)").arg(device_id_, nat_type_));
@@ -93,6 +106,13 @@ void SignalClient::onSocketError(QAbstractSocket::SocketError) {
 }
 
 void SignalClient::onHeartbeat() {
+    // Detect half-open / zombie TCP sockets after OS sleep or Wi-Fi drop:
+    // Server replies {"type":"pong"} to every 10s ping; if silent > 28s, abort & reconnect immediately!
+    if (last_rx_timer_.isValid() && last_rx_timer_.elapsed() > 28000) {
+        emit logMessage(QStringLiteral("[信令] 心跳响应超时（休眠/网络切换导致僵尸连接），立即重连..."));
+        ForceReconnect();
+        return;
+    }
     QJsonObject ping;
     ping["type"] = "ping";
     SendJson(ping);
@@ -162,6 +182,7 @@ void SignalClient::SendDisconnect(const QString& session_id, const QString& targ
 }
 
 void SignalClient::onSocketReadyRead() {
+    last_rx_timer_.restart();
     rx_buf_.append(socket_.readAll());
     int nl = -1;
     while ((nl = rx_buf_.indexOf('\n')) >= 0) {

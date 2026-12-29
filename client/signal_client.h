@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QJsonObject>
 #include <QObject>
 #include <QStringList>
@@ -44,6 +45,7 @@ public:
                         int fps, int bitrate_kbps);
     void SendDisconnect(const QString& session_id, const QString& target_id);
     void DisconnectFromServer();
+    void ForceReconnect();
 
     bool IsConnected() const { return socket_.state() == QAbstractSocket::ConnectedState; }
     QString ServerHost() const { return host_; }
@@ -71,6 +73,7 @@ private:
     QTcpSocket socket_;
     QTimer heartbeat_timer_;
     QTimer reconnect_timer_;
+    QElapsedTimer last_rx_timer_;
     QByteArray rx_buf_;
 
     QString host_;

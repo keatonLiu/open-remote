@@ -14,6 +14,7 @@
 #include <QVBoxLayout>
 #include <QVector>
 
+#include "power_manager.h"
 #include "remote_host.h"
 #include "signal_client.h"
 #include "udp_transport.h"
@@ -56,6 +57,7 @@ private:
     void BuildUi();
     void LoadSettings();
     void SaveSettings();
+    void UpdatePowerAssertion();
     void SaveDevicesStore();
     void UpsertDeviceRecord(const QString& dev_id, const QString& pwd, const QString& alias, bool mark_favorite_if_new);
     void ToggleFavoriteDevice(const QString& dev_id);
@@ -82,6 +84,7 @@ private:
     UdpP2PTransport viewer_transport_;
     RemoteHost remote_host_;
     SignalClient signal_client_;
+    PowerManager power_mgr_;
 
     QString active_host_session_id_;
     QString active_host_peer_id_;
@@ -145,6 +148,7 @@ private:
     QSpinBox* relay_port_spin_ = nullptr;
     QComboBox* max_res_combo_ = nullptr;
     QCheckBox* fec_chk_ = nullptr;
+    QCheckBox* prevent_sleep_chk_ = nullptr;
     QLabel* endpoint_detail_lbl_ = nullptr;
 
     // Page 4: Logs

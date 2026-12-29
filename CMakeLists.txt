@@ -82,13 +82,14 @@ if(WIN32 OR APPLE)
             engine/dxgi_capturer.cpp
             engine/mf_h264_codec.cpp
             engine/input_injector.cpp
+            engine/power_manager_win.cpp
             engine/privacy_screen_win.cpp
             windows/app.rc
         )
         target_compile_definitions(OpenRemote PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(OpenRemote PRIVATE
             Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network
-            ws2_32 iphlpapi d3d11 dxgi gdi32 user32 mfplat mfuuid wmcodecdspuuid ole32
+            ws2_32 iphlpapi powrprof d3d11 dxgi gdi32 user32 mfplat mfuuid wmcodecdspuuid ole32
         )
 
         # Automated end-to-end selftest (Windows)
@@ -118,6 +119,7 @@ if(WIN32 OR APPLE)
             engine/mac_permissions.mm
             engine/mac_virtual_display.mm
             engine/mac_wallpaper.mm
+            engine/power_manager_mac.mm
             engine/privacy_screen_mac.mm
         )
         set_source_files_properties(
@@ -126,6 +128,7 @@ if(WIN32 OR APPLE)
             engine/mac_permissions.mm
             engine/mac_virtual_display.mm
             engine/mac_wallpaper.mm
+            engine/power_manager_mac.mm
             engine/privacy_screen_mac.mm
             PROPERTIES COMPILE_FLAGS "-fobjc-arc")
         set_target_properties(OpenRemote PROPERTIES
@@ -147,6 +150,7 @@ if(WIN32 OR APPLE)
             "-framework VideoToolbox"
             "-framework ApplicationServices"
             "-framework Carbon"
+            "-framework IOKit"
         )
     endif()
 
