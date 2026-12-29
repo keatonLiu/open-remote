@@ -35,6 +35,7 @@ struct StreamFrameBox {
     uint64_t consumed_seq = 0;
     uint64_t cb_count = 0;
     uint64_t last_stat_us = 0;
+    uint64_t started_us = 0;
     std::atomic<bool> alive{true};
     std::atomic<bool> stream_failed{false};
     std::vector<uint8_t> bgra;
@@ -479,8 +480,14 @@ struct MacScreenCapturer::Impl {
             Logf("MacCap", "startCapture FAILED id=%u err=%s",
                  static_cast<unsigned>(chosen.display_id),
                  startErr ? startErr.localizedDescription.UTF8String : "timeout");
+            box->alive.store(false);
+            if (!startErr) {
+                // Timed out rather than refused: make sure a late start does not leave an orphan stream running
+                [st stopCaptureWithCompletionHandler:^(NSError* _Nullable) {}];
+            }
             return false;
         }
+        box->started_us = NowUs();
 
         CGRect b = CGDisplayBounds(chosen.display_id);
         DisplayRect fresh_rect{};
@@ -589,14 +596,56 @@ std::vector<DisplayRect> MacScreenCapturer::EnumerateDisplays() const {
     return out;
 }
 
-bool MacScreenCapturer::Initialize(int output_index) {
-    Shutdown();
-
+void MacScreenCapturer::PrepareSession() {
+    output_index_ = 0; // every session starts on the primary display
     if (!CGPreflightScreenCaptureAccess()) {
         CGRequestScreenCaptureAccess();
     }
-
     impl_->RegisterReconfig();
+}
+
+bool MacScreenCapturer::HasPermission() {
+    return CGPreflightScreenCaptureAccess();
+}
+
+bool MacScreenCapturer::IsDisplayUnavailable() {
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(0, nullptr, &count) != kCGErrorSuccess || count == 0) return true;
+    return CGDisplayIsAsleep(CGMainDisplayID());
+}
+
+void MacScreenCapturer::RequestRestart() {
+    if (!impl_) return;
+    impl_->topology_dirty_us.store(NowUs());
+    impl_->topology_dirty.store(true);
+}
+
+bool MacScreenCapturer::NeedsRecovery() const {
+    std::shared_ptr<StreamFrameBox> box;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mtx);
+        box = impl_->active_box;
+    }
+    if (!box || box->stream_failed.load()) return true;
+    // A healthy stream delivers its first frame at once, even on a static screen; a sleeping display never does
+    std::lock_guard<std::mutex> blk(box->mtx);
+    return box->seq == 0 && NowUs() - box->started_us > 2500000ULL;
+}
+
+bool MacScreenCapturer::Recover(uint32_t preferred_display_id) {
+    uint32_t target = preferred_display_id;
+    if (target == 0) {
+        std::lock_guard<std::mutex> lk(impl_->mtx);
+        target = impl_->active_display_id;
+    }
+    impl_->topology_dirty.store(false);
+    if (!impl_->RefreshDisplayTable()) return false;
+    return impl_->StartStreamForTarget(target, output_index_, output_index_, width_, height_, active_rect_);
+}
+
+bool MacScreenCapturer::Initialize(int output_index) {
+    Shutdown();
+    PrepareSession();
     impl_->topology_dirty.store(false);
     if (!impl_->RefreshDisplayTable()) return false;
     return impl_->StartStreamForTarget(0, output_index, output_index_, width_, height_, active_rect_);
@@ -676,7 +725,11 @@ bool MacScreenCapturer::ConsumeTopologyChanged() {
         keep_id = impl_->active_display_id;
     }
     Logf("MacCap", "Topology change settled; refreshing displays (keeping active_display_id=%u)", keep_id);
-    if (!impl_->RefreshDisplayTable()) return false;
+    if (!impl_->RefreshDisplayTable()) {
+        // Displays are momentarily gone (sleep / hot-plug): drop the stream so NeedsRecovery() keeps retrying
+        impl_->StopActiveStream();
+        return false;
+    }
     return impl_->StartStreamForTarget(keep_id, output_index_, output_index_, width_, height_, active_rect_);
 }
 
@@ -704,12 +757,7 @@ bool MacScreenCapturer::Capture(CapturedFrame& out_frame, int timeout_ms, bool f
     }
     if (!box) return false;
 
-    if (box->stream_failed.load()) {
-        Logf("MacCap", "Active SCStream failed; triggering auto-recovery for displayID=%u", box->display_id);
-        impl_->topology_dirty_us.store(0);
-        impl_->topology_dirty.store(true);
-        return false;
-    }
+    if (box->stream_failed.load()) return false; // the host sees NeedsRecovery() and restarts the stream
 
     std::unique_lock<std::mutex> lk(box->mtx);
     bool got_new = box->cv.wait_for(

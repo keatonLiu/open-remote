@@ -46,8 +46,13 @@ public:
     using ServiceCallback = std::function<void(uint8_t svc_id, uint8_t op, uint32_t stream_id,
                                                const uint8_t* data, size_t len)>;
 
+    using HostStatusCallback = std::function<void(const HostStatusPayload& status)>;
+
     RemoteViewer();
     ~RemoteViewer();
+
+    // Set before Start()
+    void SetHostStatusCallback(HostStatusCallback cb) { on_host_status_ = std::move(cb); }
 
     bool Start(UdpP2PTransport* transport, const PeerCandidates& peer,
                FrameCallback on_frame,
@@ -109,6 +114,7 @@ private:
     CursorShapeCallback on_cursor_;
     StreamMetaCallback on_meta_;
     WallpaperCallback on_wallpaper_;
+    HostStatusCallback on_host_status_;
     std::mutex svc_cb_mtx_;
     ServiceCallback on_svc_;
     ReliableChannel svc_channel_;

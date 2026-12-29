@@ -36,6 +36,14 @@ public:
     bool Capture(CapturedFrame& out_frame, int timeout_ms = 16, bool force_frame = false);
     bool ConsumeTopologyChanged() { return false; }
 
+    // Capture recovery hooks (see MacScreenCapturer). DXGI already recovers in place and falls back to GDI.
+    void PrepareSession() { output_index_ = 0; } // every session starts on the primary display
+    bool Recover(uint32_t /*preferred_display_id*/ = 0) { return Initialize(output_index_); }
+    bool NeedsRecovery() const { return false; }
+    void RequestRestart() {}
+    static bool IsDisplayUnavailable() { return false; }
+    static bool HasPermission() { return true; }
+
     std::vector<DisplayRect> EnumerateDisplays() const;
     DisplayRect ActiveDisplayRect() const { return active_rect_; }
     int ActiveOutputIndex() const { return output_index_; }

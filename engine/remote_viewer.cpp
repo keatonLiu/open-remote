@@ -345,6 +345,14 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
         }
         return;
     }
+    if (hdr.type == PKT_HOST_STATUS && len >= sizeof(HostStatusPayload)) {
+        if (on_host_status_) {
+            HostStatusPayload hs{};
+            std::memcpy(&hs, payload, sizeof(hs));
+            on_host_status_(hs);
+        }
+        return;
+    }
     if (hdr.type == PKT_WALLPAPER_CHUNK && len >= sizeof(WallpaperChunkHeader)) {
         WallpaperChunkHeader wh{};
         std::memcpy(&wh, payload, sizeof(wh));

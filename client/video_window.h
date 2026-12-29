@@ -110,6 +110,7 @@ public:
     void UpdateFrame(const QImage& img);
     void UpdateFrameFromRaw(const uint8_t* bgra, uint32_t width, uint32_t height);
     void SetStatusText(const QString& text);
+    void SetNotice(const QString& text); // banner over a frozen picture; empty hides it
     QImage SnapshotFrame() const;
     void SetInputEnabled(bool enabled) { input_enabled_ = enabled; }
     bool IsInputEnabled() const { return input_enabled_; }
@@ -140,6 +141,7 @@ private:
     mutable QMutex frame_mtx_;
     QImage frame_;
     QString status_text_{QStringLiteral("正在进行 P2P 打洞并等待远端首帧画面...")};
+    QString notice_;
     std::atomic<bool> paint_pending_{false};
     bool input_enabled_ = true;
 #ifdef _WIN32
@@ -213,6 +215,8 @@ private:
 
     StreamMetaPayload stream_meta_{};
     bool has_stream_meta_ = false;
+    void ApplyHostStatus(const HostStatusPayload& status);
+    QElapsedTimer host_status_clock_; // running while the host reports that it has no picture
     DisplayListPayload last_display_list_{};
     bool has_display_list_ = false;
     int pending_switch_idx_ = -1;

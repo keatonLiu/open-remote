@@ -1106,6 +1106,15 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     ApplyAutoStart(auto_start_chk_ && auto_start_chk_->isChecked());
     power_mgr_.StartWakeObserver([this]() {
         QMetaObject::invokeMethod(this, [this]() {
+            if (remote_host_.IsRunning()) {
+                remote_host_.NotifyDisplayWoke();
+                // An incoming call wakes the display itself. Probing NAT now would read from the UDP socket the
+                // session is using and steal its packets, so leave a working connection alone.
+                if (signal_client_.IsConnected()) {
+                    onAppendLog(QStringLiteral("[电源] 屏幕已唤醒，正在重启屏幕采集"));
+                    return;
+                }
+            }
             onAppendLog(QStringLiteral("[电源] 检测到系统/屏幕唤醒，立即刷新 NAT 映射并重连信令..."));
             onProbeAndRegister();
         }, Qt::QueuedConnection);
@@ -3383,15 +3392,11 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
     // Wake sleeping display & hold display-awake assertion for the duration of the remote session
     power_mgr_.WakeDisplay();
     power_mgr_.SetKeepDisplayAwake(true);
-#ifdef __APPLE__
-    // Give macOS WindowServer a brief moment to bring display-off surfaces back online for ScreenCaptureKit
-    QThread::msleep(180);
-#endif
+    cfg.wake_display = [this]() { power_mgr_.WakeDisplay(); };
 
     active_host_session_id_ = info.session_id;
     active_host_peer_id_ = info.peer_id;
 
-    bool ok = false;
     auto clip_cb = [this](const std::string& utf8_text) {
         QString qtext = QString::fromUtf8(utf8_text.data(), static_cast<qsizetype>(utf8_text.size()));
         QMetaObject::invokeMethod(this, [this, qtext]() {
@@ -3401,34 +3406,23 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
             QApplication::clipboard()->setText(qtext);
         }, Qt::QueuedConnection);
     };
-#ifdef __APPLE__
-    for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
-        if (attempt > 0) {
-            power_mgr_.WakeDisplay();
-            QThread::msleep(350);
-        }
-        ok = remote_host_.Start(&host_transport_, info.candidates, cfg, clip_cb);
-    }
-#else
-    ok = remote_host_.Start(&host_transport_, info.candidates, cfg, clip_cb);
-#endif
+    // Only fails if the network session cannot start; capture problems are retried inside the session
+    bool ok = remote_host_.Start(&host_transport_, info.candidates, cfg, clip_cb);
 
     if (ok) {
         selected_device_id_ = kSelfDeviceKey;
         RebuildDeviceViews();
         RefreshSelectedDeviceHero();
         UpdateTrayStatus();
+#ifdef __APPLE__
+        if (!HasMacScreenRecordingPermission()) {
+            onAppendLog(QStringLiteral("[被控] 缺少「屏幕录制」权限，请在系统设置中重新勾选 OpenRemote 并重启"));
+        }
+#endif
         onAppendLog(QStringLiteral("[被控] 推流引擎已启动（硬件光标同步 + 多屏 + 隐私屏 + 自动剪贴板）"));
     } else {
         power_mgr_.SetKeepDisplayAwake(false);
-        QString reason = QStringLiteral("被控端屏幕采集或编码器初始化失败");
-#ifdef __APPLE__
-        if (!HasMacScreenRecordingPermission()) {
-            reason = QStringLiteral("被控端 macOS 缺少「屏幕录制」权限（更新后请在系统设置重新勾选并重启）");
-        } else {
-            reason = QStringLiteral("被控端 macOS 屏幕采集初始化失败（请确认已授予屏幕录制权限且屏幕已唤醒）");
-        }
-#endif
+        QString reason = QStringLiteral("被控端网络会话启动失败，请重试");
         onAppendLog(QStringLiteral("[被控] 推流引擎启动失败：%1").arg(reason));
         signal_client_.SendDisconnect(info.session_id, info.peer_id, reason);
     }

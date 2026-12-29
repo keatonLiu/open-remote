@@ -31,6 +31,7 @@ struct HostSessionConfig {
     bool allow_input = true;
     bool initial_privacy_screen = false;
     std::vector<uint8_t> wallpaper_jpeg;
+    std::function<void()> wake_display; // called from the stream thread whenever the display is asleep
 };
 
 struct HostRuntimeStats {
@@ -64,7 +65,12 @@ public:
     void SendClipboard(const std::string& utf8_text);
     HostRuntimeStats GetStats() const;
 
+    // The displays just woke up: restart capture, since the old stream may be dead or frozen.
+    void NotifyDisplayWoke() { if (running_.load()) capturer_.RequestRestart(); }
+
 private:
+    bool EnsureCapture();
+    void SendHostStatus(uint8_t state);
     void StreamLoop();
     void OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len);
     bool ReinitEncoderForCurrentDisplay();
@@ -97,6 +103,18 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> allow_input_{true};
     std::atomic<bool> force_idr_{true};
+    std::atomic<bool> capture_ready_{false}; // capturer and encoder are both usable
+
+    // Capture bring-up / recovery state (stream thread only)
+    std::function<void()> wake_display_;
+    int64_t capture_down_since_ms_ = 0; // 0 once a frame has been captured
+    int64_t next_capture_try_ms_ = 0;
+    int64_t last_wake_ms_ = 0;
+    int64_t last_display_check_ms_ = 0;
+    bool display_unavailable_ = false;
+    int64_t last_status_ms_ = 0;
+    int capture_attempts_ = 0;
+    bool auto_virtual_tried_ = false;
     std::atomic<int> pending_display_switch_{-1};
     std::atomic<uint32_t> pending_display_switch_id_{0};
     std::atomic<int> pending_privacy_cmd_{-1}; // -1=none, 0=off, 1=on

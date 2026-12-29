@@ -34,6 +34,17 @@ public:
     bool ConsumeTopologyChanged();
     void Shutdown();
 
+    // Main thread, before the stream thread starts: asks for permission and registers the display observer.
+    void PrepareSession();
+    // Re-reads the display list and restarts the stream (preferred id, else the previous display, else primary).
+    bool Recover(uint32_t preferred_display_id = 0);
+    // True when there is no stream, it stopped with an error, or it never delivered a first frame.
+    bool NeedsRecovery() const;
+    // Thread-safe: restart the stream on the next ConsumeTopologyChanged(), e.g. after the displays woke up.
+    void RequestRestart();
+    static bool IsDisplayUnavailable(); // no active display, or the main display is asleep
+    static bool HasPermission();
+
     bool Capture(CapturedFrame& out_frame, int timeout_ms = 16, bool force_frame = false);
 
     std::vector<DisplayRect> EnumerateDisplays() const;

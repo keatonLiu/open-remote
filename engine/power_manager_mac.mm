@@ -13,6 +13,7 @@ struct PowerManager::Impl {
     std::mutex mtx;
     IOPMAssertionID sys_sleep_id = kIOPMNullAssertionID;
     IOPMAssertionID disp_sleep_id = kIOPMNullAssertionID;
+    IOPMAssertionID user_active_id = kIOPMNullAssertionID;
     id<NSObject> app_nap_token = nil;
     id wake_obs = nil;
     id screen_wake_obs = nil;
@@ -69,6 +70,10 @@ struct PowerManager::Impl {
                 disp_sleep_id = kIOPMNullAssertionID;
                 Logf("Power", "macOS PreventUserIdleDisplaySleep released");
             }
+            if (user_active_id != kIOPMNullAssertionID) {
+                IOPMAssertionRelease(user_active_id);
+                user_active_id = kIOPMNullAssertionID;
+            }
         }
     }
 };
@@ -96,16 +101,16 @@ void PowerManager::SetKeepDisplayAwake(bool enable) {
 }
 
 void PowerManager::WakeDisplay() {
-    IOPMAssertionID wake_id = kIOPMNullAssertionID;
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    // Keep the assertion until the session ends (releasing it at once can cancel a wake that is still in
+    // progress); passing the same id again renews it.
     IOReturn r = IOPMAssertionDeclareUserActivity(
         CFSTR("OpenRemote Incoming Remote Control Wake"),
         kIOPMUserActiveLocal,
-        &wake_id);
+        &impl_->user_active_id);
     Logf("Power", "macOS IOPMAssertionDeclareUserActivity wake err=%d id=%u",
-         static_cast<int>(r), static_cast<unsigned>(wake_id));
-    if (wake_id != kIOPMNullAssertionID) {
-        IOPMAssertionRelease(wake_id);
-    }
+         static_cast<int>(r), static_cast<unsigned>(impl_->user_active_id));
 }
 
 void PowerManager::StartWakeObserver(std::function<void()> on_wake) {

@@ -41,6 +41,14 @@ enum PacketType : uint8_t {
     PKT_WALLPAPER_CHUNK = 30, // Host -> Viewer: chunked JPEG of host desktop wallpaper for device cover card
     PKT_SVC_DATA        = 31, // Reliable multiplexed service frame (File Transfer / Terminal / Tunnel / Quick Launch)
     PKT_SVC_ACK         = 32, // Cumulative + SACK ack for PKT_SVC_DATA
+    PKT_HOST_STATUS     = 33, // Host -> Viewer: why there is no picture yet (older viewers ignore it)
+};
+
+enum HostCaptureState : uint8_t {
+    HOST_CAPTURE_READY         = 0,
+    HOST_CAPTURE_WAKING        = 1, // display asleep or absent, being woken
+    HOST_CAPTURE_NO_PERMISSION = 2, // macOS Screen Recording permission missing
+    HOST_CAPTURE_RETRYING      = 3, // capture or encoder failed, retrying
 };
 
 enum ServiceId : uint8_t {
@@ -278,6 +286,12 @@ struct StreamMetaPayload {
     uint8_t reserved;
     char    host_os[40];
     char    host_version[20];
+};
+
+struct HostStatusPayload {
+    uint8_t  capture_state; // HostCaptureState
+    uint8_t  reserved;
+    uint16_t down_seconds;  // how long the host has been without a picture
 };
 
 struct WallpaperChunkHeader {

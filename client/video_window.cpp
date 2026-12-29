@@ -873,6 +873,12 @@ void VideoCanvasWidget::SetStatusText(const QString& text) {
     update();
 }
 
+void VideoCanvasWidget::SetNotice(const QString& text) {
+    if (notice_ == text) return; // GUI thread only
+    notice_ = text;
+    update();
+}
+
 void VideoCanvasWidget::UpdateFrameFromRaw(const uint8_t* bgra, uint32_t width, uint32_t height) {
     if (!bgra || width == 0 || height == 0) return;
     {
@@ -942,6 +948,20 @@ void VideoCanvasWidget::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::SmoothPixmapTransform, true);
     QRectF target = ComputeDrawRect();
     p.drawImage(target, local);
+
+    if (!notice_.isEmpty()) {
+        QFont f = p.font();
+        f.setPixelSize(14);
+        p.setFont(f);
+        const int w = std::min(width() - 40, p.fontMetrics().horizontalAdvance(notice_) + 40);
+        QRectF pill((width() - w) / 2.0, 24, w, 36);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0, 0, 0, 185));
+        p.drawRoundedRect(pill, 8, 8);
+        p.setPen(Qt::white);
+        p.drawText(pill, Qt::AlignCenter, notice_);
+    }
 }
 
 bool VideoCanvasWidget::MapToNormalized(const QPointF& pos, uint16_t& out_x, uint16_t& out_y) const {
@@ -1167,6 +1187,9 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
 
     connect(QApplication::clipboard(), &QClipboard::dataChanged, this, &VideoWindow::onLocalClipboardChanged);
 
+    viewer_.SetHostStatusCallback([this](const HostStatusPayload& hs) {
+        QMetaObject::invokeMethod(this, [this, hs]() { ApplyHostStatus(hs); }, Qt::QueuedConnection);
+    });
     viewer_.Start(
         transport, peer,
         [this](const uint8_t* bgra, uint32_t w, uint32_t h) {
@@ -2032,6 +2055,33 @@ void VideoWindow::onToggleFullscreen() {
     }
 }
 
+void VideoWindow::ApplyHostStatus(const HostStatusPayload& status) {
+    if (!canvas_) return;
+    if (status.capture_state == HOST_CAPTURE_READY) {
+        host_status_clock_.invalidate();
+        canvas_->SetNotice(QString());
+        return;
+    }
+    host_status_clock_.start();
+    QString headline, detail;
+    switch (status.capture_state) {
+    case HOST_CAPTURE_NO_PERMISSION:
+        headline = QStringLiteral("对方 Mac 未授予「屏幕录制」权限");
+        detail = QStringLiteral("请在对方的「系统设置 → 隐私与安全性 → 屏幕录制」中关闭再打开 OpenRemote，然后重启它");
+        break;
+    case HOST_CAPTURE_WAKING:
+        headline = QStringLiteral("正在唤醒对方屏幕...");
+        break;
+    default:
+        headline = QStringLiteral("已连接，正在启动对方的屏幕采集...");
+        break;
+    }
+    if (status.down_seconds >= 3) headline += QStringLiteral("（%1 秒）").arg(status.down_seconds);
+    canvas_->SetStatusText(detail.isEmpty() ? headline : headline + QStringLiteral("\n\n") + detail);
+    // Brief restarts (display hot-plug, wake) are not worth a banner over the last picture
+    canvas_->SetNotice(status.down_seconds >= 1 ? headline : QString());
+}
+
 void VideoWindow::onStatsTick() {
     auto st = viewer_.GetStats();
     bool connected = (st.transport.mode == LinkMode::P2P_LAN ||
@@ -2059,7 +2109,12 @@ void VideoWindow::onStatsTick() {
 
     // Format HH:MM:SS session elapsed timer (matches screenshot 00:09:23)
     qint64 secs = session_clock_.elapsed() / 1000;
-    if (canvas_ && secs >= 10 && st.width == 0 && st.transport.rtt_ms <= 0.01) {
+    if (host_status_clock_.isValid() && host_status_clock_.elapsed() > 8000) {
+        // Reports stopped without a final "ready" packet (it can be lost)
+        host_status_clock_.invalidate();
+        if (canvas_) canvas_->SetNotice(QString());
+    }
+    if (canvas_ && secs >= 10 && !host_status_clock_.isValid() && st.width == 0 && st.transport.rtt_ms <= 0.01) {
         canvas_->SetStatusText(QStringLiteral(
             "等待被控端画面超时（%1s 无回包）\n\n"
             "请检查：\n"

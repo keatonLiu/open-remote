@@ -111,19 +111,24 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
     wallpaper_sent_ = wallpaper_jpeg_.empty();
 
     capturer_.SetMaxCaptureSize(cfg.max_width, cfg.max_height);
-    if (!capturer_.Initialize(0)) {
-        return false;
-    }
+    capturer_.PrepareSession();
+
+    // Capture is brought up by the stream thread (EnsureCapture), after the network session exists: a display
+    // that is still waking must not kill the session, and the viewer gets told what it is waiting for.
+    capture_ready_.store(false);
+    wake_display_ = cfg.wake_display;
+    capture_down_since_ms_ = NowMs();
+    next_capture_try_ms_ = 0;
+    last_wake_ms_ = 0;
+    last_display_check_ms_ = 0;
+    last_status_ms_ = 0;
+    capture_attempts_ = 0;
+    auto_virtual_tried_ = false;
 
     {
         std::lock_guard<std::mutex> lk(stats_mtx_);
         stats_ = HostRuntimeStats{};
         nack_rtx_sent_ = 0;
-    }
-
-    if (!ReinitEncoderForCurrentDisplay()) {
-        capturer_.Shutdown();
-        return false;
     }
 
     svc_channel_.Reset(transport_, [this](uint8_t svc_id, uint8_t op, uint32_t stream_id,
@@ -136,7 +141,6 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
             [this](const UdpHeader& hdr, const uint8_t* payload, size_t len) {
                 OnPacket(hdr, payload, len);
             })) {
-        encoder_.Shutdown();
         capturer_.Shutdown();
         return false;
     }
@@ -165,6 +169,7 @@ void RemoteHost::Stop() {
     }
     encoder_.Shutdown();
     capturer_.Shutdown();
+    capture_ready_.store(false);
     std::lock_guard<std::mutex> lk(cache_mtx_);
     sent_cache_.clear();
 }
@@ -349,6 +354,7 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
         int64_t prev = last_idr_req_ms_.load();
         if (now - prev >= 400 && last_idr_req_ms_.compare_exchange_strong(prev, now)) {
             force_idr_.store(true);
+            if (!capture_ready_.load()) break; // displays and encoder are being set up on the stream thread
             SendDisplayList();
             SendPrivacyState();
             SendStreamMeta();
@@ -552,6 +558,91 @@ void RemoteHost::SendEncodedFrame(
     }
 }
 
+void RemoteHost::SendHostStatus(uint8_t state) {
+    if (!transport_) return;
+    HostStatusPayload pay{};
+    pay.capture_state = state;
+    if (capture_down_since_ms_ > 0) {
+        pay.down_seconds = static_cast<uint16_t>(
+            std::min<int64_t>(65535, (NowMs() - capture_down_since_ms_) / 1000));
+    }
+    transport_->SendAppPacket(PKT_HOST_STATUS, FLAG_NONE, &pay, sizeof(pay), pkt_seq_.fetch_add(1));
+}
+
+// Brings capture up, and back up after any failure, for as long as the session lives. Returns true when the
+// stream loop can capture and encode.
+bool RemoteHost::EnsureCapture() {
+    int64_t now = NowMs();
+    if (last_display_check_ms_ == 0 || now - last_display_check_ms_ >= 400) {
+        last_display_check_ms_ = now;
+        display_unavailable_ = PlatformCapturer::IsDisplayUnavailable();
+    }
+    const bool unavailable = display_unavailable_;
+    if (unavailable && wake_display_ && (last_wake_ms_ == 0 || now - last_wake_ms_ >= 2000)) {
+        last_wake_ms_ = now;
+        wake_display_();
+    }
+
+    if (capture_ready_.load()) {
+        if (!capturer_.NeedsRecovery()) return true;
+        Logf("Host", "Capture lost (display_unavailable=%d); recovering", unavailable ? 1 : 0);
+        capture_ready_.store(false);
+        if (capture_down_since_ms_ == 0) {
+            capture_down_since_ms_ = now;
+            capture_attempts_ = 0;
+        }
+        next_capture_try_ms_ = 0;
+    }
+
+    if (now - last_status_ms_ >= 500) {
+        last_status_ms_ = now;
+        SendHostStatus(!PlatformCapturer::HasPermission() ? HOST_CAPTURE_NO_PERMISSION
+                       : unavailable                      ? HOST_CAPTURE_WAKING
+                                                          : HOST_CAPTURE_RETRYING);
+    }
+    if (now < next_capture_try_ms_) return false;
+
+    uint32_t preferred = 0;
+#ifdef __APPLE__
+    // Waking did not help (lid closed, no monitor attached): give the viewer a virtual screen instead
+    if (unavailable && !auto_virtual_tried_ && now - capture_down_since_ms_ >= 8000 &&
+        PlatformCapturer::HasPermission() && virtual_display_.IsSupported()) {
+        auto_virtual_tried_ = true;
+        if (!virtual_display_.IsActive() && virtual_display_.Create(1920, 1080)) {
+            Logf("Host", "No usable display after 8s; created a virtual display");
+            std::this_thread::sleep_for(std::chrono::milliseconds(600)); // let WindowServer publish it
+        }
+    }
+    // Prefer it only while the real displays stay unusable
+    if (unavailable && auto_virtual_tried_ && virtual_display_.IsActive()) preferred = virtual_display_.DisplayId();
+#endif
+
+    ++capture_attempts_;
+    const bool cap_ok = capturer_.Recover(preferred);
+    const bool ok = cap_ok && ReinitEncoderForCurrentDisplay();
+    if (!ok) {
+        if (capture_attempts_ <= 5 || capture_attempts_ % 10 == 0) {
+            Logf("Host", "Capture attempt %d failed (capture=%d display_unavailable=%d permission=%d)",
+                 capture_attempts_, cap_ok ? 1 : 0, unavailable ? 1 : 0,
+                 PlatformCapturer::HasPermission() ? 1 : 0);
+        }
+        next_capture_try_ms_ = NowMs() + (capture_attempts_ < 10 ? 500 : 2000);
+        return false;
+    }
+
+    Logf("Host", "Capture ready after %d attempt(s), %lld ms", capture_attempts_,
+         static_cast<long long>(NowMs() - capture_down_since_ms_));
+    {
+        std::lock_guard<std::mutex> lk(cache_mtx_);
+        sent_cache_.clear();
+    }
+    capture_ready_.store(true);
+    force_idr_.store(true);
+    SendDisplayList();
+    SendStreamMeta();
+    return true;
+}
+
 void RemoteHost::StreamLoop() {
     uint32_t frame_id = 1;
     int64_t stat_window_start = NowMs();
@@ -574,6 +665,16 @@ void RemoteHost::StreamLoop() {
     int64_t next_refine_ms = 0;
 
     while (running_.load()) {
+        if (!EnsureCapture()) {
+            // No picture yet, but files, terminal and port mapping keep working
+            last_static_cap.bgra.clear();
+            cap.bgra.clear();
+            refine_passes_left = 0;
+            svc_channel_.TickRetransmit();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
+
         // Handle macOS display hot-plug / resolution / wake reconfiguration
         if (capturer_.ConsumeTopologyChanged()) {
             last_static_cap.bgra.clear();
@@ -746,6 +847,11 @@ void RemoteHost::StreamLoop() {
         bool got_cap = capturer_.Capture(cap, static_cast<int>(frame_interval_ms), need_idr || periodic_refresh);
 
         if (got_cap && !cap.bgra.empty()) {
+            if (capture_down_since_ms_ != 0) {
+                capture_down_since_ms_ = 0;
+                capture_attempts_ = 0;
+                SendHostStatus(HOST_CAPTURE_READY);
+            }
             if (cap.changed) {
                 consecutive_motion_frames++;
                 last_static_cap = cap;
