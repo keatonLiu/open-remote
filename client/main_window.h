@@ -36,6 +36,12 @@ struct SavedDevice {
     int connect_count = 0;
 };
 
+struct QuickLaunchItem {
+    QString name;
+    QString target;
+    QString args;
+};
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -53,7 +59,15 @@ private slots:
     void onSelectSidebarDevice(const QString& dev_id);
     void onProbeAndRegister();
     void onConnectClicked();
-    void onQuickConnectDevice(const QString& dev_id, const QString& pwd, const QString& alias, bool view_only = false);
+    void onQuickConnectDevice(const QString& dev_id, const QString& pwd, const QString& alias,
+                              bool view_only = false,
+                              PendingToolAction pending_act = PendingToolAction::None,
+                              const QString& launch_target = {},
+                              const QString& launch_args = {});
+    void onTriggerDeviceTool(PendingToolAction act,
+                             const QString& launch_target = {},
+                             const QString& launch_args = {});
+    void onAddQuickLaunchItem();
     void onKickHostSession();
     void onLocalClipboardChanged();
     void onSignalStateChanged(bool connected);
@@ -81,6 +95,9 @@ private:
     void DeleteDevice(const QString& dev_id);
     void RebuildDeviceViews();
     void RefreshSelectedDeviceHero();
+    QList<QuickLaunchItem> LoadQuickLaunchItems(const QString& dev_id) const;
+    void SaveQuickLaunchItems(const QString& dev_id, const QList<QuickLaunchItem>& items) const;
+    void RebuildQuickLaunchPanel();
     void CopyWithFeedback(const QString& text, QPushButton* btn, const QString& done_text = QStringLiteral("✓ 已复制"));
     QString CoverImagePath(const QString& dev_id) const;
     void SaveDeviceCover(const QString& dev_id, const QImage& img);
@@ -109,6 +126,9 @@ private:
     int pending_viewer_bitrate_ = 8000;
     int pending_viewer_fps_ = 60;
     bool pending_viewer_view_only_ = false;
+    PendingToolAction pending_viewer_action_ = PendingToolAction::None;
+    QString pending_viewer_launch_target_;
+    QString pending_viewer_launch_args_;
     VideoWindow* video_window_ = nullptr;
 
     bool ignore_next_host_clip_ = false;
@@ -133,9 +153,13 @@ private:
     QWidget* hero_backdrop_ = nullptr;
     QLabel* hero_center_status_lbl_ = nullptr;
     QPushButton* hero_primary_btn_ = nullptr;
+    QPushButton* hero_file_btn_ = nullptr;
     QPushButton* hero_viewonly_btn_ = nullptr;
-    QPushButton* hero_privacy_btn_ = nullptr;
-    QPushButton* hero_copy_btn_ = nullptr;
+    QPushButton* hero_term_btn_ = nullptr;
+    QPushButton* hero_tunnel_btn_ = nullptr;
+    QPushButton* hero_grid_btn_ = nullptr;
+    QWidget* quick_launch_section_ = nullptr;
+    QHBoxLayout* quick_launch_row_ = nullptr;
     QWidget* self_cred_panel_ = nullptr;
     QLabel* device_id_lbl_ = nullptr;
     QLineEdit* password_edit_ = nullptr;

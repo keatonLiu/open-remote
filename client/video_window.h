@@ -9,6 +9,7 @@
 #include <QLabel>
 #include <QMainWindow>
 #include <QMutex>
+#include <QPointer>
 #include <QPushButton>
 #include <QTimer>
 #include <QVariantAnimation>
@@ -17,6 +18,18 @@
 #include "remote_viewer.h"
 
 namespace openremote {
+
+class FileTransferDialog;
+class RemoteTerminalDialog;
+class PortMappingDialog;
+
+enum class PendingToolAction {
+    None = 0,
+    FileTransfer,
+    Terminal,
+    PortMapping,
+    LaunchApp,
+};
 
 // Chrome-style browser tab strip matching top floating bar:
 // White active tab with rounded top corners & concave bottom flares, vector monitor icon,
@@ -150,11 +163,22 @@ public:
 
     QString SessionId() const { return session_id_; }
     QString TargetId() const { return target_id_; }
+    RemoteViewer* Viewer() { return &viewer_; }
+    bool IsLinkConnected() const { return link_connected_; }
+
+    void SetPendingAction(PendingToolAction act,
+                          const QString& launch_target = {},
+                          const QString& launch_args = {});
+    void OpenFileTransfer();
+    void OpenTerminal();
+    void OpenPortMapping();
+    void LaunchRemoteApp(const QString& target, const QString& args = {});
 
 signals:
     void sessionClosed(const QString& session_id, const QString& target_id);
     void coverCaptured(const QString& target_id, const QImage& cover_img);
     void qualityChanged(int bitrate_kbps, int fps);
+    void launchResult(bool ok, const QString& message);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -246,6 +270,15 @@ private:
     QPushButton* tile_cursor_btn_ = nullptr;
     QPushButton* tile_keymap_btn_ = nullptr;
     QPushButton* tile_fullscreen_btn_ = nullptr;
+
+    QPointer<FileTransferDialog> fs_dialog_;
+    QPointer<RemoteTerminalDialog> term_dialog_;
+    QPointer<PortMappingDialog> tunnel_dialog_;
+    bool link_connected_ = false;
+    PendingToolAction pending_action_ = PendingToolAction::None;
+    QString pending_launch_target_;
+    QString pending_launch_args_;
+    uint32_t next_launch_id_ = 1;
 
     QTimer stats_timer_;
 };

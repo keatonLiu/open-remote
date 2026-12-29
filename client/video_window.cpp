@@ -1,4 +1,5 @@
 #include "video_window.h"
+#include "remote_tools.h"
 #include "logger.h"
 #include "theme.h"
 #include "ui_effects.h"
@@ -1188,6 +1189,25 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
             }
         });
 
+    viewer_.SetServiceCallback(
+        [this](uint8_t svc_id, uint8_t op, uint32_t stream_id, const uint8_t* data, size_t len) {
+            QByteArray payload(reinterpret_cast<const char*>(data), static_cast<qsizetype>(len));
+            QMetaObject::invokeMethod(this, [this, svc_id, op, stream_id, payload]() {
+                if (svc_id == SVC_FS && fs_dialog_) {
+                    fs_dialog_->HandleServiceMessage(op, stream_id, payload);
+                } else if (svc_id == SVC_TERM && term_dialog_) {
+                    term_dialog_->HandleServiceMessage(op, stream_id, payload);
+                } else if (svc_id == SVC_TUNNEL && tunnel_dialog_) {
+                    tunnel_dialog_->HandleServiceMessage(op, stream_id, payload);
+                } else if (svc_id == SVC_LAUNCH && op == LAUNCH_ACK) {
+                    bool ok = payload.startsWith("1");
+                    int colon = payload.indexOf(':');
+                    QString msg = (colon >= 0) ? QString::fromUtf8(payload.mid(colon + 1)) : QString::fromUtf8(payload);
+                    emit launchResult(ok, msg);
+                }
+            }, Qt::QueuedConnection);
+        });
+
     stats_timer_.setInterval(500);
     connect(&stats_timer_, &QTimer::timeout, this, &VideoWindow::onStatsTick);
     stats_timer_.start();
@@ -1627,6 +1647,30 @@ void VideoWindow::BuildControlCenterPanel() {
     connect(tile_disc, &QPushButton::clicked, this, &VideoWindow::close);
     grid->addWidget(tile_disc, 2, 2);
 
+    auto* tile_fs = new QPushButton(QStringLiteral("📁 文件传输"), cc_panel_);
+    tile_fs->setProperty("class", "TileBtn");
+    connect(tile_fs, &QPushButton::clicked, this, [this]() {
+        if (cc_panel_) cc_panel_->hide();
+        OpenFileTransfer();
+    });
+    grid->addWidget(tile_fs, 3, 0);
+
+    auto* tile_term = new QPushButton(QStringLiteral(">_ 远程终端"), cc_panel_);
+    tile_term->setProperty("class", "TileBtn");
+    connect(tile_term, &QPushButton::clicked, this, [this]() {
+        if (cc_panel_) cc_panel_->hide();
+        OpenTerminal();
+    });
+    grid->addWidget(tile_term, 3, 1);
+
+    auto* tile_tun = new QPushButton(QStringLiteral("⇄ 端口映射"), cc_panel_);
+    tile_tun->setProperty("class", "TileBtn");
+    connect(tile_tun, &QPushButton::clicked, this, [this]() {
+        if (cc_panel_) cc_panel_->hide();
+        OpenPortMapping();
+    });
+    grid->addWidget(tile_tun, 3, 2);
+
     lay->addLayout(grid);
 
     cc_panel_->adjustSize();
@@ -1811,6 +1855,9 @@ void VideoWindow::changeEvent(QEvent* event) {
 }
 
 void VideoWindow::closeEvent(QCloseEvent* event) {
+    if (fs_dialog_) fs_dialog_->close();
+    if (term_dialog_) term_dialog_->close();
+    if (tunnel_dialog_) tunnel_dialog_->close();
     if (canvas_) canvas_->ReleaseGrabbedModifiers();
 #ifdef _WIN32
     UninstallWinKeyboardHook(this);
@@ -1819,6 +1866,65 @@ void VideoWindow::closeEvent(QCloseEvent* event) {
     viewer_.Stop();
     emit sessionClosed(session_id_, target_id_);
     QMainWindow::closeEvent(event);
+}
+
+void VideoWindow::SetPendingAction(PendingToolAction act,
+                                   const QString& launch_target,
+                                   const QString& launch_args) {
+    pending_action_ = act;
+    pending_launch_target_ = launch_target;
+    pending_launch_args_ = launch_args;
+    if (link_connected_ && pending_action_ != PendingToolAction::None) {
+        auto run_act = pending_action_;
+        QString lt = pending_launch_target_;
+        QString la = pending_launch_args_;
+        pending_action_ = PendingToolAction::None;
+        pending_launch_target_.clear();
+        pending_launch_args_.clear();
+        if (run_act == PendingToolAction::FileTransfer) OpenFileTransfer();
+        else if (run_act == PendingToolAction::Terminal) OpenTerminal();
+        else if (run_act == PendingToolAction::PortMapping) OpenPortMapping();
+        else if (run_act == PendingToolAction::LaunchApp) LaunchRemoteApp(lt, la);
+    }
+}
+
+void VideoWindow::OpenFileTransfer() {
+    QString dev = target_alias_.isEmpty() ? target_id_ : target_alias_;
+    if (!fs_dialog_) {
+        fs_dialog_ = new FileTransferDialog(&viewer_, dev, this);
+        fs_dialog_->setAttribute(Qt::WA_DeleteOnClose);
+    }
+    fs_dialog_->show();
+    fs_dialog_->raise();
+    fs_dialog_->activateWindow();
+}
+
+void VideoWindow::OpenTerminal() {
+    QString dev = target_alias_.isEmpty() ? target_id_ : target_alias_;
+    if (!term_dialog_) {
+        term_dialog_ = new RemoteTerminalDialog(&viewer_, dev, this);
+        term_dialog_->setAttribute(Qt::WA_DeleteOnClose);
+    }
+    term_dialog_->show();
+    term_dialog_->raise();
+    term_dialog_->activateWindow();
+}
+
+void VideoWindow::OpenPortMapping() {
+    QString dev = target_alias_.isEmpty() ? target_id_ : target_alias_;
+    if (!tunnel_dialog_) {
+        tunnel_dialog_ = new PortMappingDialog(&viewer_, target_id_, dev, this);
+        tunnel_dialog_->setAttribute(Qt::WA_DeleteOnClose);
+    }
+    tunnel_dialog_->show();
+    tunnel_dialog_->raise();
+    tunnel_dialog_->activateWindow();
+}
+
+void VideoWindow::LaunchRemoteApp(const QString& target, const QString& args) {
+    if (target.isEmpty() || !viewer_.IsRunning()) return;
+    QString body = args.isEmpty() ? target : (target + QLatin1Char('\n') + args);
+    viewer_.SendServiceString(SVC_LAUNCH, LAUNCH_RUN, next_launch_id_++, body.toUtf8().toStdString());
 }
 
 void VideoWindow::onToggleLatencyPopover() {
@@ -1907,9 +2013,22 @@ void VideoWindow::onStatsTick() {
                       st.transport.mode == LinkMode::RELAY);
 
     // Once connected, immediately sync preferred codec (H.265/H.264) & quality preset to host!
+    link_connected_ = connected;
     if (connected && !initial_qos_sent_) {
         initial_qos_sent_ = true;
         onApplyQuality(cur_bitrate_kbps_, cur_fps_);
+    }
+    if (connected && pending_action_ != PendingToolAction::None) {
+        auto act = pending_action_;
+        QString lt = pending_launch_target_;
+        QString la = pending_launch_args_;
+        pending_action_ = PendingToolAction::None;
+        pending_launch_target_.clear();
+        pending_launch_args_.clear();
+        if (act == PendingToolAction::FileTransfer) OpenFileTransfer();
+        else if (act == PendingToolAction::Terminal) OpenTerminal();
+        else if (act == PendingToolAction::PortMapping) OpenPortMapping();
+        else if (act == PendingToolAction::LaunchApp) LaunchRemoteApp(lt, la);
     }
 
     // Format HH:MM:SS session elapsed timer (matches screenshot 00:09:23)

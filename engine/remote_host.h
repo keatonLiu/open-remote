@@ -9,9 +9,11 @@
 #include <thread>
 #include <vector>
 
+#include "host_services.h"
 #include "platform_engine.h"
 #include "privacy_screen.h"
 #include "protocol.h"
+#include "reliable_channel.h"
 #include "udp_transport.h"
 #ifdef __APPLE__
 #include "mac_virtual_display.h"
@@ -85,6 +87,8 @@ private:
     PlatformCapturer capturer_;
     PlatformH264Encoder encoder_;
     PrivacyScreenController privacy_screen_;
+    ReliableChannel svc_channel_;
+    HostServices host_services_;
 #ifdef __APPLE__
     MacVirtualDisplayController virtual_display_;
 #endif

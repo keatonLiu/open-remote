@@ -39,7 +39,51 @@ enum PacketType : uint8_t {
     PKT_STREAM_META     = 28, // Host -> Viewer: codec/capture/OS/version telemetry for network status popover
     PKT_VIRTUAL_DISPLAY = 29, // Viewer -> Host: create/remove macOS CGVirtualDisplay extended screen
     PKT_WALLPAPER_CHUNK = 30, // Host -> Viewer: chunked JPEG of host desktop wallpaper for device cover card
+    PKT_SVC_DATA        = 31, // Reliable multiplexed service frame (File Transfer / Terminal / Tunnel / Quick Launch)
+    PKT_SVC_ACK         = 32, // Cumulative + SACK ack for PKT_SVC_DATA
 };
+
+enum ServiceId : uint8_t {
+    SVC_FS     = 1,
+    SVC_TERM   = 2,
+    SVC_TUNNEL = 3,
+    SVC_LAUNCH = 4,
+};
+
+enum FsOp : uint8_t {
+    FS_LIST_REQ  = 1,
+    FS_LIST_RESP = 2,
+    FS_MKDIR     = 3,
+    FS_DELETE    = 4,
+    FS_RENAME    = 5,
+    FS_GET_REQ   = 6,  // Viewer -> Host: download file
+    FS_GET_META  = 7,  // Host -> Viewer: file size / error
+    FS_PUT_START = 8,  // Viewer -> Host: upload file start
+    FS_CHUNK     = 9,  // Bidirectional file data chunk
+    FS_DONE      = 10, // Transfer complete / op ack
+    FS_ERROR     = 11,
+};
+
+enum TermOp : uint8_t {
+    TERM_OPEN   = 1,
+    TERM_DATA   = 2,
+    TERM_RESIZE = 3,
+    TERM_CLOSE  = 4,
+};
+
+enum TunnelOp : uint8_t {
+    TUN_OPEN     = 1,
+    TUN_OPEN_ACK = 2,
+    TUN_DATA     = 3,
+    TUN_CLOSE    = 4,
+};
+
+enum LaunchOp : uint8_t {
+    LAUNCH_RUN = 1,
+    LAUNCH_ACK = 2,
+};
+
+constexpr uint16_t kSvcFlagMore = 0x0001u; // Message continues in next sequential packet
 
 enum StdCursorShape : uint8_t {
     CURSOR_ARROW      = 0,
@@ -240,6 +284,19 @@ struct WallpaperChunkHeader {
     uint32_t total_size;
     uint16_t chunk_idx;
     uint16_t chunk_count;
+};
+
+struct ReliableFrameHeader {
+    uint32_t msg_seq;
+    uint8_t  svc_id;    // ServiceId
+    uint8_t  op;        // FsOp / TermOp / TunnelOp / LaunchOp
+    uint16_t flags;     // kSvcFlagMore
+    uint32_t stream_id; // transfer_id / term_id / tunnel_conn_id
+};
+
+struct ReliableAckHeader {
+    uint32_t ack_seq;   // highest contiguous msg_seq received (0 = none)
+    uint32_t sack_mask; // bit i (0..31) set => ack_seq + 1 + i received
 };
 
 #pragma pack(pop)

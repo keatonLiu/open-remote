@@ -85,6 +85,16 @@ int main(int argc, char** argv) {
         return 4;
     }
 
+    std::atomic<bool> fs_list_ok{false};
+    viewer.SetServiceCallback([&](uint8_t svc_id, uint8_t op, uint32_t stream_id, const uint8_t* data, size_t len) {
+        if (svc_id == SVC_FS && op == FS_LIST_RESP && stream_id == 77 && len > 10) {
+            std::string body(reinterpret_cast<const char*>(data), len);
+            if (body.find("\"items\"") != std::string::npos) {
+                fs_list_ok.store(true);
+            }
+        }
+    });
+
     std::this_thread::sleep_for(std::chrono::milliseconds(900));
     if (RemoteViewer::IsHevcSupported()) {
         QosConfigPayload q{};
@@ -98,6 +108,7 @@ int main(int argc, char** argv) {
     }
     viewer.SendClipboard("CLIP_V2H_OK");
     host.SendClipboard("CLIP_H2V_OK");
+    viewer.SendServiceString(SVC_FS, FS_LIST_REQ, 77, "");
     std::this_thread::sleep_for(std::chrono::milliseconds(1800));
 
     auto vst = viewer.GetStats();
@@ -108,16 +119,17 @@ int main(int argc, char** argv) {
               << " frames=" << decoded_frames.load() << " (" << dec_w.load() << "x" << dec_h.load() << ")"
               << " displays=" << display_count.load()
               << " clip_v2h=" << clip_host_got.load()
-              << " clip_h2v=" << clip_viewer_got.load() << "\n";
+              << " clip_h2v=" << clip_viewer_got.load()
+              << " fs_svc=" << fs_list_ok.load() << "\n";
 
     viewer.Stop();
     host.Stop();
 
     bool p2p_ok = (vst.transport.mode == LinkMode::P2P_LAN || vst.transport.mode == LinkMode::P2P_WAN);
-    if (!p2p_ok || decoded_frames.load() < 5 || display_count.load() < 1 || !clip_host_got.load() || !clip_viewer_got.load()) {
+    if (!p2p_ok || decoded_frames.load() < 5 || display_count.load() < 1 || !clip_host_got.load() || !clip_viewer_got.load() || !fs_list_ok.load()) {
         std::cerr << "[FAIL] Verification criteria not met\n";
         return 5;
     }
-    std::cout << "[ALL PASS] P2P + H.264 + Multi-Display + Bidirectional Auto-Clipboard verified!\n";
+    std::cout << "[ALL PASS] P2P + H.265/H.264 + Multi-Display + Clipboard + Reliable Service Channel verified!\n";
     return 0;
 }

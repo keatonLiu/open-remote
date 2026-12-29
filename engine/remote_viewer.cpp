@@ -75,6 +75,16 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
         dropped_frames_ = 0;
     }
 
+    svc_channel_.Reset(transport_, [this](uint8_t svc_id, uint8_t op, uint32_t stream_id,
+                                          const uint8_t* data, size_t len) {
+        ServiceCallback cb;
+        {
+            std::lock_guard<std::mutex> lk(svc_cb_mtx_);
+            cb = on_svc_;
+        }
+        if (cb) cb(svc_id, op, stream_id, data, len);
+    });
+
     if (!transport_->StartSession(ROLE_VIEWER, peer,
             [this](const UdpHeader& hdr, const uint8_t* payload, size_t len) {
                 OnPacket(hdr, payload, len);
@@ -90,6 +100,7 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
 
 void RemoteViewer::Stop() {
     running_.store(false);
+    svc_channel_.Clear();
     if (watchdog_thread_.joinable()) {
         watchdog_thread_.join();
     }
@@ -161,6 +172,21 @@ void RemoteViewer::RequestKeyFrame() {
     if (!running_.load() || !transport_) return;
     uint32_t dummy = 1;
     transport_->SendAppPacket(PKT_REQUEST_IDR, FLAG_NONE, &dummy, sizeof(dummy), pkt_seq_.fetch_add(1));
+}
+
+void RemoteViewer::SetServiceCallback(ServiceCallback cb) {
+    std::lock_guard<std::mutex> lk(svc_cb_mtx_);
+    on_svc_ = std::move(cb);
+}
+
+bool RemoteViewer::SendServiceMessage(uint8_t svc_id, uint8_t op, uint32_t stream_id, const void* data, size_t len) {
+    if (!running_.load()) return false;
+    return svc_channel_.Send(svc_id, op, stream_id, data, len);
+}
+
+bool RemoteViewer::SendServiceString(uint8_t svc_id, uint8_t op, uint32_t stream_id, const std::string& str) {
+    if (!running_.load()) return false;
+    return svc_channel_.SendString(svc_id, op, stream_id, str);
 }
 
 void RemoteViewer::TryFecRecovery(FrameAssembly& fa) {
@@ -267,6 +293,14 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
         if (on_clipboard_ && len > 0) {
             on_clipboard_(std::string(reinterpret_cast<const char*>(payload), len));
         }
+        return;
+    }
+    if (hdr.type == PKT_SVC_DATA) {
+        svc_channel_.OnDataPacket(payload, len);
+        return;
+    }
+    if (hdr.type == PKT_SVC_ACK) {
+        svc_channel_.OnAckPacket(payload, len);
         return;
     }
     if (hdr.type == PKT_DISPLAY_LIST) {
@@ -477,6 +511,7 @@ void RemoteViewer::WatchdogLoop() {
     while (running_.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
         if (!running_.load()) break;
+        svc_channel_.TickRetransmit();
 
         int64_t now = NowMs();
         std::vector<std::vector<uint8_t>> nack_pkts;

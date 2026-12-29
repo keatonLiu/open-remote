@@ -12,6 +12,7 @@
 #include "fec_xor.h"
 #include "platform_engine.h"
 #include "protocol.h"
+#include "reliable_channel.h"
 #include "udp_transport.h"
 
 namespace openremote {
@@ -42,6 +43,8 @@ public:
     using CursorShapeCallback = std::function<void(const CursorShapePayload& cursor)>;
     using StreamMetaCallback = std::function<void(const StreamMetaPayload& meta)>;
     using WallpaperCallback = std::function<void(const std::vector<uint8_t>& jpeg_bytes)>;
+    using ServiceCallback = std::function<void(uint8_t svc_id, uint8_t op, uint32_t stream_id,
+                                               const uint8_t* data, size_t len)>;
 
     RemoteViewer();
     ~RemoteViewer();
@@ -64,6 +67,12 @@ public:
     void SetVirtualDisplay(bool enable, uint16_t width = 1920, uint16_t height = 1080);
     void SetPrivacyScreen(bool enable);
     void RequestKeyFrame();
+
+    // Reliable multiplexed service channel (File Transfer / Terminal / Port Mapping / Quick Launch)
+    void SetServiceCallback(ServiceCallback cb);
+    bool SendServiceMessage(uint8_t svc_id, uint8_t op, uint32_t stream_id, const void* data, size_t len);
+    bool SendServiceString(uint8_t svc_id, uint8_t op, uint32_t stream_id, const std::string& str);
+    size_t ServiceInFlightCount() const { return svc_channel_.InFlightCount(); }
 
     ViewerRuntimeStats GetStats() const;
     static bool IsHevcSupported() { return PlatformH264Decoder::IsHevcDecoderAvailable(); }
@@ -100,6 +109,9 @@ private:
     CursorShapeCallback on_cursor_;
     StreamMetaCallback on_meta_;
     WallpaperCallback on_wallpaper_;
+    std::mutex svc_cb_mtx_;
+    ServiceCallback on_svc_;
+    ReliableChannel svc_channel_;
 
     std::mutex wp_mtx_;
     uint32_t wp_total_size_ = 0;

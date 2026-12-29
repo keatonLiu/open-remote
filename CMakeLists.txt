@@ -10,6 +10,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_OBJCXX_STANDARD 17)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
 
 set(OPENREMOTE_BUILD_NUMBER "0" CACHE STRING "Monotonic CI build number for in-app update checks")
 set(OPENREMOTE_GIT_COMMIT "local" CACHE STRING "Short git commit hash")
@@ -75,9 +78,11 @@ if(WIN32 OR APPLE)
     set(CLIENT_COMMON_SRCS
         common/logger.cpp
         common/udp_transport.cpp
+        engine/host_services.cpp
         engine/remote_host.cpp
         engine/remote_viewer.cpp
         client/signal_client.cpp
+        client/remote_tools.cpp
         client/video_window.cpp
         client/main_window.cpp
         client/main.cpp
@@ -105,6 +110,7 @@ if(WIN32 OR APPLE)
             common/logger.cpp
             common/udp_transport.cpp
             engine/dxgi_capturer.cpp
+            engine/host_services.cpp
             engine/mf_h264_codec.cpp
             engine/input_injector.cpp
             engine/privacy_screen_win.cpp
@@ -114,7 +120,7 @@ if(WIN32 OR APPLE)
         target_include_directories(openremote_selftest PRIVATE common engine)
         target_compile_definitions(openremote_selftest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(openremote_selftest PRIVATE
-            ws2_32 iphlpapi d3d11 dxgi gdi32 user32 mfplat mfuuid wmcodecdspuuid ole32
+            ws2_32 iphlpapi shell32 d3d11 dxgi gdi32 user32 mfplat mfuuid wmcodecdspuuid ole32
         )
     elseif(APPLE)
         add_executable(OpenRemote MACOSX_BUNDLE

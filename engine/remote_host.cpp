@@ -126,6 +126,12 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
         return false;
     }
 
+    svc_channel_.Reset(transport_, [this](uint8_t svc_id, uint8_t op, uint32_t stream_id,
+                                          const uint8_t* data, size_t len) {
+        host_services_.OnMessage(svc_id, op, stream_id, data, len);
+    });
+    host_services_.AttachChannel(&svc_channel_);
+
     if (!transport_->StartSession(ROLE_HOST, peer,
             [this](const UdpHeader& hdr, const uint8_t* payload, size_t len) {
                 OnPacket(hdr, payload, len);
@@ -145,7 +151,9 @@ void RemoteHost::Stop() {
     if (stream_thread_.joinable()) {
         stream_thread_.join();
     }
-    // Always release held buttons/modifiers, restore physical monitor, and remove virtual display on disconnect
+    // Always release held buttons/modifiers, stop remote services, restore physical monitor, and remove virtual display
+    host_services_.StopAll();
+    svc_channel_.Clear();
     InputInjector::ReleaseAll();
     privacy_screen_.SetEnabled(false);
 #ifdef __APPLE__
@@ -438,6 +446,14 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
         }
         break;
     }
+    case PKT_SVC_DATA: {
+        svc_channel_.OnDataPacket(payload, len);
+        break;
+    }
+    case PKT_SVC_ACK: {
+        svc_channel_.OnAckPacket(payload, len);
+        break;
+    }
     default:
         break;
     }
@@ -708,6 +724,7 @@ void RemoteHost::StreamLoop() {
         }
 
         int64_t loop_start = NowMs();
+        svc_channel_.TickRetransmit();
         if (!wallpaper_sent_ && (tr_stats.mode == LinkMode::P2P_LAN || tr_stats.mode == LinkMode::P2P_WAN ||
                                  (tr_stats.mode == LinkMode::RELAY && last_meta_sync_ms > 0))) {
             SendWallpaperIfPending();
