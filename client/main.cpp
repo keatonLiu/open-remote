@@ -42,6 +42,7 @@ int main(int argc, char* argv[]) {
     app.setOrganizationName("OpenRemote");
     app.setQuitOnLastWindowClosed(false); // Stay alive in tray / menu bar when main window closes!
     app.setStyle(new openremote::OpenRemoteStyle());
+    openremote::ApplyLightAppearance(app);
     app.setWindowIcon(openremote::CreateAppIcon());
     app.setStyleSheet(openremote::GetOpenRemoteLightStyleSheet());
 

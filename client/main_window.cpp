@@ -1427,6 +1427,7 @@ void MainWindow::CheckForUpdates(bool silent) {
         QPushButton* btn_now = box.addButton(QStringLiteral("立即下载并更新"), QMessageBox::AcceptRole);
         QPushButton* btn_web = box.addButton(QStringLiteral("浏览器打开"), QMessageBox::ActionRole);
         box.addButton(QStringLiteral("稍后再说"), QMessageBox::RejectRole);
+        box.setDefaultButton(btn_now);
         box.exec();
 
         if (box.clickedButton() == btn_now && !dl_url.isEmpty()) {

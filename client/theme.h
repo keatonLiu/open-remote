@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QEasingCurve>
@@ -8,6 +9,7 @@
 #include <QIcon>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPalette>
 #include <QPixmap>
 #include <QPointer>
 #include <QPolygonF>
@@ -15,6 +17,7 @@
 #include <QPushButton>
 #include <QSpinBox>
 #include <QString>
+#include <QStyleHints>
 #include <QStyleOption>
 #include <QStyleOptionButton>
 #include <QVariantAnimation>
@@ -609,6 +612,53 @@ QPushButton[class="StarBtn"][starred="true"] {
     background-color: #FFFBEB;
 }
 
+/* ==================== Prompts (message box, text input, download progress) ==================== */
+QMessageBox, QInputDialog, QProgressDialog {
+    background-color: #FFFFFF;
+}
+
+QMessageBox QLabel, QInputDialog QLabel, QProgressDialog QLabel {
+    color: #1F2329;
+    background: transparent;
+}
+
+QMessageBox QPushButton, QInputDialog QPushButton, QProgressDialog QPushButton {
+    background-color: #FFFFFF;
+    color: #1F2329;
+    border: 1px solid #D8DFE9;
+    border-radius: 7px;
+    padding: 7px 18px;
+}
+
+QMessageBox QPushButton:hover, QInputDialog QPushButton:hover, QProgressDialog QPushButton:hover {
+    background-color: #F4F8FF;
+    border-color: #2B75F3;
+}
+
+QMessageBox QPushButton:default, QInputDialog QPushButton:default {
+    background-color: #2B75F3;
+    color: #FFFFFF;
+    border-color: #2B75F3;
+}
+
+QMessageBox QPushButton:default:hover, QInputDialog QPushButton:default:hover {
+    background-color: #1D63DB;
+}
+
+QProgressDialog QProgressBar {
+    background-color: #E8EDF3;
+    color: #1F2329;
+    border: none;
+    border-radius: 4px;
+    min-height: 18px;
+    text-align: center;
+}
+
+QProgressDialog QProgressBar::chunk {
+    background-color: #8DB8FA;
+    border-radius: 4px;
+}
+
 QMenu {
     background-color: #FFFFFF;
     border: 1px solid #E2E8F0;
@@ -858,6 +908,40 @@ QPushButton[class="TileDangerBtn"]:hover {
     background-color: #FFE4E6;
 }
 )");
+}
+
+// The style sheet is a light theme with dark text. Without a palette of our own, everything it does not cover
+// (message boxes, dialogs, plain buttons) turns black when the system is in dark mode.
+inline void ApplyLightAppearance(QApplication& app) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    app.styleHints()->setColorScheme(Qt::ColorScheme::Light); // native title bars and file dialogs too
+#endif
+    QPalette pal;
+    auto set = [&pal](QPalette::ColorRole role, const char* normal, const char* disabled) {
+        pal.setColor(QPalette::All, role, QColor(normal));
+        pal.setColor(QPalette::Disabled, role, QColor(disabled));
+    };
+    set(QPalette::Window, "#FFFFFF", "#FFFFFF");
+    set(QPalette::WindowText, "#1F2329", "#A3ABB6");
+    set(QPalette::Base, "#FFFFFF", "#F7F9FC");
+    set(QPalette::AlternateBase, "#F7F9FC", "#F7F9FC");
+    set(QPalette::Text, "#1F2329", "#A3ABB6");
+    set(QPalette::PlaceholderText, "#98A2B0", "#C0C7D0");
+    set(QPalette::Button, "#F7F9FC", "#F3F4F6");
+    set(QPalette::ButtonText, "#1F2329", "#A3ABB6");
+    set(QPalette::BrightText, "#FFFFFF", "#FFFFFF");
+    set(QPalette::ToolTipBase, "#FFFFFF", "#FFFFFF");
+    set(QPalette::ToolTipText, "#161717", "#161717");
+    set(QPalette::Highlight, "#2B75F3", "#C5CFE0");
+    set(QPalette::HighlightedText, "#FFFFFF", "#FFFFFF");
+    set(QPalette::Link, "#1D63DB", "#A3ABB6");
+    set(QPalette::LinkVisited, "#1D63DB", "#A3ABB6");
+    set(QPalette::Light, "#FFFFFF", "#FFFFFF");
+    set(QPalette::Midlight, "#F0F3F7", "#F0F3F7");
+    set(QPalette::Mid, "#C5CCD6", "#C5CCD6");
+    set(QPalette::Dark, "#A3ABB6", "#A3ABB6");
+    set(QPalette::Shadow, "#6B727A", "#6B727A");
+    app.setPalette(pal);
 }
 
 inline QString GetOpenRemoteDarkStyleSheet() {
