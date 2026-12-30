@@ -133,6 +133,7 @@ if(WIN32 OR APPLE)
         client/update_reconnect.h
         client/remote_tools.cpp
         client/video_window.cpp
+        common/self_heal.cpp
         client/settings_widgets.h
         client/settings_page.cpp
         client/main_window.cpp
@@ -238,6 +239,9 @@ if(WIN32 OR APPLE)
     if(WIN32)
         target_link_libraries(openremote_selftest PRIVATE openremote_audio)
     endif()
+
+    add_executable(self_heal_test tests/self_heal_test.cpp common/self_heal.cpp common/logger.cpp)
+    target_include_directories(self_heal_test PRIVATE common)
 
     # Remote terminal / port mapping shutdown regression test (no server or screen needed)
     add_executable(host_services_test

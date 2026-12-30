@@ -1,4 +1,5 @@
 #include "main_window.h"
+#include "self_heal.h"
 #include "theme.h"
 #include "ui_effects.h"
 #include "version.h"
@@ -1183,7 +1184,7 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     ApplyAutoStart(auto_start_chk_ && auto_start_chk_->isChecked());
     power_mgr_.StartWakeObserver([this]() {
         QMetaObject::invokeMethod(this, [this]() {
-            if (remote_host_.IsRunning()) {
+            if (HostActive()) {
                 remote_host_.NotifyDisplayWoke();
                 // An incoming call wakes the display itself. Probing NAT now would read from the UDP socket the
                 // session is using and steal its packets, so leave a working connection alone.
@@ -1204,7 +1205,7 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     // A computer that is only ever controlled runs for weeks and would never hear of a new version
     auto* update_timer = new QTimer(this);
     connect(update_timer, &QTimer::timeout, this, [this]() {
-        if (auto_update_chk_->isChecked() && !video_window_ && !remote_host_.IsRunning() && !QApplication::activeModalWidget()) CheckForUpdates(true);
+        if (auto_update_chk_->isChecked() && !video_window_ && !HostBusy() && !QApplication::activeModalWidget()) CheckForUpdates(true);
     });
     update_timer->start(std::chrono::hours(4));
 #ifdef _WIN32
@@ -1267,6 +1268,7 @@ MainWindow::~MainWindow() {
         video_window_->close();
         video_window_ = nullptr;
     }
+    if (host_stop_thread_ && !host_stop_thread_->wait(8000)) std::_Exit(0);
     remote_host_.Stop();
     signal_client_.DisconnectFromServer();
 }
@@ -1285,6 +1287,7 @@ void MainWindow::ShowAndActivate() {
 void MainWindow::PrepareQuit() {
     if (really_quit_) return;
     really_quit_ = true;
+    self_heal::Quitting();
     SaveSettings();
     power_mgr_.StopWakeObserver();
     power_mgr_.SetKeepDisplayAwake(false);
@@ -1367,7 +1370,7 @@ void MainWindow::SetupSystemTray() {
 
 void MainWindow::UpdateTrayStatus() {
     if (!tray_icon_) return;
-    QString st = remote_host_.IsRunning()
+    QString st = HostActive()
         ? QStringLiteral("被控中")
         : (signal_client_.IsConnected() ? QStringLiteral("在线待机") : QStringLiteral("连接中"));
     tray_icon_->setToolTip(QStringLiteral("OpenRemote v%1 · %2 (%3)")
@@ -1652,7 +1655,7 @@ void MainWindow::StartDownloadAndInstallUpdate(const QString& url_str, const QSt
         if (ps.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
             QTextStream ts(&ps);
             ts << "$ErrorActionPreference = 'SilentlyContinue'\n"
-               << "Wait-Process -Id " << pid << " -Timeout 10\n"
+               << "Wait-Process -Id " << pid << " -Timeout 20\n"
                << "Start-Sleep -Milliseconds 600\n"
                << "Remove-Item -Recurse -Force '" << stage_dir << "'\n"
                << "Expand-Archive -Path '" << zip_native << "' -DestinationPath '" << stage_dir << "' -Force\n"
@@ -1681,7 +1684,7 @@ void MainWindow::StartDownloadAndInstallUpdate(const QString& url_str, const QSt
         if (sh.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
             QTextStream ts(&sh);
             ts << "#!/bin/bash\n"
-               << "for i in $(seq 1 40); do kill -0 " << pid << " 2>/dev/null || break; sleep 0.2; done\n"
+               << "for i in $(seq 1 100); do kill -0 " << pid << " 2>/dev/null || break; sleep 0.2; done\n"
                << "MNT=\"$(mktemp -d /tmp/openremote_mnt.XXXXXX)\"\n"
                << "if hdiutil attach -nobrowse -quiet -mountpoint \"$MNT\" \"" << pkg_path << "\"; then\n"
                << "  if [ -d \"$MNT/OpenRemote.app\" ] && [ -w \"/Applications\" ]; then\n"
@@ -1709,7 +1712,7 @@ void MainWindow::StartDownloadAndInstallUpdate(const QString& url_str, const QSt
 // The viewer keeps its window open and reconnects by itself (UpdateReconnector). Signing off right away matters: as
 // long as the server knows this process, the viewer's request would still reach it instead of the new version.
 void MainWindow::TellViewerAboutRestart() {
-    if (remote_host_.IsRunning()) {
+    if (HostActive()) {
         for (int i = 0; i < 3; ++i) {
             remote_host_.SendUpdateState(HOST_UPDATE_RESTARTING, 100);
             QThread::msleep(20);
@@ -2026,10 +2029,10 @@ void MainWindow::BuildUi() {
     hero_banner_btn_ = new QPushButton(QStringLiteral("复制控制码"), hero_banner_);
     hero_banner_btn_->setProperty("class", "BannerBtn");
     connect(hero_banner_btn_, &QPushButton::clicked, this, [this]() {
-        bool has_active = (selected_device_id_ == kSelfDeviceKey && remote_host_.IsRunning()) ||
+        bool has_active = (selected_device_id_ == kSelfDeviceKey && HostActive()) ||
                           (video_window_ && video_window_->TargetId() == selected_device_id_);
         if (has_active) {
-            if (remote_host_.IsRunning()) onKickHostSession();
+            if (HostActive()) onKickHostSession();
             if (video_window_) video_window_->close();
             RefreshSelectedDeviceHero();
         } else {
@@ -2050,7 +2053,7 @@ void MainWindow::BuildUi() {
 
     auto trigger_primary_action = [this]() {
         if (selected_device_id_ == kSelfDeviceKey) {
-            if (remote_host_.IsRunning()) {
+            if (HostActive()) {
                 onKickHostSession();
             } else {
                 onSwitchPage(1);
@@ -2149,10 +2152,10 @@ void MainWindow::BuildUi() {
     hero_grid_btn_->setToolTip(QStringLiteral("更多快捷操作"));
     connect(hero_grid_btn_, &QPushButton::clicked, this, [this]() {
         QMenu menu(this);
-        bool priv_on = remote_host_.IsRunning() ? remote_host_.IsPrivacyScreenEnabled()
+        bool priv_on = HostActive() ? remote_host_.IsPrivacyScreenEnabled()
                                                 : (default_privacy_chk_ && default_privacy_chk_->isChecked());
         menu.addAction(priv_on ? QStringLiteral("关闭隐私屏") : QStringLiteral("开启隐私屏"), [this]() {
-            if (remote_host_.IsRunning()) {
+            if (HostActive()) {
                 remote_host_.SetPrivacyScreen(!remote_host_.IsPrivacyScreenEnabled());
                 RefreshSelectedDeviceHero();
             } else if (default_privacy_chk_) {
@@ -2515,7 +2518,7 @@ void MainWindow::RefreshSelectedDeviceHero() {
     bool is_self = (selected_device_id_ == kSelfDeviceKey);
     self_cred_panel_->setVisible(is_self);
     const bool session_active = is_self
-        ? remote_host_.IsRunning()
+        ? HostActive()
         : (video_window_ && video_window_->TargetId() == selected_device_id_);
     hero_banner_->setVisible(session_active);
     hero_center_status_lbl_->setVisible(session_active);
@@ -2538,7 +2541,7 @@ void MainWindow::RefreshSelectedDeviceHero() {
             ? QStringLiteral("<span style='color:#0EFFAF;'>●</span>&nbsp;在线")
             : QStringLiteral("<span style='color:#9CA3AF;'>●</span>&nbsp;离线"));
 
-        if (remote_host_.IsRunning()) {
+        if (HostActive()) {
             auto st = remote_host_.GetStats();
             hero_banner_tag_->setText(QStringLiteral("被控中"));
             hero_banner_lbl_->setText(QStringLiteral("设备 %1 正在控制此电脑 (%2×%3 · %4 FPS)")
@@ -3002,7 +3005,7 @@ void MainWindow::RebuildDeviceViews() {
 #else
     bool self_is_mac = false;
 #endif
-    add_sidebar_item(kSelfDeviceKey, QSysInfo::machineHostName(), signal_client_.IsConnected(), remote_host_.IsRunning(), self_is_mac);
+    add_sidebar_item(kSelfDeviceKey, QSysInfo::machineHostName(), signal_client_.IsConnected(), HostActive(), self_is_mac);
     for (const auto& d : saved_devices_) {
         QString label = d.alias.isEmpty() ? FormatDeviceId(d.device_id) : d.alias;
         bool is_mac = label.contains("Mac", Qt::CaseInsensitive);
@@ -3113,7 +3116,7 @@ void MainWindow::RebuildDeviceViews() {
 // the network changes and again after a failure; nobody has to ask for it.
 void MainWindow::onProbeAndRegister() {
     // Probing reads from the UDP socket that a session would be using, and would steal its packets
-    if (remote_host_.IsRunning() || probe_thread_) {
+    if (HostBusy() || probe_thread_) {
         probe_wanted_ = true;
         return;
     }
@@ -3163,7 +3166,7 @@ QStringList MainWindow::CurrentLanIps() {
 
 // Another Wi-Fi, a cable, a VPN: the addresses other computers were told are wrong from then on
 void MainWindow::WatchNetwork() {
-    if (probe_thread_ || remote_host_.IsRunning()) return;
+    if (probe_thread_ || HostBusy()) return;
     QStringList now = CurrentLanIps(), known = lan_ips_;
     now.sort();
     known.sort();
@@ -3435,7 +3438,7 @@ void MainWindow::onConnectAck(const ConnectAckInfo& info) {
 }
 
 void MainWindow::onLocalClipboardChanged() {
-    if (!remote_host_.IsRunning() || !auto_clip_chk_->isChecked()) return;
+    if (!HostActive() || !auto_clip_chk_->isChecked()) return;
     if (ignore_next_host_clip_) {
         ignore_next_host_clip_ = false;
         return;
@@ -3454,6 +3457,11 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
         return;
     }
 
+    if (HostBusy()) { // the session before has to be gone first
+        pending_call_ = std::make_unique<IncomingCallInfo>(info);
+        EndHostSession(false);
+        return;
+    }
     if (probe_thread_) probe_thread_->wait(); // it is using the socket this session needs, for less than a second
 
     onAppendLog(QStringLiteral("[被控] 收到远控呼叫 from=%1 pub=%2:%3 nat=%4 relay_token=%5")
@@ -3595,26 +3603,56 @@ void MainWindow::ChangeSecureService(bool install) {
 }
 #endif
 
-// Called before the session is taken down, so that the desktop is not on show between privacy screen and lock
-void MainWindow::LockAfterSession() {
-    if (!lock_on_end_chk_->isChecked() || session_locked_) return;
-    if (!remote_host_.GetStats().transport.peer_heard) return; // a call that never got through
-    session_locked_ = true;
-    const bool ok = PowerManager::LockScreen();
-    onAppendLog(ok ? QStringLiteral("[被控] 远程连接已断开，已锁定屏幕")
-                   : QStringLiteral("[被控] 远程连接已断开，但锁定屏幕失败"));
+bool MainWindow::WantsLock() const {
+    return lock_on_end_chk_->isChecked() && !session_locked_ &&
+           remote_host_.GetStats().transport.peer_heard; // not for a call that never got through
+}
+
+void MainWindow::LogLock(bool ok) {
+    onAppendLog(ok ? QStringLiteral("[被控] 远程连接已断开，已锁定屏幕") : QStringLiteral("[被控] 远程连接已断开，但锁定屏幕失败"));
+}
+
+// Locking the screen and stopping the capture ask other processes and wait for threads. Whatever takes long there must
+// not stop the main thread: it keeps this computer online.
+void MainWindow::EndHostSession(bool may_lock) {
+    if (!HostActive()) return;
+    const bool lock = may_lock && WantsLock();
+    if (lock) session_locked_ = true;
+    auto locked = std::make_shared<bool>(false);
+    host_stop_clock_.start();
+    host_stop_thread_ = QThread::create([this, lock, locked]() {
+#ifdef _WIN32
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+#endif
+        if (lock) *locked = PowerManager::LockScreen(); // first, or the desktop shows between privacy screen and lock
+        remote_host_.Stop();
+#ifdef _WIN32
+        if (SUCCEEDED(com)) CoUninitialize();
+#endif
+    });
+    connect(host_stop_thread_, &QThread::finished, this, [this, lock, locked]() {
+        host_stop_thread_->deleteLater();
+        host_stop_thread_ = nullptr;
+        if (really_quit_) return;
+        if (lock) LogLock(*locked);
+        if (pending_call_) {
+            const auto call = std::move(pending_call_);
+            onIncomingCall(*call);
+        }
+        if (!HostActive()) power_mgr_.SetKeepDisplayAwake(false);
+    });
+    host_stop_thread_->start();
+    active_host_session_id_.clear();
+    active_host_peer_id_.clear();
+    RebuildDeviceViews();
+    RefreshSelectedDeviceHero();
+    UpdateTrayStatus();
 }
 
 void MainWindow::onPeerDisconnected(const QString& session_id, const QString& reason) {
-    if (session_id == active_host_session_id_ && remote_host_.IsRunning()) {
-        LockAfterSession();
-        remote_host_.Stop();
-        power_mgr_.SetKeepDisplayAwake(false);
-        active_host_session_id_.clear();
-        active_host_peer_id_.clear();
-        RebuildDeviceViews();
-        RefreshSelectedDeviceHero();
-        UpdateTrayStatus();
+    if (pending_call_ && pending_call_->session_id == session_id) pending_call_.reset(); // gave up waiting
+    if (session_id == active_host_session_id_ && HostActive()) {
+        EndHostSession(true);
         onAppendLog(QStringLiteral("[被控] 主控端已断开 session=%1").arg(session_id));
     }
     if (video_window_ && video_window_->SessionId() == session_id) {
@@ -3632,27 +3670,25 @@ void MainWindow::onPeerDisconnected(const QString& session_id, const QString& re
 }
 
 void MainWindow::onKickHostSession() {
-    if (remote_host_.IsRunning()) {
+    if (HostActive()) {
         signal_client_.SendDisconnect(active_host_session_id_, active_host_peer_id_);
-        LockAfterSession();
-        remote_host_.Stop();
-        power_mgr_.SetKeepDisplayAwake(false);
-        active_host_session_id_.clear();
-        active_host_peer_id_.clear();
-        RebuildDeviceViews();
-        RefreshSelectedDeviceHero();
-        UpdateTrayStatus();
+        EndHostSession(true);
         onAppendLog(QStringLiteral("[被控] 已主动断开当前远程控制会话"));
     }
 }
 
 void MainWindow::onHostStatsTick() {
     // A viewer that crashed or lost its network never says goodbye
-    if (remote_host_.IsRunning() && !session_locked_ && lock_on_end_chk_->isChecked() &&
-        remote_host_.GetStats().transport.peer_silent_ms >= 30000) {
-        LockAfterSession();
+    if (HostActive() && WantsLock() && remote_host_.GetStats().transport.peer_silent_ms >= 30000) {
+        session_locked_ = true;
+        auto locked = std::make_shared<bool>(false);
+        auto* t = QThread::create([locked]() { *locked = PowerManager::LockScreen(); });
+        connect(t, &QThread::finished, this, [this, locked]() { LogLock(*locked); });
+        connect(t, &QThread::finished, t, &QObject::deleteLater);
+        t->start();
     }
-    if (remote_host_.IsRunning() && selected_device_id_ == kSelfDeviceKey) {
+    if (host_stop_thread_ && host_stop_clock_.elapsed() > 25000) self_heal::Restart("a session does not end"); // no new one could start
+    if (HostActive() && selected_device_id_ == kSelfDeviceKey) {
         RefreshSelectedDeviceHero();
     }
 }

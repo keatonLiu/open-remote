@@ -2,10 +2,13 @@
 #include <QCommandLineParser>
 #include <QEvent>
 #include <QLocalServer>
+#include <QDir>
 #include <QLocalSocket>
+#include <QTimer>
 
 #include "logger.h"
 #include "main_window.h"
+#include "self_heal.h"
 #include "theme.h"
 
 namespace {
@@ -107,6 +110,25 @@ int main(int argc, char* argv[]) {
 
     if (!start_background) {
         win.show();
+    }
+
+    if (profile == "default") { // others are for development
+        openremote::self_heal::Options heal;
+#ifdef __APPLE__
+        // Six seconds: if the system's login item starts it again as well, that one is up by then and this one gives way
+        QString bundle = QDir(QCoreApplication::applicationDirPath() + "/../..").canonicalPath();
+        const QString open = QStringLiteral("sleep 6; exec /usr/bin/open -n '%1'").arg(bundle.replace("'", "'\\''"));
+        heal.command = (open + " --args --background").toStdString();
+        heal.command_visible = open.toStdString();
+#elif defined(_WIN32)
+        const QString start = QStringLiteral("ping -n 4 127.0.0.1 >nul & start \"\" \"%1\"").arg(QDir::toNativeSeparators(QCoreApplication::applicationFilePath()));
+        heal.command = (start + " --background").toStdString();
+        heal.command_visible = start.toStdString();
+#endif
+        openremote::self_heal::Start(heal);
+        auto* beat = new QTimer(&win);
+        QObject::connect(beat, &QTimer::timeout, &win, [&win]() { openremote::self_heal::Beat(win.isVisible()); });
+        beat->start(1000);
     }
     return app.exec();
 }

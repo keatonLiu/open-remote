@@ -145,6 +145,7 @@ jobs:
         timeout-minutes: 2
         run: |
           ./build_macos/host_services_test
+          ./build_macos/self_heal_test
           ./build_macos/update_reconnect_test
 
       - name: Test adaptive bitrate & progressive sharpening

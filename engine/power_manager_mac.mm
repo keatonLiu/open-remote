@@ -6,6 +6,9 @@
 #import <IOKit/pwr_mgt/IOPMLib.h>
 
 #include <dlfcn.h>
+
+#include <atomic>
+#include <memory>
 #include <mutex>
 
 namespace openremote {
@@ -169,9 +172,20 @@ bool PowerManager::LockScreen() {
         void* lib = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY);
         return lib ? reinterpret_cast<LockFn>(dlsym(lib, "SACLockScreenImmediate")) : nullptr;
     }();
-    const bool ok = lock && lock() == 0;
-    Logf("Power", "Lock screen: %s", ok ? "ok" : lock ? "failed" : "not available");
-    return ok;
+    if (!lock) {
+        Logf("Power", "Lock screen: not available");
+        return false;
+    }
+    // It asks another process, and the session has to end in any case
+    auto result = std::make_shared<std::atomic<int>>(-1);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        result->store(lock());
+        dispatch_semaphore_signal(done);
+    });
+    const bool answered = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0;
+    Logf("Power", "Lock screen: %s (%d)", !answered ? "no answer yet" : result->load() == 0 ? "ok" : "failed", result->load());
+    return !answered || result->load() == 0;
 }
 
 } // namespace openremote

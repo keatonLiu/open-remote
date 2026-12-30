@@ -38,6 +38,7 @@ struct PrivacyScreenController::Impl {
                                                       styleMask:NSWindowStyleMaskBorderless
                                                         backing:NSBackingStoreBuffered
                                                           defer:NO];
+            w.releasedWhenClosed = NO; // or closing it releases it once more than ARC expects, which crashes
             [w setTitle:@"OpenRemotePrivacyOverlay"];
             [w setBackgroundColor:[NSColor colorWithRed:0.02 green:0.03 blue:0.05 alpha:1.0]];
             [w setOpaque:YES];
@@ -76,7 +77,7 @@ struct PrivacyScreenController::Impl {
             Logf("Privacy", "Destroyed macOS privacy overlay windows");
         };
         if ([NSThread isMainThread]) block();
-        else dispatch_sync(dispatch_get_main_queue(), block);
+        else dispatch_async(dispatch_get_main_queue(), block); // nobody needs to wait for it
     }
 
     bool CreateWindows() {

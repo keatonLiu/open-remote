@@ -14,7 +14,10 @@
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QSystemTrayIcon>
+#include <QElapsedTimer>
 #include <QThread>
+
+#include <memory>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QHash>
@@ -129,6 +132,15 @@ private:
     QStringList seen_lan_ips_; // at the last look, if different
     QString server_host_;
     uint16_t signal_port_ = 0, stun1_port_ = 0, stun2_port_ = 0;
+    // The controlled side's session. Ending one takes a moment and happens beside the main thread.
+    bool HostBusy() const { return remote_host_.IsRunning() || host_stop_thread_; }    // uses the UDP socket
+    bool HostActive() const { return remote_host_.IsRunning() && !host_stop_thread_; } // may be used
+    void EndHostSession(bool may_lock);
+    bool WantsLock() const;
+    void LogLock(bool ok);
+    QThread* host_stop_thread_ = nullptr;
+    QElapsedTimer host_stop_clock_;
+    std::unique_ptr<IncomingCallInfo> pending_call_; // came while the one before was ending
     QThread* probe_thread_ = nullptr;
     bool probe_wanted_ = false; // as soon as the socket is free
     bool probe_again_ = false;  // a repeat after a failure, the connection to the server is fine
@@ -207,7 +219,6 @@ private:
     QCheckBox* secure_service_chk_ = nullptr;
     QLabel* secure_service_hint_ = nullptr;
 #endif
-    void LockAfterSession(); // if the user wants that
     bool session_locked_ = false; // already done for the current session
 
     // Page 1: Remote Assist & History
