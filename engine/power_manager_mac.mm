@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 
+#include <dlfcn.h>
 #include <mutex>
 
 namespace openremote {
@@ -159,6 +160,18 @@ void PowerManager::StopWakeObserver() {
         impl_->screen_wake_obs = nil;
     }
     impl_->on_wake_cb = nullptr;
+}
+
+bool PowerManager::LockScreen() {
+    // There is no public call for this; it is the one behind the Apple menu's "Lock Screen"
+    using LockFn = int (*)();
+    static LockFn lock = [] {
+        void* lib = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY);
+        return lib ? reinterpret_cast<LockFn>(dlsym(lib, "SACLockScreenImmediate")) : nullptr;
+    }();
+    const bool ok = lock && lock() == 0;
+    Logf("Power", "Lock screen: %s", ok ? "ok" : lock ? "failed" : "not available");
+    return ok;
 }
 
 } // namespace openremote

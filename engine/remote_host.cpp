@@ -40,19 +40,7 @@ RemoteHost::~RemoteHost() {
     Stop();
 }
 
-bool RemoteHost::ReducedSize(uint32_t step, uint32_t& w, uint32_t& h) const {
-    if (step == 2) {
-        w = fit_w_;
-        h = fit_h_;
-    } else {
-        w = (encoder_.Width() / (step - 1)) & ~1u;
-        h = (encoder_.Height() / (step - 1)) & ~1u;
-    }
-    return w * h >= 640u * 360u; // smaller is not worth it
-}
-
 bool RemoteHost::ReinitEncoderForCurrentDisplay() {
-    shrink_ = 1;
     uint32_t enc_w = capturer_.Width();
     uint32_t enc_h = capturer_.Height();
     if (enc_w == 0 || enc_h == 0) return false;
@@ -85,23 +73,6 @@ bool RemoteHost::ReinitEncoderForCurrentDisplay() {
     }
 
     // Ready before it is needed: creating it in the middle of a drag would itself be a hitch
-    fit_w_ = fit_h_ = 0;
-    uint32_t sw = motion_width_.load(), sh = motion_height_.load();
-    if (sw > 0 && sh > 0 && encoder_.Width() * encoder_.Height() > motion_above_pixels_) {
-        if ((encoder_.Height() > encoder_.Width()) != (sh > sw)) std::swap(sw, sh);
-        const double scale = std::min(static_cast<double>(sw) / encoder_.Width(), static_cast<double>(sh) / encoder_.Height());
-        if (scale < 0.9) {
-            fit_w_ = static_cast<uint32_t>(encoder_.Width() * scale) & ~15u;
-            fit_h_ = static_cast<uint32_t>(encoder_.Height() * scale) & ~1u;
-        }
-    }
-    uint32_t red_w = 0, red_h = 0;
-    if (ReducedSize(fit_w_ ? 2 : 3, red_w, red_h) &&
-        (motion_encoder_.Width() != red_w || motion_encoder_.Height() != red_h ||
-         motion_encoder_.CodecType() != encoder_.CodecType())) {
-        motion_encoder_.Initialize(red_w, red_h, target_fps_.load(), target_bitrate_kbps_.load(), encoder_.CodecType());
-    }
-
     {
         std::lock_guard<std::mutex> lk(rect_mtx_);
         active_rect_ = capturer_.ActiveDisplayRect();
@@ -132,9 +103,8 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
     target_bitrate_kbps_.store(std::max<uint32_t>(1000, std::min<uint32_t>(60000, cfg.target_bitrate_kbps)));
     max_width_.store(cfg.max_width);
     max_height_.store(cfg.max_height);
-    motion_width_.store(cfg.motion_width);
-    motion_height_.store(cfg.motion_height);
-    motion_above_pixels_ = cfg.motion_above_pixels;
+    view_width_.store(0);
+    view_height_.store(0);
     target_codec_.store((cfg.codec_type == CODEC_H265) ? CODEC_H265 : CODEC_H264);
     fec_enabled_.store(cfg.fec_enabled);
     allow_input_.store(cfg.allow_input);
@@ -148,7 +118,7 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
     wallpaper_jpeg_ = cfg.wallpaper_jpeg;
     wallpaper_sent_ = wallpaper_jpeg_.empty();
 
-    capturer_.SetMaxCaptureSize(cfg.max_width, cfg.max_height);
+    capturer_.SetPictureLimits(Limits());
     capturer_.PrepareSession();
 
     // Capture is brought up by the stream thread (EnsureCapture), after the network session exists: a display
@@ -216,8 +186,6 @@ void RemoteHost::Stop() {
     // Not only here, because that thread can be blocked in a tunnel send() that the first call wakes up.
     host_services_.StopAll();
     encoder_.Shutdown();
-    motion_encoder_.Shutdown();
-    shrink_ = 1;
     capturer_.Shutdown();
     capture_ready_.store(false);
     std::lock_guard<std::mutex> lk(cache_mtx_);
@@ -546,9 +514,9 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
 bool RemoteHost::EncodeCaptured(const CapturedFrame& cap, bool force_keyframe,
                                 std::vector<uint8_t>& out, bool& is_keyframe) {
 #ifdef __APPLE__
-    return ActiveEncoder().EncodePixelBuffer(cap.native.get(), force_keyframe, out, is_keyframe);
+    return encoder_.EncodePixelBuffer(cap.native.get(), force_keyframe, out, is_keyframe);
 #else
-    return ActiveEncoder().EncodeBgra(cap.bgra.data(), cap.width, cap.height, cap.stride, force_keyframe, out, is_keyframe);
+    return encoder_.EncodeBgra(cap.bgra.data(), cap.width, cap.height, cap.stride, force_keyframe, out, is_keyframe);
 #endif
 }
 
@@ -622,7 +590,7 @@ void RemoteHost::SendEncodedFrame(
         fh.frame_size = static_cast<uint32_t>(annexb.size());
         fh.capture_ts_us = capture_ts_us;
         fh.encode_ms = encode_ms;
-        fh.codec_id = static_cast<uint16_t>(ActiveEncoder().CodecType() | (ActiveEncoder().IsFullRange() ? 0x0100u : 0u));
+        fh.codec_id = static_cast<uint16_t>(encoder_.CodecType() | (encoder_.IsFullRange() ? 0x0100u : 0u));
 
         std::vector<uint8_t> pkt(sizeof(VideoFragHeader) + clen);
         std::memcpy(pkt.data(), &fh, sizeof(VideoFragHeader));
@@ -665,7 +633,7 @@ void RemoteHost::SendEncodedFrame(
                 fech.frame_size = static_cast<uint32_t>(annexb.size());
                 fech.capture_ts_us = capture_ts_us;
                 fech.encode_ms = encode_ms;
-                fech.codec_id = static_cast<uint16_t>(ActiveEncoder().CodecType() | (ActiveEncoder().IsFullRange() ? 0x0100u : 0u));
+                fech.codec_id = static_cast<uint16_t>(encoder_.CodecType() | (encoder_.IsFullRange() ? 0x0100u : 0u));
 
                 std::vector<uint8_t> fpkt(sizeof(VideoFecHeader) + sizeof(uint16_t) + parity.parity_data.size());
                 std::memcpy(fpkt.data(), &fech, sizeof(VideoFecHeader));
@@ -784,9 +752,10 @@ void RemoteHost::StreamLoop() {
     CapturedFrame last_static_cap;
     std::vector<uint8_t> encoded;
 
-    // Fluid first, sharp second: while the picture changes, every frame is kept within what the link carries, so
-    // changed areas may look soft. Once it stands still, the same picture is encoded again and again, each pass
-    // sharper, until another pass has nothing left to add.
+    // Fluid first, sharp second: every frame is kept within what the preset and the link carry. Unchanged areas cost
+    // next to nothing and stay sharp, so the whole budget goes to what moves, and only that looks soft if it is not
+    // enough. The size never changes for motion: that would blur everything. Once the picture stands still, it is
+    // encoded again and again, each pass sharper, until another pass has nothing left to add.
     constexpr int kMaxRefinePasses = 30;
     int refine_passes_left = 0;
     int converged_passes = 0;
@@ -795,16 +764,6 @@ void RemoteHost::StreamLoop() {
     uint32_t applied_quality = 0;
     bool rate_ctl_ready = false;
 
-    // At a given resolution an encoder can only get so coarse; beyond that it drops frames and motion stutters.
-    // Then half the resolution goes out, or a third if that is still too much, until the picture settles.
-    constexpr uint32_t kMaxShrink = 4;
-    int too_heavy = 0;
-    int64_t last_big_change_ms = 0;
-    int64_t shrunk_at_ms = 0;
-    // Above the viewer's screen size a picture is a bit sharper, but takes too long to encode for 60 fps. So a still
-    // picture is sent in full, and one that moves in the size of that screen.
-    int motion_run = 0;
-
     // Numbers for PKT_HOST_PERF
     uint64_t perf_seq = 0;
     int64_t perf_held_ms = 0;
@@ -812,30 +771,12 @@ void RemoteHost::StreamLoop() {
     int64_t perf_last_frame_ms = 0;
     double perf_share = 0.0;
     uint32_t perf_changed = 0;
-    auto set_shrink = [&](uint32_t n) {
-        too_heavy = 0;
-        if (n == shrink_) return;
-        if (n > 1) {
-            uint32_t w = 0, h = 0;
-            if (!ReducedSize(n, w, h)) return;
-            if ((motion_encoder_.Width() != w || motion_encoder_.Height() != h ||
-                 motion_encoder_.CodecType() != encoder_.CodecType()) &&
-                !motion_encoder_.Initialize(w, h, target_fps_.load(), rate_ctl_.RateKbps(), encoder_.CodecType())) {
-                return;
-            }
-        }
-        shrink_ = n;
-        applied_kbps = 0;
-        force_idr_.store(true);
-        Logf("Host", "%s: %ux%u at %u kbps", n == 1 ? "Back to full resolution" : n == 2 ? "Motion in screen size" : "Heavy motion, reduced resolution",
-             ActiveEncoder().Width(), ActiveEncoder().Height(), rate_ctl_.RateKbps());
-    };
     auto apply_rate = [&](uint32_t kbps, uint32_t quality) {
         const uint32_t diff = kbps > applied_kbps ? kbps - applied_kbps : applied_kbps - kbps;
         if (quality == applied_quality && diff * 20 < applied_kbps) return; // ignore changes below 5%
         applied_kbps = kbps;
         applied_quality = quality;
-        ActiveEncoder().SetDynamicRate(kbps, quality);
+        encoder_.SetDynamicRate(kbps, quality);
     };
 
     while (running_.load()) {
@@ -865,12 +806,19 @@ void RemoteHost::StreamLoop() {
         }
 
         // Handle pending QoS (quality / resolution / bitrate / FPS) update cleanly on stream thread
-        if (pending_qos_update_.exchange(false)) {
+        bool qos_changed = pending_qos_update_.exchange(false);
+        if (qos_changed) {
             QosConfigPayload qc{};
             {
                 std::lock_guard<std::mutex> lk(qos_mtx_);
                 qc = pending_qos_;
             }
+            // Only the viewer's window was resized? Then nothing happens unless that changes the picture's size
+            const bool resize_only = capture_ready_.load() && qc.target_bitrate_kbps == target_bitrate_kbps_.load() &&
+                qc.target_fps == target_fps_.load() && qc.max_width == max_width_.load() &&
+                qc.max_height == max_height_.load() && (qc.codec_type == 0 || qc.codec_type == target_codec_.load()) &&
+                (qc.fec_enabled != 0) == fec_enabled_.load();
+            const uint32_t old_w = capturer_.Width(), old_h = capturer_.Height();
             if (qc.target_bitrate_kbps >= 500) {
                 target_bitrate_kbps_.store(std::min<uint32_t>(60000, qc.target_bitrate_kbps));
             }
@@ -881,17 +829,20 @@ void RemoteHost::StreamLoop() {
                 max_width_.store(qc.max_width);
                 max_height_.store(qc.max_height);
             }
-            motion_width_.store(qc.motion_width);
-            motion_height_.store(qc.motion_height);
+            view_width_.store(qc.view_width);
+            view_height_.store(qc.view_height);
             if (qc.codec_type == CODEC_H264 || qc.codec_type == CODEC_H265) {
                 target_codec_.store(qc.codec_type);
             }
             fec_enabled_.store(qc.fec_enabled != 0);
 
+            capturer_.SetPictureLimits(Limits());
+            qos_changed = !resize_only || capturer_.Width() != old_w || capturer_.Height() != old_h;
+        }
+        if (qos_changed) {
             uint32_t new_kbps = target_bitrate_kbps_.load();
             uint32_t new_quality = (new_kbps <= 4500) ? 56 : (new_kbps <= 9000) ? 74 : (new_kbps <= 18000) ? 86 : 94;
 
-            capturer_.SetMaxCaptureSize(max_width_.load(), max_height_.load());
             ReinitEncoderForCurrentDisplay();
             rate_ctl_.SetMax(new_kbps);
             applied_kbps = 0;
@@ -917,7 +868,7 @@ void RemoteHost::StreamLoop() {
                 bool is_kf = false;
                 if (EncodeCaptured(cap, true, encoded, is_kf)) {
                     uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
-                    SendEncodedFrame(frame_id++, encoded, is_kf, ActiveEncoder().Width(), ActiveEncoder().Height(), cap.capture_ts_us, enc_ms);
+                    SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
                     last_sent_ms = NowMs();
                     force_idr_.store(false);
                 }
@@ -988,7 +939,7 @@ void RemoteHost::StreamLoop() {
                     bool is_kf = false;
                     if (EncodeCaptured(cap, true, encoded, is_kf)) {
                         uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
-                        SendEncodedFrame(frame_id++, encoded, is_kf, ActiveEncoder().Width(), ActiveEncoder().Height(), cap.capture_ts_us, enc_ms);
+                        SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
                         last_sent_ms = NowMs();
                         force_idr_.store(false);
                         Logf("Host", "Sent immediate new-display keyframe frame_id=%u id=%u %ux%u bytes=%zu enc_ms=%u",
@@ -1040,20 +991,6 @@ void RemoteHost::StreamLoop() {
             continue;
         }
 
-        const uint32_t motion_step = fit_w_ ? 2 : 1;
-        // Every change of size costs a keyframe, which a short link takes long to carry: there only after a real pause
-        const int64_t still_ms = loop_start - last_big_change_ms;
-        const uint32_t still_step = still_ms >= (rate_ctl_.Ample() ? 400 : 1500) ? 1 : motion_step;
-        if (shrink_ > still_step && still_ms >= 250) {
-            set_shrink(still_step); // settled: now a sharp keyframe, refined by the passes below
-            refine_passes_left = kMaxRefinePasses;
-            converged_passes = 0;
-        } else if (shrink_ > motion_step && rate_ctl_.Ample() && loop_start - shrunk_at_ms >= 1000) {
-            set_shrink(motion_step); // the link has recovered
-            refine_passes_left = kMaxRefinePasses;
-            converged_passes = 0;
-        }
-
         bool need_idr = force_idr_.exchange(false);
         bool periodic_refresh = (loop_start - last_sent_ms >= 1500);
         bool got_cap = capturer_.Capture(cap, static_cast<int>(frame_interval_ms), need_idr || periodic_refresh);
@@ -1069,18 +1006,8 @@ void RemoteHost::StreamLoop() {
                 refine_passes_left = kMaxRefinePasses;
                 converged_passes = 0;
                 next_refine_ms = NowMs() + 40;
-                // A blinking caret or a clock must not keep the whole picture soft
-                const double share = ChangedShare(cap);
-                perf_share = std::max(perf_share, share);
+                perf_share = std::max(perf_share, ChangedShare(cap));
                 perf_changed++;
-                if (share > 0.02) {
-                    motion_run = NowMs() - last_big_change_ms < 200 ? motion_run + 1 : 1;
-                    last_big_change_ms = NowMs();
-                    if (shrink_ == 1 && fit_w_ && motion_run >= 2) {
-                        set_shrink(2);
-                        need_idr = force_idr_.exchange(false) || need_idr;
-                    }
-                }
             }
             apply_rate(live_kbps, cap.changed ? 64 : 88);
 
@@ -1089,7 +1016,7 @@ void RemoteHost::StreamLoop() {
             const bool encoded_ok = EncodeCaptured(cap, need_idr, encoded, is_kf);
             if (encoded_ok) {
                 uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
-                SendEncodedFrame(frame_id++, encoded, is_kf, ActiveEncoder().Width(), ActiveEncoder().Height(), cap.capture_ts_us, enc_ms);
+                SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
                 last_sent_ms = NowMs();
                 stat_frames++;
                 stat_bytes += encoded.size();
@@ -1103,20 +1030,6 @@ void RemoteHost::StreamLoop() {
             } else if (need_idr) {
                 force_idr_.store(true); // the encoder skipped this frame; the viewer still waits for a keyframe
             }
-            if (cap.changed && !need_idr && !is_kf) {
-                const size_t budget = static_cast<size_t>(live_kbps) * 125 / std::min<uint32_t>(fps, 30);
-                if (!encoded_ok || encoded.size() > budget * 3 / 2) too_heavy++;
-                else if (too_heavy > 0) too_heavy--;
-                // Sharp motion is worth a few more bits. And a small change, however heavy, would be over at once.
-                if (rate_ctl_.Ample() || NowMs() - last_big_change_ms >= 250) too_heavy = 0;
-                if (too_heavy >= 4 && shrink_ < kMaxShrink) {
-                    uint32_t next = shrink_ + 1, w = 0, h = 0;
-                    if (next == 2 && !fit_w_) next = 3;
-                    while (next < kMaxShrink && ReducedSize(next, w, h) && w >= ActiveEncoder().Width()) ++next;
-                    set_shrink(next);
-                    shrunk_at_ms = NowMs();
-                }
-            }
         } else if (need_idr) {
             force_idr_.store(true);
         } else if (refine_passes_left > 0 && !last_static_cap.Empty() && NowMs() >= next_refine_ms) {
@@ -1127,7 +1040,7 @@ void RemoteHost::StreamLoop() {
             next_refine_ms = t0 + 33;
             if (EncodeCaptured(last_static_cap, false, encoded, is_kf)) {
                 uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
-                SendEncodedFrame(frame_id++, encoded, is_kf, ActiveEncoder().Width(), ActiveEncoder().Height(),
+                SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(),
                                  last_static_cap.capture_ts_us, enc_ms);
                 last_sent_ms = NowMs();
                 stat_frames++;
@@ -1157,8 +1070,7 @@ void RemoteHost::StreamLoop() {
             hp.longest_gap_ms = static_cast<uint16_t>(perf_gap_ms);
             hp.changed_permille = static_cast<uint16_t>(perf_share * 1000.0);
             hp.rate_kbps = rate_ctl_.RateKbps();
-            hp.shrink = static_cast<uint8_t>(shrink_);
-            hp.width_percent = static_cast<uint8_t>(ActiveEncoder().Width() * 100 / std::max<uint32_t>(1, encoder_.Width()));
+            hp.width = static_cast<uint16_t>(encoder_.Width());
             std::strncpy(hp.host_version, kOpenRemoteVersion, sizeof(hp.host_version) - 1);
             transport_->SendAppPacket(PKT_HOST_PERF, FLAG_NONE, &hp, sizeof(hp), pkt_seq_.fetch_add(1));
             perf_seq = cap.source_seq;

@@ -41,30 +41,6 @@ struct StreamFrameBox {
     std::shared_ptr<void> pixels; // newest CVPixelBufferRef
 };
 
-void ComputeCappedCaptureSize(uint32_t raw_w, uint32_t raw_h, uint32_t max_w, uint32_t max_h,
-                              uint32_t& out_w, uint32_t& out_h) {
-    uint32_t w = raw_w;
-    uint32_t h = raw_h;
-    // Orientation-aware cap: never crush a portrait display (e.g. 1080x1920) against a landscape max_h!
-    uint32_t eff_mw = max_w;
-    uint32_t eff_mh = max_h;
-    if (eff_mw > 0 && eff_mh > 0 && ((raw_h > raw_w) != (eff_mh > eff_mw))) {
-        std::swap(eff_mw, eff_mh);
-    }
-    if (eff_mw > 0 && w > eff_mw) {
-        h = static_cast<uint32_t>((static_cast<uint64_t>(h) * eff_mw) / w);
-        w = eff_mw;
-    }
-    if (eff_mh > 0 && h > eff_mh) {
-        w = static_cast<uint32_t>((static_cast<uint64_t>(w) * eff_mh) / h);
-        h = eff_mh;
-    }
-    // The encoder takes a width that is a multiple of 16 as it is; any other costs it an extra copy (4 ms at 4K).
-    // Only when scaling anyway: a native-size picture must stay pixel for pixel.
-    if (w != raw_w) w &= ~15u;
-    out_w = std::max<uint32_t>(64, w & ~1u);
-    out_h = std::max<uint32_t>(64, h & ~1u);
-}
 
 void QueryPhysicalPixelSize(CGDirectDisplayID did, uint32_t fallback_w, uint32_t fallback_h,
                             uint32_t& out_pw, uint32_t& out_ph) {
@@ -219,8 +195,7 @@ struct MacScreenCapturer::Impl {
     mutable std::mutex mtx;
     std::vector<MacDisplayInfo> displays;
     NSArray<SCWindow*>* cached_excluded = nil;
-    uint32_t max_cap_w = 1920;
-    uint32_t max_cap_h = 1080;
+    PictureLimits limits{1920, 1080, 0, 0};
 
     // Single active high-performance SCStream pinned strictly to active_display_id
     // (avoids macOS multi-SCStream IOSurface starvation while guaranteeing zero cross-display bleed!).
@@ -362,13 +337,10 @@ struct MacScreenCapturer::Impl {
             info.rect = r;
             QueryPhysicalPixelSize(did, static_cast<uint32_t>(d.width), static_cast<uint32_t>(d.height),
                                    info.phys_w, info.phys_h);
-            uint32_t mw = 1920, mh = 1080;
             {
                 std::lock_guard<std::mutex> lk(mtx);
-                mw = max_cap_w;
-                mh = max_cap_h;
+                ComputeCaptureSize(info.phys_w, info.phys_h, limits, info.cap_w, info.cap_h);
             }
-            ComputeCappedCaptureSize(info.phys_w, info.phys_h, mw, mh, info.cap_w, info.cap_h);
             if (info.cap_w > 0 && info.cap_h > 0) {
                 built.push_back(std::move(info));
             }
@@ -389,13 +361,10 @@ struct MacScreenCapturer::Impl {
             info.rect.name = QueryMacDisplayName(d.displayID);
             QueryPhysicalPixelSize(d.displayID, static_cast<uint32_t>(d.width), static_cast<uint32_t>(d.height),
                                    info.phys_w, info.phys_h);
-            uint32_t mw = 1920, mh = 1080;
             {
                 std::lock_guard<std::mutex> lk(mtx);
-                mw = max_cap_w;
-                mh = max_cap_h;
+                ComputeCaptureSize(info.phys_w, info.phys_h, limits, info.cap_w, info.cap_h);
             }
-            ComputeCappedCaptureSize(info.phys_w, info.phys_h, mw, mh, info.cap_w, info.cap_h);
             built.push_back(std::move(info));
         }
 
@@ -671,18 +640,18 @@ bool MacScreenCapturer::SwitchOutputById(uint32_t display_id, int fallback_index
     return false;
 }
 
-void MacScreenCapturer::SetMaxCaptureSize(uint32_t max_w, uint32_t max_h) {
+void MacScreenCapturer::SetPictureLimits(const PictureLimits& wanted) {
     if (!impl_) return;
-    uint32_t eff_w = (max_w > 0) ? max_w : 3840;
-    uint32_t eff_h = (max_h > 0) ? max_h : 2160;
+    PictureLimits lim = wanted;
+    if (lim.max_w == 0) lim.max_w = 3840;
+    if (lim.max_h == 0) lim.max_h = 2160;
     SCStream* st = nil;
     uint32_t new_w = 0, new_h = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->mtx);
-        impl_->max_cap_w = eff_w;
-        impl_->max_cap_h = eff_h;
+        impl_->limits = lim;
         for (auto& d : impl_->displays) {
-            ComputeCappedCaptureSize(d.phys_w, d.phys_h, eff_w, eff_h, d.cap_w, d.cap_h);
+            ComputeCaptureSize(d.phys_w, d.phys_h, lim, d.cap_w, d.cap_h);
             if (static_cast<uint32_t>(d.display_id) == impl_->active_display_id) {
                 new_w = d.cap_w;
                 new_h = d.cap_h;
@@ -695,7 +664,7 @@ void MacScreenCapturer::SetMaxCaptureSize(uint32_t max_w, uint32_t max_h) {
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         [st updateConfiguration:cfg completionHandler:^(NSError* _Nullable err) {
             if (err) {
-                openremote::Logf("MacCap", "SetMaxCaptureSize updateConfiguration err=%s", err.localizedDescription.UTF8String);
+                openremote::Logf("MacCap", "SetPictureLimits updateConfiguration err=%s", err.localizedDescription.UTF8String);
             }
             dispatch_semaphore_signal(sem);
         }];
@@ -709,7 +678,8 @@ void MacScreenCapturer::SetMaxCaptureSize(uint32_t max_w, uint32_t max_h) {
         }
         width_ = new_w;
         height_ = new_h;
-        Logf("MacCap", "Updated active SCStream resolution -> %ux%u (cap=%ux%u)", new_w, new_h, eff_w, eff_h);
+        Logf("MacCap", "Updated active SCStream resolution -> %ux%u (max=%ux%u view=%ux%u)", new_w, new_h,
+             lim.max_w, lim.max_h, lim.view_w, lim.view_h);
     }
 }
 

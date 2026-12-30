@@ -1,5 +1,6 @@
 #pragma once
 
+#include "capture_size.h"
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -33,7 +34,7 @@ public:
     bool Initialize(int output_index = 0);
     bool SwitchOutput(int output_index);
     bool SwitchOutputById(uint32_t display_id, int fallback_index = 0);
-    void SetMaxCaptureSize(uint32_t max_w, uint32_t max_h);
+    void SetPictureLimits(const PictureLimits& limits);
     void RefreshPrivacyFilter();
     bool ConsumeTopologyChanged();
     void Shutdown();

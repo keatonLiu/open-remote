@@ -182,6 +182,10 @@ private:
     QCheckBox* allow_input_chk_ = nullptr;
     QCheckBox* auto_clip_chk_ = nullptr;
     QCheckBox* default_privacy_chk_ = nullptr;
+    QCheckBox* privacy_set_chk_ = nullptr;      // the same switch on the settings page
+    QCheckBox* lock_on_end_chk_ = nullptr;
+    void LockAfterSession(); // if the user wants that
+    bool session_locked_ = false; // already done for the current session
 
     // Page 1: Remote Assist & History
     QLabel* assist_my_id_lbl_ = nullptr;

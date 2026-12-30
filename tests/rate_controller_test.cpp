@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <deque>
 
+#include "capture_size.h"
 #include "link_rate_controller.h"
 
 using openremote::LinkRateController;
@@ -64,5 +65,21 @@ int main() {
     Check("old viewer without ACKs", r, r.kbps > 29000 && r.held == 0 && r.ample);
     r = Run(100000, 4000, false, true, 5, 60);
     Check("fast link, only 4 Mbps wanted", r, r.kbps > 3900 && !r.ample); // too little for sharp motion
+    using openremote::PictureLimits;
+    auto size = [](const char* name, uint32_t w, uint32_t h, PictureLimits lim, uint32_t want_w, uint32_t want_h) {
+        uint32_t ow = 0, oh = 0;
+        openremote::ComputeCaptureSize(w, h, lim, ow, oh);
+        const bool ok = ow == want_w && oh == want_h;
+        std::printf("%s size: %s: %ux%u -> %ux%u\n", ok ? "ok  " : "FAIL", name, w, h, ow, oh);
+        if (!ok) g_fail = 1;
+    };
+    const PictureLimits best{4096, 2304, 2560, 1344};
+    size("Retina display, maximized window", 3456, 2234, best, 2080, 1344);
+    size("Retina display, full screen", 3456, 2234, {4096, 2304, 2560, 1440}, 2224, 1440);
+    size("Retina display, 1080p preset", 3456, 2234, {1920, 1080, 2560, 1344}, 1664, 1080);
+    size("4K display upright", 2160, 3840, best, 752, 1344);
+    size("1440p display stays native", 2560, 1440, best, 2560, 1440);
+    size("1440p display, small window", 2560, 1440, {4096, 2304, 1280, 720}, 2560, 1440);
+    size("viewer without a size", 3456, 2234, {3840, 2160, 0, 0}, 3328, 2160);
     return g_fail;
 }

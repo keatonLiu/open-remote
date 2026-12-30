@@ -253,8 +253,8 @@ struct QosConfigPayload {
     uint16_t max_height;  // 0 = native
     uint8_t  fec_enabled; // 1 = enabled
     uint8_t  codec_type;  // 0 = unchanged, 1 = H.264, 2 = H.265 (HEVC)
-    uint16_t motion_width;  // the viewer's screen; larger pictures may come in this size while they move
-    uint16_t motion_height; // 0 = not told (older viewers end before motion_width)
+    uint16_t view_width;  // the viewer's picture area in pixels: a very large display is captured in that size
+    uint16_t view_height; // 0 = not told (older viewers end before view_width)
 };
 constexpr size_t kQosConfigMinSize = 12;
 
@@ -321,8 +321,7 @@ struct HostPerfPayload { // about the last second
     uint16_t longest_gap_ms;  // between two frames sent
     uint16_t changed_permille; // largest part of the screen changed at once
     uint32_t rate_kbps;
-    uint8_t  shrink;          // 1 = full size, more = reduced
-    uint8_t  width_percent;   // of the full size (0 from older hosts)
+    uint16_t width;           // of the picture sent
     char     host_version[20];
 };
 

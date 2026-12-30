@@ -51,17 +51,15 @@ double Psnr(const std::vector<uint8_t>& luma, const std::vector<uint8_t>& bgra) 
     return err < 1e-6 ? 99.0 : 10.0 * std::log10(255.0 * 255.0 / err);
 }
 
-// shrink > 1: motion goes through a smaller encoder like RemoteHost does when the link is too slow for full size
-bool Run(uint8_t codec, uint32_t kbps, uint32_t shrink) {
-    const bool low_res = shrink > 1;
-    MacH264Encoder full, half;
+bool Run(uint8_t codec, uint32_t kbps) {
+    MacH264Encoder full;
     MacH264Decoder dec;
-    if (!full.Initialize(kW, kH, 60, kbps, codec) || !half.Initialize(kW / shrink, kH / shrink, 60, kbps, codec) ||
+    if (!full.Initialize(kW, kH, 60, kbps, codec) ||
         !dec.Initialize(kW, kH, full.CodecType())) {
         std::printf("FAIL encoder/decoder init codec=%u\n", codec);
         return false;
     }
-    MacH264Encoder* enc = low_res ? &half : &full;
+    MacH264Encoder* enc = &full;
     NSDictionary* attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
     CVPixelBufferRef pb = nullptr;
     CVPixelBufferCreate(nullptr, kW, kH, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
@@ -100,25 +98,102 @@ bool Run(uint8_t codec, uint32_t kbps, uint32_t shrink) {
         std::printf("FAIL nothing decoded codec=%u\n", codec);
         return false;
     }
-    const double soft = low_res ? 0 : Psnr(luma, bgra);
-    if (low_res) {
-        enc = &full;
-        for (int i = 0; i < 10 && (w != kW || !decoded); ++i) { wait(33); encode(true); }
-        if (!decoded || w != kW || h != kH) { std::printf("FAIL no full-size keyframe codec=%u\n", codec); return false; }
-    }
+    const double soft = Psnr(luma, bgra);
     int passes = 0;
     for (; passes < 30; ++passes) { wait(33); if (encode(false)) last_size = out.size(); }
     const double sharp = Psnr(luma, bgra);
     CVPixelBufferRelease(pb);
 
     const double motion_kbps = motion_frames ? motion_bytes * 8.0 * 60 / motion_frames / 1000 : 0;
-    // At a low rate the larger sizes are expected to skip frames; the smallest one must keep the picture moving
-    const bool ok = sharp > 30.0 && sharp > soft && (motion_frames >= 30 || (kbps < 30000 && shrink < 3));
+    // At a low rate complete new 4K pages are expected to skip frames
+    const bool ok = sharp > 30.0 && sharp > soft && (motion_frames >= 30 || kbps < 30000);
     std::printf("%s %-10s motion %d of 44 frames codec=%u llrc=%d target=%u kbps: motion %.0f kbps (at 60 fps) largest=%zu KB keyframe=%zu KB "
                 "encode=%.1f ms skipped=%d | sharpness %.1f dB -> %.1f dB after %d passes, last pass %zu KB\n",
-                ok ? "ok  " : "FAIL", shrink == 1 ? "full-size" : shrink == 2 ? "half-size" : "third-size", motion_frames, enc->CodecType(), enc->LowLatencyRateControl(), kbps, motion_kbps,
+                ok ? "ok  " : "FAIL", "new pages", motion_frames, enc->CodecType(), enc->LowLatencyRateControl(), kbps, motion_kbps,
                 max_motion / 1024, first_kf / 1024, motion_frames ? enc_sum / motion_frames : 0, skipped, soft, sharp,
                 passes, last_size / 1024);
+    return ok;
+}
+
+// A window with text is dragged over a page of text: only the window may look soft meanwhile, the rest stays sharp
+bool Drag(uint32_t w, uint32_t h, uint8_t codec, uint32_t kbps) {
+    MacH264Encoder enc;
+    MacH264Decoder dec;
+    if (!enc.Initialize(w, h, 60, kbps, codec) || !dec.Initialize(w, h, enc.CodecType())) return false;
+    const uint32_t ww = w * 2 / 5, wh = h / 2, wy = h / 4;
+    auto ink = [](uint32_t x, uint32_t y, uint32_t salt) { // 2 px strokes, lines of text
+        uint32_t v = (x / 2) * 2654435761u ^ (y / 2) * 40503u ^ salt;
+        v ^= v >> 15; v *= 2246822519u; v ^= v >> 13;
+        return y % 24 < 14 && v % 3 == 0;
+    };
+    constexpr int kFrames = 24; // positions, there and back
+    std::vector<CVPixelBufferRef> pbs;
+    std::vector<std::vector<uint8_t>> want;
+    for (int k = 0; k < kFrames; ++k) {
+        const uint32_t wx = 40 + (k < kFrames / 2 ? k : kFrames - k) * 12;
+        CVPixelBufferRef pb = nullptr;
+        CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                            (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}}, &pb);
+        if (!pb) return false;
+        std::vector<uint8_t> l(static_cast<size_t>(w) * h);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                const bool in = x >= wx && x < wx + ww && y >= wy && y < wy + wh;
+                l[static_cast<size_t>(y) * w + x] = in ? (ink(x - wx, y - wy, 77) ? 30 : 225) : (ink(x, y, 5) ? 40 : 245);
+            }
+        CVPixelBufferLockBaseAddress(pb, 0);
+        for (uint32_t y = 0; y < h; ++y)
+            std::memcpy(static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0)) + y * CVPixelBufferGetBytesPerRowOfPlane(pb, 0), &l[static_cast<size_t>(y) * w], w);
+        std::memset(CVPixelBufferGetBaseAddressOfPlane(pb, 1), 128, CVPixelBufferGetBytesPerRowOfPlane(pb, 1) * (h / 2));
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+        pbs.push_back(pb);
+        want.push_back(std::move(l));
+    }
+    std::vector<uint8_t> out, bgra;
+    uint32_t dw = 0, dh = 0;
+    auto psnr = [&](int k, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1) {
+        double err = 0; size_t n = 0;
+        for (uint32_t y = y0; y < y1; y += 2) for (uint32_t x = x0; x < x1; ++x, ++n) {
+            const double d = double(want[k][size_t(y) * w + x]) - bgra[(size_t(y) * w + x) * 4 + 1];
+            err += d * d;
+        }
+        return 10 * std::log10(65025.0 / std::max(err / n, 0.01));
+    };
+    auto tick = std::chrono::steady_clock::now();
+    bool kf = false;
+    auto send = [&](int k, bool idr, int ms) {
+        tick += std::chrono::milliseconds(ms);
+        std::this_thread::sleep_until(tick);
+        tick = std::max(tick, std::chrono::steady_clock::now());
+        return enc.EncodePixelBuffer(pbs[k], idr, out, kf) && dec.DecodeAnnexB(out.data(), out.size(), bgra, dw, dh, kf, true) && dw == w;
+    };
+    for (int i = 0; i < 30; ++i) send(0, i == 0, 33); // sharp to begin with
+    if (dw != w) { std::printf("FAIL drag: nothing decoded\n"); return false; }
+    std::vector<double> still, moving;
+    size_t bytes = 0;
+    int skipped = 0;
+    constexpr int kSent = 120;
+    int k = 0;
+    for (int i = 1; i <= kSent; ++i) {
+        k = i % kFrames;
+        if (!send(k, false, 16)) { skipped++; continue; }
+        bytes += out.size();
+        if (i < 20) continue;
+        still.push_back(psnr(k, w * 3 / 4, w - 16, 16, h - 16));
+        const uint32_t wx = 40 + (k < kFrames / 2 ? k : kFrames - k) * 12;
+        moving.push_back(psnr(k, wx + 16, wx + ww - 16, wy + 16, wy + wh - 16));
+    }
+    int passes = 0;
+    double after = 0;
+    for (; passes < 30 && after < 32; ++passes) if (send(k, false, 33)) after = psnr(k, 16, w - 16, 16, h - 16);
+    for (auto b : pbs) CVPixelBufferRelease(b);
+    std::sort(still.begin(), still.end());
+    std::sort(moving.begin(), moving.end());
+    const double st = still.empty() ? 0 : still[still.size() / 10], mv = moving.empty() ? 0 : moving[moving.size() / 2];
+    const bool ok = st > 28 && skipped <= kSent / 5 && after >= 28;
+    std::printf("%s drag %ux%u codec=%u %u kbps: %d of %d frames skipped, %.0f kbps used | still text %.1f dB (worst %.1f), "
+                "moving text %.1f dB, whole picture %.1f dB after %d passes\n", ok ? "ok  " : "FAIL", w, h, codec, kbps, skipped, kSent,
+                bytes * 8.0 * 60 / kSent / 1000, st, still.empty() ? 0 : still[0], mv, after, passes);
     return ok;
 }
 
@@ -129,6 +204,12 @@ int main() {
     bool ok = true;
     for (uint8_t codec : {uint8_t(2), uint8_t(1)})
         for (uint32_t kbps : {10000u, 30000u})
-            for (uint32_t shrink : {1u, 2u, 3u}) ok = Run(codec, kbps, shrink) && ok;
+            ok = Run(codec, kbps) && ok;
+    for (uint8_t codec : {uint8_t(2), uint8_t(1)}) {
+        ok = Drag(1664, 1080, codec, 4000) && ok; // sizes of a Retina display at the presets
+        ok = Drag(1664, 1080, codec, 8000) && ok;
+        ok = Drag(2080, 1344, codec, 15000) && ok;
+        ok = Drag(2080, 1344, codec, 30000) && ok;
+    }
     return ok ? 0 : 1;
 }

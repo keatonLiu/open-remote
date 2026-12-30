@@ -109,4 +109,10 @@ void PowerManager::StopWakeObserver() {
     }
 }
 
+bool PowerManager::LockScreen() {
+    const bool ok = LockWorkStation() != 0;
+    Logf("Power", "Lock screen: %s", ok ? "ok" : "failed");
+    return ok;
+}
+
 } // namespace openremote

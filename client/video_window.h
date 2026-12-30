@@ -252,7 +252,9 @@ private:
     int cur_bitrate_kbps_ = 30000;
     int cur_fps_ = 60;
     QSize sent_max_size_; // picture size limit the host was told
-    QSize sent_screen_size_;
+    QSize sent_view_size_; // picture area the host was told
+    QSize last_view_size_; // at the last tick: the host hears of a resize once it is over
+    QSize ViewPixels() const;
     QSize ScreenPixels() const;   // of the screen this window is on, landscape; empty if unknown
     QSize MaxPictureSize() const;
     uint8_t cur_codec_ = CODEC_H264;

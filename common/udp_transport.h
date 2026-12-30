@@ -66,6 +66,7 @@ struct TransportStats {
     uint64_t rx_bytes = 0;
     uint64_t p2p_punch_sent = 0;
     uint64_t p2p_punch_ack = 0;
+    bool peer_heard = false;    // the other computer was reached at all in this session
     int64_t peer_silent_ms = 0; // since the other computer (not the relay server) was last heard; 0 = never yet
 };
 

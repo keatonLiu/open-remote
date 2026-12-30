@@ -623,7 +623,8 @@ TransportStats UdpP2PTransport::GetStats() const {
     st.rx_bytes = rx_bytes_;
     st.p2p_punch_sent = punch_sent_;
     st.p2p_punch_ack = punch_ack_;
-    if (last_peer_rx_ms_ != 0) st.peer_silent_ms = NowMs() - last_peer_rx_ms_;
+    st.peer_heard = last_peer_rx_ms_ != 0;
+    if (st.peer_heard) st.peer_silent_ms = NowMs() - last_peer_rx_ms_;
     if (p2p_established_) {
         st.active_remote_addr = AddrToString(p2p_addr_);
     } else if (relay_bound_ && has_relay_addr_) {

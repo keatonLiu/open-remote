@@ -1,5 +1,6 @@
 #pragma once
 
+#include "capture_size.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
@@ -34,7 +35,7 @@ public:
     bool Initialize(int output_index = 0);
     bool SwitchOutput(int output_index);
     bool SwitchOutputById(uint32_t display_id, int fallback_index = 0);
-    void SetMaxCaptureSize(uint32_t, uint32_t) {}
+    void SetPictureLimits(const PictureLimits&) {} // always full size; the encoder scales
     void Shutdown();
 
     bool Capture(CapturedFrame& out_frame, int timeout_ms = 16, bool force_frame = false);

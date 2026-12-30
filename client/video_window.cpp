@@ -919,18 +919,22 @@ QRectF VideoCanvasWidget::ComputeDrawRect() const {
     if (frame_.isNull() || frame_.width() == 0 || frame_.height() == 0) {
         return rect();
     }
-    double win_w = width();
-    double win_h = height();
-    double aspect = static_cast<double>(frame_.width()) / frame_.height();
-    double draw_w = win_w;
-    double draw_h = win_w / aspect;
-    if (draw_h > win_h) {
-        draw_h = win_h;
-        draw_w = win_h * aspect;
+    const double aspect = static_cast<double>(frame_.width()) / frame_.height();
+    double draw_w = width();
+    double draw_h = draw_w / aspect;
+    if (draw_h > height()) {
+        draw_h = height();
+        draw_w = draw_h * aspect;
     }
-    double x = (win_w - draw_w) * 0.5;
-    double y = (win_h - draw_h) * 0.5;
-    return QRectF(x, y, draw_w, draw_h);
+    // The host made it for this area, give or take the few pixels encoders round to: pixel for pixel it is sharpest
+    const double dpr = devicePixelRatioF();
+    const double pic_w = frame_.width() / dpr, pic_h = frame_.height() / dpr;
+    const bool exact = std::abs(draw_w - pic_w) * dpr <= 17 && std::abs(draw_h - pic_h) * dpr <= 17 &&
+                       pic_w <= width() + 0.01 && pic_h <= height() + 0.01;
+    if (!exact) return QRectF((width() - draw_w) * 0.5, (height() - draw_h) * 0.5, draw_w, draw_h);
+    const QPointF origin = mapTo(window(), QPoint(0, 0)); // whole pixels count from the window's corner
+    auto snap = [dpr](double v, double base) { return std::floor((base + v) * dpr + 0.5) / dpr - base; };
+    return QRectF(snap((width() - pic_w) * 0.5, origin.x()), snap((height() - pic_h) * 0.5, origin.y()), pic_w, pic_h);
 }
 
 void VideoCanvasWidget::paintEvent(QPaintEvent*) {
@@ -2269,8 +2273,13 @@ QSize VideoWindow::ScreenPixels() const {
     return out.width() < 1280 || out.height() < 720 ? QSize() : out;
 }
 
-// The best preset gets every pixel of the host (up to what H.264 decoders take): scaled once, here, to the window's
-// size, text stays much sharper than when the host scales it to the screen before. Others need no more than the screen.
+// The area the picture is shown in, in pixels. Tiny windows ask for a bit more, they are scaled anyway.
+QSize VideoWindow::ViewPixels() const {
+    return (QSizeF(canvas_->size()) * canvas_->devicePixelRatioF()).toSize().expandedTo(QSize(1280, 720));
+}
+
+// The best preset gets every pixel of the host (up to what H.264 decoders take), others no more than the screen shows.
+// Displays that are too large for 60 fps come in the size of ViewPixels().
 QSize VideoWindow::MaxPictureSize() const {
     if (cur_bitrate_kbps_ > 18000) return QSize(4096, 2304);
     QSize preset(2560, 1440);
@@ -2289,11 +2298,9 @@ void VideoWindow::onApplyQuality(int bitrate_kbps, int fps) {
     sent_max_size_ = MaxPictureSize();
     cfg.max_width = static_cast<uint16_t>(sent_max_size_.width());
     cfg.max_height = static_cast<uint16_t>(sent_max_size_.height());
-    sent_screen_size_ = ScreenPixels();
-    if (!sent_screen_size_.isEmpty()) {
-        cfg.motion_width = static_cast<uint16_t>(sent_screen_size_.width());
-        cfg.motion_height = static_cast<uint16_t>(sent_screen_size_.height());
-    }
+    sent_view_size_ = last_view_size_ = ViewPixels();
+    cfg.view_width = static_cast<uint16_t>(sent_view_size_.width());
+    cfg.view_height = static_cast<uint16_t>(sent_view_size_.height());
     cfg.fec_enabled = 1;
     cfg.codec_type = cur_codec_;
     viewer_.SendQosConfig(cfg);
@@ -2396,9 +2403,13 @@ void VideoWindow::onStatsTick() {
     if (connected && !initial_qos_sent_) {
         initial_qos_sent_ = true;
         onApplyQuality(cur_bitrate_kbps_, cur_fps_);
-    } else if (connected && !(QGuiApplication::mouseButtons() & Qt::LeftButton) && 
-               (MaxPictureSize() != sent_max_size_ || ScreenPixels() != sent_screen_size_)) {
-        onApplyQuality(cur_bitrate_kbps_, cur_fps_); // moved to another screen
+    } else if (connected && !isMinimized() && !(QGuiApplication::mouseButtons() & Qt::LeftButton)) {
+        const QSize view = ViewPixels();
+        const bool settled = view == last_view_size_;
+        last_view_size_ = view;
+        if (settled && (MaxPictureSize() != sent_max_size_ || view != sent_view_size_)) {
+            onApplyQuality(cur_bitrate_kbps_, cur_fps_); // window resized, or moved to another screen
+        }
     }
     if (connected && pending_action_ != PendingToolAction::None) {
         auto act = pending_action_;

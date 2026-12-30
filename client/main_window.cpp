@@ -2427,6 +2427,29 @@ void MainWindow::BuildUi() {
     });
     form->addRow(QStringLiteral("电源保活:"), prevent_sleep_chk_);
 
+    privacy_set_chk_ = new QCheckBox(QStringLiteral("被远控时自动开启（本机显示器变黑，防旁观）"), set_card);
+    privacy_set_chk_->setMinimumHeight(24);
+    privacy_set_chk_->setToolTip(QStringLiteral("下次被连接时生效；连接中可在控制端的控制中心随时开关"));
+    connect(privacy_set_chk_, &QCheckBox::toggled, default_privacy_chk_, &QCheckBox::setChecked);
+    connect(default_privacy_chk_, &QCheckBox::toggled, this, [this](bool on) {
+        privacy_set_chk_->setChecked(on);
+        SaveSettings();
+    });
+    form->addRow(QStringLiteral("隐私屏:"), privacy_set_chk_);
+
+    lock_on_end_chk_ = new QCheckBox(QStringLiteral("远程连接断开后自动锁定本机屏幕"), set_card);
+    lock_on_end_chk_->setMinimumHeight(24);
+    connect(lock_on_end_chk_, &QCheckBox::toggled, this, [this](bool) { SaveSettings(); });
+    form->addRow(QStringLiteral("断开后锁屏:"), lock_on_end_chk_);
+#ifdef _WIN32
+    auto* lock_hint = new QLabel(QStringLiteral("注意：Windows 锁屏后无法继续远程操作，需有人在本机解锁。"), set_card);
+#else
+    auto* lock_hint = new QLabel(QStringLiteral("注意：锁屏后可能需要有人在本机解锁，才能再次远程操作。"), set_card);
+#endif
+    lock_hint->setProperty("class", "Muted");
+    lock_hint->setWordWrap(true);
+    form->addRow(QString(), lock_hint);
+
     close_to_tray_chk_ = new QCheckBox(QStringLiteral("点击关闭按钮 (✕) 时隐藏到系统托盘继续后台运行"), set_card);
     close_to_tray_chk_->setChecked(true);
     close_to_tray_chk_->setMinimumHeight(24);
@@ -2898,6 +2921,7 @@ void MainWindow::LoadSettings() {
     auto_update_chk_->setChecked(s.value("auto_update", true).toBool());
     auto_clip_chk_->setChecked(s.value("auto_clipboard", true).toBool());
     default_privacy_chk_->setChecked(s.value("default_privacy", false).toBool());
+    lock_on_end_chk_->setChecked(s.value("lock_on_end", false).toBool());
 
     int saved_kbps = s.value("init_bitrate_kbps", 30000).toInt();
     int qi = init_quality_combo_->findData(saved_kbps);
@@ -2949,6 +2973,7 @@ void MainWindow::SaveSettings() {
     s.setValue("auto_update", auto_update_chk_->isChecked());
     s.setValue("auto_clipboard", auto_clip_chk_->isChecked());
     s.setValue("default_privacy", default_privacy_chk_->isChecked());
+    s.setValue("lock_on_end", lock_on_end_chk_->isChecked());
     s.setValue("init_bitrate_kbps", init_quality_combo_->currentData().toInt());
     s.setValue("init_fps", init_fps_combo_->currentData().toInt());
     s.setValue("max_res_height", max_res_combo_->currentData().toInt());
@@ -3532,6 +3557,7 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
     power_mgr_.SetKeepDisplayAwake(true);
     cfg.wake_display = [this]() { power_mgr_.WakeDisplay(); };
 
+    session_locked_ = false;
     active_host_session_id_ = info.session_id;
     active_host_peer_id_ = info.peer_id;
 
@@ -3566,8 +3592,19 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
     }
 }
 
+// Called before the session is taken down, so that the desktop is not on show between privacy screen and lock
+void MainWindow::LockAfterSession() {
+    if (!lock_on_end_chk_->isChecked() || session_locked_) return;
+    if (!remote_host_.GetStats().transport.peer_heard) return; // a call that never got through
+    session_locked_ = true;
+    const bool ok = PowerManager::LockScreen();
+    onAppendLog(ok ? QStringLiteral("[被控] 远程连接已断开，已锁定屏幕")
+                   : QStringLiteral("[被控] 远程连接已断开，但锁定屏幕失败"));
+}
+
 void MainWindow::onPeerDisconnected(const QString& session_id, const QString& reason) {
     if (session_id == active_host_session_id_ && remote_host_.IsRunning()) {
+        LockAfterSession();
         remote_host_.Stop();
         power_mgr_.SetKeepDisplayAwake(false);
         active_host_session_id_.clear();
@@ -3594,6 +3631,7 @@ void MainWindow::onPeerDisconnected(const QString& session_id, const QString& re
 void MainWindow::onKickHostSession() {
     if (remote_host_.IsRunning()) {
         signal_client_.SendDisconnect(active_host_session_id_, active_host_peer_id_);
+        LockAfterSession();
         remote_host_.Stop();
         power_mgr_.SetKeepDisplayAwake(false);
         active_host_session_id_.clear();
@@ -3606,6 +3644,11 @@ void MainWindow::onKickHostSession() {
 }
 
 void MainWindow::onHostStatsTick() {
+    // A viewer that crashed or lost its network never says goodbye
+    if (remote_host_.IsRunning() && !session_locked_ && lock_on_end_chk_->isChecked() &&
+        remote_host_.GetStats().transport.peer_silent_ms >= 30000) {
+        LockAfterSession();
+    }
     if (remote_host_.IsRunning() && selected_device_id_ == kSelfDeviceKey) {
         RefreshSelectedDeviceHero();
     }

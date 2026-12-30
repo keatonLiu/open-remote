@@ -22,6 +22,8 @@ public:
     void SetPreventSystemSleep(bool enable);
     void SetKeepDisplayAwake(bool enable);
     void WakeDisplay();
+    // Locks the user session, as Win+L or Ctrl+Cmd+Q would
+    static bool LockScreen();
     void StartWakeObserver(std::function<void()> on_wake);
     void StopWakeObserver();
 
