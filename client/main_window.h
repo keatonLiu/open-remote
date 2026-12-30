@@ -184,6 +184,12 @@ private:
     QCheckBox* default_privacy_chk_ = nullptr;
     QCheckBox* privacy_set_chk_ = nullptr;      // the same switch on the settings page
     QCheckBox* lock_on_end_chk_ = nullptr;
+#ifdef _WIN32
+    void RefreshSecureService();
+    void ChangeSecureService(bool install);
+    QCheckBox* secure_service_chk_ = nullptr;
+    QLabel* secure_service_hint_ = nullptr;
+#endif
     void LockAfterSession(); // if the user wants that
     bool session_locked_ = false; // already done for the current session
 

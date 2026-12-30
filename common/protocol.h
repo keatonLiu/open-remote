@@ -161,6 +161,7 @@ enum InputEventType : uint8_t {
     INPUT_KEY_DOWN       = 5, // vk_code + scan_code
     INPUT_KEY_UP         = 6,
     INPUT_SPECIAL_CAD    = 7, // Ctrl+Shift+Esc / Force Quit
+    INPUT_SECURE_ATTENTION = 8, // Ctrl+Alt+Del; needs the system service on a Windows host, else like 7
 };
 
 #pragma pack(push, 1)

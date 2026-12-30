@@ -42,6 +42,7 @@ Write-Host "=== Packaging standalone binaries to $DistDir ===" -ForegroundColor 
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 Copy-Item -Force (Join-Path $BuildDir "OpenRemote.exe") $DistDir
 Copy-Item -Force (Join-Path $BuildDir "openremote_server.exe") $DistDir
+Copy-Item -Force (Join-Path $BuildDir "openremote_service.exe") $DistDir
 Copy-Item -Force (Join-Path $BuildDir "openremote_selftest.exe") $DistDir
 
 $WinDeployQt = Join-Path $QtDir "bin\windeployqt.exe"

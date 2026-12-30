@@ -9,6 +9,7 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include "secure_desktop.h"
 #include <QBuffer>
 #endif
 
@@ -2442,13 +2443,20 @@ void MainWindow::BuildUi() {
     connect(lock_on_end_chk_, &QCheckBox::toggled, this, [this](bool) { SaveSettings(); });
     form->addRow(QStringLiteral("断开后锁屏:"), lock_on_end_chk_);
 #ifdef _WIN32
-    auto* lock_hint = new QLabel(QStringLiteral("注意：Windows 锁屏后无法继续远程操作，需有人在本机解锁。"), set_card);
+    secure_service_chk_ = new QCheckBox(QStringLiteral("锁屏和管理员弹窗时也能远程操作"), set_card);
+    secure_service_chk_->setMinimumHeight(24);
+    connect(secure_service_chk_, &QCheckBox::clicked, this, &MainWindow::ChangeSecureService);
+    form->addRow(QStringLiteral("锁屏远控:"), secure_service_chk_);
+    auto* lock_hint = secure_service_hint_ = new QLabel(set_card);
 #else
     auto* lock_hint = new QLabel(QStringLiteral("注意：锁屏后可能需要有人在本机解锁，才能再次远程操作。"), set_card);
 #endif
     lock_hint->setProperty("class", "Muted");
     lock_hint->setWordWrap(true);
     form->addRow(QString(), lock_hint);
+#ifdef _WIN32
+    RefreshSecureService();
+#endif
 
     close_to_tray_chk_ = new QCheckBox(QStringLiteral("点击关闭按钮 (✕) 时隐藏到系统托盘继续后台运行"), set_card);
     close_to_tray_chk_->setChecked(true);
@@ -3591,6 +3599,68 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
         signal_client_.SendDisconnect(info.session_id, info.peer_id, reason);
     }
 }
+
+#ifdef _WIN32
+void MainWindow::RefreshSecureService() {
+    const SecureServiceState st = QuerySecureService();
+    secure_service_chk_->setChecked(st == SecureServiceState::Running);
+    QString hint;
+    switch (st) {
+    case SecureServiceState::Running: hint = QStringLiteral("系统服务已开启。"); break;
+    case SecureServiceState::Stopped: hint = QStringLiteral("系统服务已安装但没有运行，重新勾选可修复。"); break;
+    case SecureServiceState::OtherVersion: hint = QStringLiteral("系统服务需要更新，请重新勾选。"); break;
+    case SecureServiceState::OtherPath: hint = QStringLiteral("系统服务是为另一个位置的 OpenRemote 安装的，重新勾选可改为当前程序。"); break;
+    default: hint = QStringLiteral("未开启时，本机锁屏后无法继续远程操作，需有人在本机解锁。"); break;
+    }
+    secure_service_hint_->setText(hint);
+}
+
+// Needs an administrator's consent, so it happens in the service program itself
+void MainWindow::ChangeSecureService(bool install) {
+    if (install) {
+        QMessageBox ask(QMessageBox::Question, QStringLiteral("开启锁屏远控"),
+                        QStringLiteral("将安装 OpenRemote 系统服务。开启后，远程连接期间可以查看和操作锁屏界面、管理员权限弹窗，并可发送 Ctrl+Alt+Del。\n\n"
+                                       "请注意：能连上本机的人也能操作这些界面；本机上的恶意程序若冒充 OpenRemote，也可能借此获得管理员权限。请只在你信任的电脑上开启。"),
+                        QMessageBox::NoButton, this);
+        auto* yes = ask.addButton(QStringLiteral("安装"), QMessageBox::AcceptRole);
+        ask.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+        ask.exec();
+        if (ask.clickedButton() != yes) {
+            RefreshSecureService();
+            return;
+        }
+    }
+    const std::wstring exe = QDir::toNativeSeparators(QCoreApplication::applicationDirPath() + QStringLiteral("/openremote_service.exe")).toStdWString();
+    const std::wstring args = install ? QStringLiteral("--install \"%1\"").arg(QDir::toNativeSeparators(QCoreApplication::applicationFilePath())).toStdWString()
+                                      : std::wstring(L"--uninstall");
+    secure_service_chk_->setEnabled(false);
+    secure_service_hint_->setText(QStringLiteral("请在本机的管理员权限弹窗中确认…"));
+    auto* wait = QThread::create([this, exe, args, install]() {
+        SHELLEXECUTEINFOW ei{};
+        ei.cbSize = sizeof(ei);
+        ei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        ei.lpVerb = L"runas";
+        ei.lpFile = exe.c_str();
+        ei.lpParameters = args.c_str();
+        ei.nShow = SW_HIDE;
+        DWORD code = 1;
+        if (ShellExecuteExW(&ei) && ei.hProcess) {
+            WaitForSingleObject(ei.hProcess, 60000);
+            GetExitCodeProcess(ei.hProcess, &code);
+            CloseHandle(ei.hProcess);
+            Sleep(500); // the service is starting
+        }
+        QMetaObject::invokeMethod(this, [this, code, install]() {
+            secure_service_chk_->setEnabled(true);
+            RefreshSecureService();
+            onAppendLog(code != 0 ? QStringLiteral("[服务] 操作未完成（代码 %1）").arg(code)
+                        : install ? QStringLiteral("[服务] 锁屏远控已开启") : QStringLiteral("[服务] 锁屏远控已关闭，系统服务已卸载"));
+        }, Qt::QueuedConnection);
+    });
+    connect(wait, &QThread::finished, wait, &QObject::deleteLater);
+    wait->start();
+}
+#endif
 
 // Called before the session is taken down, so that the desktop is not on show between privacy screen and lock
 void MainWindow::LockAfterSession() {

@@ -1,4 +1,5 @@
 #include "dxgi_capturer.h"
+#include "secure_desktop.h"
 
 #include <algorithm>
 #include <chrono>
@@ -310,6 +311,11 @@ bool DxgiScreenCapturer::CaptureGdi(CapturedFrame& out_frame) {
 }
 
 bool DxgiScreenCapturer::Capture(CapturedFrame& out_frame, int timeout_ms, bool force_frame) {
+    auto& link = SecureDesktopLink::Instance();
+    if (link.Secure()) { // lock screen or UAC prompt: only the service can see it
+        ReleaseDxgi();
+        return link.Capture(out_frame, timeout_ms, force_frame, active_rect_);
+    }
     if (!dxgi_ready_) {
         if (!InitDxgi(output_index_)) {
             return CaptureGdi(out_frame);

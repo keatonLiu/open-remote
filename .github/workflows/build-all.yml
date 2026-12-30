@@ -53,6 +53,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist_win\OpenRemote-Windows-x86_64 | Out-Null
           Copy-Item build_win\OpenRemote.exe dist_win\OpenRemote-Windows-x86_64\
           Copy-Item build_win\openremote_server.exe dist_win\OpenRemote-Windows-x86_64\
+          Copy-Item build_win\openremote_service.exe dist_win\OpenRemote-Windows-x86_64\
           Copy-Item build_win\openremote_selftest.exe dist_win\OpenRemote-Windows-x86_64\
           & "$qtDir\bin\windeployqt.exe" --release --no-translations --no-opengl-sw --no-system-d3d-compiler dist_win\OpenRemote-Windows-x86_64\OpenRemote.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

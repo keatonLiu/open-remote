@@ -140,7 +140,7 @@ if(WIN32 OR APPLE)
     if(WIN32)
         add_executable(OpenRemote WIN32
             ${CLIENT_COMMON_SRCS}
-            engine/dxgi_capturer.cpp
+            engine/dxgi_capturer.cpp engine/secure_desktop.cpp
             engine/mf_h264_codec.cpp engine/nv12_scaler.cpp
             engine/input_injector.cpp
             engine/power_manager_win.cpp
@@ -153,12 +153,26 @@ if(WIN32 OR APPLE)
             ws2_32 iphlpapi powrprof dwmapi d3d11 dxgi gdi32 user32 mfplat mfuuid wmcodecdspuuid ole32
         )
 
+        # Optional system service for the lock screen and UAC prompts. A single file that is copied to Program Files.
+        add_executable(openremote_service WIN32 service/main.cpp service/agent.cpp common/logger.cpp
+            engine/dxgi_capturer.cpp engine/secure_desktop.cpp engine/input_injector.cpp windows/app.rc)
+        add_executable(secure_desktop_test tests/secure_desktop_test.cpp service/agent.cpp common/logger.cpp
+            engine/dxgi_capturer.cpp engine/secure_desktop.cpp engine/input_injector.cpp)
+        target_compile_definitions(secure_desktop_test PRIVATE OPENREMOTE_SECURE_TEST)
+        foreach(tgt openremote_service secure_desktop_test)
+            target_include_directories(${tgt} PRIVATE common engine)
+            target_compile_definitions(${tgt} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+            target_link_libraries(${tgt} PRIVATE dwmapi d3d11 dxgi gdi32 user32 advapi32 shell32 ole32)
+            set_property(TARGET ${tgt} PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
+        endforeach()
+        add_dependencies(OpenRemote openremote_service)
+
         # Automated end-to-end selftest (Windows)
         add_executable(openremote_selftest
             tests/selftest.cpp
             common/logger.cpp
             common/udp_transport.cpp
-            engine/dxgi_capturer.cpp
+            engine/dxgi_capturer.cpp engine/secure_desktop.cpp
             engine/host_services.cpp
             engine/mf_h264_codec.cpp engine/nv12_scaler.cpp
             engine/input_injector.cpp
@@ -249,7 +263,7 @@ if(WIN32 OR APPLE)
         target_compile_definitions(picture_fit_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(picture_fit_test PRIVATE d3d11 dxgi user32 mfplat mfuuid wmcodecdspuuid ole32)
         add_executable(motion_session_test tests/motion_session_test.cpp common/logger.cpp common/udp_transport.cpp
-            engine/dxgi_capturer.cpp engine/host_services.cpp engine/mf_h264_codec.cpp engine/nv12_scaler.cpp engine/input_injector.cpp
+            engine/dxgi_capturer.cpp engine/secure_desktop.cpp engine/host_services.cpp engine/mf_h264_codec.cpp engine/nv12_scaler.cpp engine/input_injector.cpp
             engine/privacy_screen_win.cpp engine/remote_host.cpp engine/remote_viewer.cpp)
         target_include_directories(motion_session_test PRIVATE common engine)
         target_compile_definitions(motion_session_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)

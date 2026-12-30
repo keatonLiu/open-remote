@@ -1,5 +1,6 @@
 #include "input_injector.h"
 #include "logger.h"
+#include "secure_desktop.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -52,6 +53,7 @@ BOOL CALLBACK FindFrontWindowOnMonitor(HWND hwnd, LPARAM lp) {
 
 void InputInjector::FocusDisplay(const DisplayRect& target) {
     if (target.width == 0 || target.height == 0) return;
+    if (SecureDesktopLink::Instance().Send(SEC_FOCUS_DISPLAY, target)) return;
     RECT r{target.left, target.top, target.left + static_cast<LONG>(target.width),
            target.top + static_cast<LONG>(target.height)};
     FrontWindowSearch s;
@@ -72,6 +74,8 @@ void InputInjector::FocusDisplay(const DisplayRect& target) {
 }
 
 void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& target_display) {
+    // The service can also reach the lock screen and windows of administrator programs, which ignore us
+    if (SecureDesktopLink::Instance().Input(ev, target_display)) return;
     INPUT inp{};
 
     switch (ev.event_type) {
@@ -123,6 +127,7 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
         SendInput(1, &inp, sizeof(INPUT));
         break;
     }
+    case INPUT_SECURE_ATTENTION: // the service did not take it
     case INPUT_SPECIAL_CAD: {
         INPUT seq[6]{};
         WORD keys[3] = {VK_CONTROL, VK_SHIFT, VK_ESCAPE};
@@ -144,6 +149,7 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
 }
 
 void InputInjector::ReleaseAll() {
+    if (SecureDesktopLink::Instance().Send(SEC_RELEASE_ALL)) return;
     INPUT rel[7]{};
     int n = 0;
     if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) {

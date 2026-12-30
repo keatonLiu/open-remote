@@ -13,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "secure_desktop.h"
 #endif
 
 #ifdef __APPLE__
@@ -120,6 +121,9 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
 
     capturer_.SetPictureLimits(Limits());
     capturer_.PrepareSession();
+#ifdef _WIN32
+    SecureDesktopLink::Instance().Start();
+#endif
 
     // Capture is brought up by the stream thread (EnsureCapture), after the network session exists: a display
     // that is still waking must not kill the session, and the viewer gets told what it is waiting for.
@@ -174,6 +178,9 @@ void RemoteHost::Stop() {
     svc_channel_.Clear(); // no new service requests from here on
     host_services_.StopAll();
     InputInjector::ReleaseAll();
+#ifdef _WIN32
+    SecureDesktopLink::Instance().Stop();
+#endif
     privacy_screen_.SetEnabled(false);
 #ifdef __APPLE__
     virtual_display_.Destroy();

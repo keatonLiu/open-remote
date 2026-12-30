@@ -1908,6 +1908,16 @@ void VideoWindow::BuildControlCenterPanel() {
     });
     grid->addWidget(tile_cad, 1, 1);
 
+    auto* tile_sas = new QPushButton(QStringLiteral("🔐 Ctrl+Alt+Del"), cc_panel_);
+    tile_sas->setProperty("class", "TileBtn");
+    tile_sas->setToolTip(QStringLiteral("用于 Windows 被控端的登录和锁屏界面。被控端需在设置中开启“锁屏远控”，否则会打开任务管理器"));
+    connect(tile_sas, &QPushButton::clicked, this, [this]() {
+        InputEventPayload ev{};
+        ev.event_type = INPUT_SECURE_ATTENTION;
+        viewer_.SendInputEvent(ev, true);
+    });
+    grid->addWidget(tile_sas, 4, 0);
+
     auto* tile_idr = new QPushButton(QStringLiteral("🔄 刷新画面"), cc_panel_);
     tile_idr->setProperty("class", "TileBtn");
     connect(tile_idr, &QPushButton::clicked, this, [this]() { viewer_.RequestKeyFrame(); });

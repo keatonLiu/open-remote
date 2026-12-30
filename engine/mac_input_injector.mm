@@ -522,6 +522,7 @@ void InputInjector::Inject(const InputEventPayload& ev, const DisplayRect& targe
         }
         break;
     }
+    case INPUT_SECURE_ATTENTION:
     case INPUT_SPECIAL_CAD: {
         CGEventRef down = CGEventCreateKeyboardEvent(src, kVK_Escape, true);
         CGEventRef up = CGEventCreateKeyboardEvent(src, kVK_Escape, false);
