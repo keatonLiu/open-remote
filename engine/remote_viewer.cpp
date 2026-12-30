@@ -321,6 +321,21 @@ void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
 }
 
 void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len) {
+    if (hdr.type == PKT_HOST_PERF && len >= sizeof(HostPerfPayload)) {
+        HostPerfPayload hp{};
+        std::memcpy(&hp, payload, sizeof(hp));
+        hp.host_version[sizeof(hp.host_version) - 1] = 0;
+        // The seconds with real motion matter; an idle one only now and then
+        const int64_t now = NowMs();
+        const bool motion = hp.changed_permille >= 20;
+        if (now - last_perf_log_ms_ >= (motion ? 900 : 10000)) {
+            last_perf_log_ms_ = now;
+            Logf("Viewer", "HostPerf v%s capture=%ufps sent=%ufps enc=%.1fms held=%ums gap=%ums changed=%.1f%% rate=%ukbps size=1/%u",
+                 hp.host_version, hp.capture_fps, hp.sent_fps, hp.encode_ms_x10 / 10.0, hp.held_ms, hp.longest_gap_ms,
+                 hp.changed_permille / 10.0, hp.rate_kbps, hp.shrink);
+        }
+        return;
+    }
     if (hdr.type == PKT_AUDIO_FRAME) {
         audio_.OnFrame(payload, len);
         return;

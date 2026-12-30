@@ -81,7 +81,8 @@ private:
     void SendPrivacyState();
     void SendStreamMeta();
     void SendWallpaperIfPending();
-    void PollAndSendCursorShape(bool force = false);
+    void PollAndSendCursorShape();
+    void CursorLoop();
     void SendEncodedFrame(uint32_t frame_id, const std::vector<uint8_t>& annexb,
                           bool is_keyframe, uint32_t width, uint32_t height,
                           uint64_t capture_ts_us, uint16_t encode_ms);
@@ -95,6 +96,10 @@ private:
     UdpP2PTransport* transport_ = nullptr;
     PlatformCapturer capturer_;
     AudioSender audio_;
+    std::thread cursor_thread_;                 // reading the cursor can take several ms: never between frames
+    std::atomic<bool> cursor_resend_{false};
+    std::atomic<int64_t> last_drag_ms_{0};      // dragging or scrolling: somebody watches the motion closely
+    std::atomic<uint32_t> buttons_down_{0};
     PlatformH264Encoder encoder_;
     PlatformH264Encoder motion_encoder_; // reduced size, for motion the link cannot carry in full resolution
     uint32_t shrink_ = 1;                // 1 = full size, 2 = half, 3 = a third; stream thread only

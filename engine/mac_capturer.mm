@@ -106,7 +106,9 @@ SCStreamConfiguration* MakeStreamConfig(uint32_t cap_w, uint32_t cap_h, int fps)
     // The encoder's own format: the GPU converts, and frames reach the encoder without touching the CPU
     cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
     cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
-    cfg.minimumFrameInterval = CMTimeMake(1, fps > 0 ? fps : 60);
+    // Ask for twice the rate: with exactly 1/60 s on a 60 Hz display, a frame arriving a hair early is dropped and
+    // the rate falls towards 30. The display limits the real rate, the stream thread takes only the newest frame.
+    cfg.minimumFrameInterval = CMTimeMake(1, (fps > 0 ? fps : 60) * 2);
     cfg.showsCursor = NO;
     // Map Display P3 desktop cleanly into sRGB for accurate, vivid BT.709 encoding on all receivers
     cfg.colorSpaceName = kCGColorSpaceSRGB;
@@ -780,6 +782,7 @@ bool MacScreenCapturer::Capture(CapturedFrame& out_frame, int timeout_ms, bool f
     out_frame.height = box->height;
     out_frame.capture_ts_us = box->ts_us;
     out_frame.changed = actually_changed;
+    out_frame.source_seq = box->seq;
     out_frame.native = box->pixels;
     return true;
 }

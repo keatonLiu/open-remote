@@ -838,6 +838,9 @@ void SignalBarsWidget::paintEvent(QPaintEvent*) {
 VideoCanvasWidget::VideoCanvasWidget(RemoteViewer* viewer, QWidget* parent)
     : QWidget(parent), viewer_(viewer)
 {
+    move_timer_.setSingleShot(true);
+    move_timer_.setTimerType(Qt::PreciseTimer);
+    connect(&move_timer_, &QTimer::timeout, this, &VideoCanvasWidget::FlushMouseMove);
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_OpaquePaintEvent);
@@ -994,13 +997,27 @@ void VideoCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
     ev.event_type = INPUT_MOUSE_MOVE;
     ev.x = nx;
     ev.y = ny;
-    viewer_->SendInputEvent(ev, false);
+    pending_move_ = ev;
+    move_pending_ = true;
+    constexpr qint64 kIntervalMs = 7;
+    const qint64 since = move_clock_.isValid() ? move_clock_.elapsed() : kIntervalMs;
+    if (since >= kIntervalMs) FlushMouseMove();
+    else if (!move_timer_.isActive()) move_timer_.start(static_cast<int>(kIntervalMs - since));
+}
+
+void VideoCanvasWidget::FlushMouseMove() {
+    move_timer_.stop();
+    if (!move_pending_ || !viewer_) return;
+    move_pending_ = false;
+    move_clock_.start();
+    viewer_->SendInputEvent(pending_move_, false);
 }
 
 void VideoCanvasWidget::mousePressEvent(QMouseEvent* event) {
     emit canvasClicked();
     setFocus();
     if (!input_enabled_ || !viewer_) return;
+    FlushMouseMove(); // keeps the order
     uint16_t nx = 0, ny = 0;
     if (!MapToNormalized(event->position(), nx, ny)) return;
     InputEventPayload ev{};
@@ -1016,6 +1033,7 @@ void VideoCanvasWidget::mousePressEvent(QMouseEvent* event) {
 
 void VideoCanvasWidget::mouseReleaseEvent(QMouseEvent* event) {
     if (!input_enabled_ || !viewer_) return;
+    FlushMouseMove(); // keeps the order
     uint16_t nx = 0, ny = 0;
     if (!MapToNormalized(event->position(), nx, ny)) return;
     InputEventPayload ev{};
@@ -1031,6 +1049,7 @@ void VideoCanvasWidget::mouseReleaseEvent(QMouseEvent* event) {
 
 void VideoCanvasWidget::wheelEvent(QWheelEvent* event) {
     if (!input_enabled_ || !viewer_) return;
+    FlushMouseMove(); // keeps the order
     InputEventPayload ev{};
     ev.event_type = INPUT_MOUSE_WHEEL;
     ev.wheel_delta = static_cast<int16_t>(event->angleDelta().y());

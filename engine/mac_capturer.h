@@ -13,6 +13,7 @@ struct CapturedFrame {
     uint32_t height = 0;
     uint64_t capture_ts_us = 0;
     bool changed = false;
+    uint64_t source_seq = 0; // frames delivered by the system so far (0 = unknown)
     std::shared_ptr<void> native; // retained CVPixelBufferRef (NV12), straight from ScreenCaptureKit without a copy
 
     bool Empty() const { return !native; }

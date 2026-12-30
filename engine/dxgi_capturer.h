@@ -16,6 +16,7 @@ struct CapturedFrame {
     uint32_t stride = 0; // bytes per row (BGRA32)
     uint64_t capture_ts_us = 0;
     bool changed = false;
+    uint64_t source_seq = 0; // frames delivered by the system so far (0 = unknown)
     std::vector<uint8_t> bgra;
 
     bool Empty() const { return bgra.empty(); }

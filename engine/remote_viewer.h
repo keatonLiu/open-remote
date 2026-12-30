@@ -151,6 +151,7 @@ private:
     uint16_t last_in_w_ = 0;
     uint16_t last_in_h_ = 0;
     int64_t last_stats_log_ms_ = 0;
+    int64_t last_perf_log_ms_ = 0; // network thread
 
     mutable std::mutex stats_mtx_;
     ViewerRuntimeStats stats_;

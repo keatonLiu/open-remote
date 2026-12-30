@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -30,7 +31,9 @@ static void Pump(int ms) {
     }
 }
 
+// "drag" as 2nd argument: plenty of bitrate, but the encoder cannot reach the frame rate while the user scrolls.
 int main(int argc, char** argv) {
+    const bool drag = argc > 2 && std::strcmp(argv[2], "drag") == 0;
     const uint8_t codec = (argc > 1 && std::atoi(argv[1]) == 1) ? CODEC_H264 : CODEC_H265;
     UdpP2PTransport ht, vt;
     if (!ht.BindLocal(0) || !vt.BindLocal(0)) return 1;
@@ -46,12 +49,12 @@ int main(int argc, char** argv) {
     RemoteHost host;
     RemoteViewer viewer;
     HostSessionConfig cfg;
-    cfg.target_fps = 60;
-    cfg.target_bitrate_kbps = 2500;
+    cfg.target_fps = drag ? 120 : 60;
+    cfg.target_bitrate_kbps = drag ? 30000 : 2500;
     cfg.max_width = 3840;
     cfg.max_height = 2160;
     cfg.codec_type = codec;
-    cfg.allow_input = false;
+    cfg.allow_input = drag;
     if (!host.Start(&ht, to_v, cfg) || !viewer.Start(&vt, to_h, [&](const uint8_t*, uint32_t w, uint32_t) {
             std::lock_guard<std::mutex> lk(mtx);
             seen.push_back({Ms(), w});
@@ -76,6 +79,11 @@ int main(int argc, char** argv) {
         HDC dc = GetDC(wnd);
         StretchDIBits(dc, 0, 0, W, H, 0, 0, W, H, px.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
         ReleaseDC(wnd, dc);
+        if (drag) {
+            InputEventPayload ev{};
+            ev.event_type = INPUT_MOUSE_WHEEL; // turned by nothing: has no effect on this PC
+            viewer.SendInputEvent(ev, false);
+        }
         Pump(16);
     }
     const int64_t stop = Ms();
@@ -97,7 +105,7 @@ int main(int argc, char** argv) {
         if (f.t > stop && f.w == full && back < 0 && reduced) back = f.t - stop;
     }
     // An efficient encoder may cope in full size; if it was reduced, full size must come back soon
-    const bool ok = frames > 100 && gap < 200 && seen.back().w == full && (!reduced || (back >= 0 && back < 1500));
+    const bool ok = (!drag || reduced > frames / 2) && frames > 100 && gap < 200 && seen.back().w == full && (!reduced || (back >= 0 && back < 1500));
     std::printf("%s motion: %.1f fps, longest pause %lld ms, %d of %d frames reduced; full size (%u) back after %lld ms\n",
                 ok ? "ok  " : "FAIL", frames / 3.5, (long long)gap, reduced, frames, full, (long long)back);
     return ok ? 0 : 1;

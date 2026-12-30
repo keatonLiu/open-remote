@@ -73,6 +73,15 @@ bool RemoteHost::ReinitEncoderForCurrentDisplay() {
         target_codec_.store(encoder_.CodecType());
     }
 
+    // Ready before it is needed: creating it in the middle of a drag would itself be a hitch
+    const uint32_t half_w = (encoder_.Width() / 2) & ~1u;
+    const uint32_t half_h = (encoder_.Height() / 2) & ~1u;
+    if (half_w * half_h >= 640u * 360u &&
+        (motion_encoder_.Width() != half_w || motion_encoder_.Height() != half_h ||
+         motion_encoder_.CodecType() != encoder_.CodecType())) {
+        motion_encoder_.Initialize(half_w, half_h, target_fps_.load(), target_bitrate_kbps_.load(), encoder_.CodecType());
+    }
+
     {
         std::lock_guard<std::mutex> lk(rect_mtx_);
         active_rect_ = capturer_.ActiveDisplayRect();
@@ -155,7 +164,11 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
         transport->SendAppPacket(type, FLAG_NONE, data, static_cast<uint16_t>(len), pkt_seq_.fetch_add(1));
     }, cfg.allow_input);
     running_.store(true);
+    cursor_resend_.store(true);
+    buttons_down_.store(0);
+    last_drag_ms_.store(0);
     stream_thread_ = std::thread(&RemoteHost::StreamLoop, this);
+    cursor_thread_ = std::thread(&RemoteHost::CursorLoop, this);
     return true;
 }
 
@@ -164,6 +177,7 @@ void RemoteHost::Stop() {
     if (stream_thread_.joinable()) {
         stream_thread_.join();
     }
+    if (cursor_thread_.joinable()) cursor_thread_.join();
     audio_.Stop(); // before the transport it sends through; also gives the speakers back
     // Always release held buttons/modifiers, stop remote services, restore physical monitor, and remove virtual display
     svc_channel_.Clear(); // no new service requests from here on
@@ -285,15 +299,18 @@ void RemoteHost::SendWallpaperIfPending() {
     }
 }
 
-void RemoteHost::PollAndSendCursorShape(bool force) {
+void RemoteHost::CursorLoop() {
+    while (running_.load()) {
+        PollAndSendCursorShape();
+        std::this_thread::sleep_for(std::chrono::milliseconds(45));
+    }
+}
+
+void RemoteHost::PollAndSendCursorShape() {
     if (!transport_) return;
     static thread_local uint8_t last_visible = 255;
     static thread_local uint8_t last_shape = 255;
-    static thread_local int64_t last_poll_ms = 0;
-
-    int64_t now = NowMs();
-    if (!force && (now - last_poll_ms) < 45) return;
-    last_poll_ms = now;
+    const bool force = cursor_resend_.exchange(false);
 
     uint8_t visible = 1;
     uint8_t shape = CURSOR_ARROW;
@@ -355,6 +372,12 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
             }
             InputEventPayload ev{};
             std::memcpy(&ev, payload, sizeof(ev));
+            const uint32_t bit = 1u << (ev.button & 7);
+            if (ev.event_type == INPUT_MOUSE_DOWN) buttons_down_.fetch_or(bit);
+            else if (ev.event_type == INPUT_MOUSE_UP) buttons_down_.fetch_and(~bit);
+            if (ev.event_type == INPUT_MOUSE_WHEEL || (ev.event_type == INPUT_MOUSE_MOVE && buttons_down_.load() != 0)) {
+                last_drag_ms_.store(NowMs());
+            }
             DisplayRect r{};
             {
                 std::lock_guard<std::mutex> lk(rect_mtx_);
@@ -373,7 +396,7 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
             SendDisplayList();
             SendPrivacyState();
             SendStreamMeta();
-            PollAndSendCursorShape(true);
+            cursor_resend_.store(true);
         }
         break;
     }
@@ -754,6 +777,20 @@ void RemoteHost::StreamLoop() {
     constexpr uint32_t kMaxShrink = 3;
     int too_heavy = 0;
     int64_t last_big_change_ms = 0;
+
+    // The same when full-size frames take longer to encode than the frame rate allows (4K) while someone drags or
+    // scrolls. Not for a video that merely plays: that would keep the text around it soft.
+    int motion_run = 0;
+    bool shrunk_for_drag = false;
+    double full_encode_ms = 0.0;
+
+    // Numbers for PKT_HOST_PERF
+    uint64_t perf_seq = 0;
+    int64_t perf_held_ms = 0;
+    int64_t perf_gap_ms = 0;
+    int64_t perf_last_frame_ms = 0;
+    double perf_share = 0.0;
+    uint32_t perf_changed = 0;
     auto set_shrink = [&](uint32_t n) {
         too_heavy = 0;
         if (n == shrink_) return;
@@ -967,7 +1004,6 @@ void RemoteHost::StreamLoop() {
             SendPrivacyState();
             SendStreamMeta();
         }
-        PollAndSendCursorShape(false);
 
         uint32_t fps = target_fps_.load();
         uint32_t base_kbps = target_bitrate_kbps_.load();
@@ -977,11 +1013,13 @@ void RemoteHost::StreamLoop() {
 
         if (rate_ctl_.ShouldHold(loop_start)) {
             // The link is still busy with earlier frames; the capturer keeps the newest picture for us
-            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            perf_held_ms += NowMs() - loop_start;
             continue;
         }
 
-        if (shrink_ > 1 && loop_start - last_big_change_ms >= 250) {
+        if (shrink_ > 1 && (loop_start - last_big_change_ms >= 250 ||
+                            (shrunk_for_drag && loop_start - last_drag_ms_.load() >= 1000))) {
             set_shrink(1); // settled: now a full-size keyframe, refined by the passes below
             refine_passes_left = kMaxRefinePasses;
             converged_passes = 0;
@@ -1003,7 +1041,19 @@ void RemoteHost::StreamLoop() {
                 converged_passes = 0;
                 next_refine_ms = NowMs() + 40;
                 // A blinking caret or a clock must not keep the whole picture soft
-                if (ChangedShare(cap) > 0.04) last_big_change_ms = NowMs();
+                const double share = ChangedShare(cap);
+                perf_share = std::max(perf_share, share);
+                perf_changed++;
+                if (share > 0.02) {
+                    motion_run = (NowMs() - last_big_change_ms < 200) ? motion_run + 1 : 1;
+                    last_big_change_ms = NowMs();
+                }
+                if (shrink_ == 1 && motion_run >= 2 && NowMs() - last_big_change_ms < 50 &&
+                    NowMs() - last_drag_ms_.load() < 500 && full_encode_ms * 1.3 > 1000.0 / fps) {
+                    set_shrink(2);
+                    shrunk_for_drag = shrink_ > 1;
+                    need_idr = force_idr_.exchange(false) || need_idr;
+                }
             }
             apply_rate(live_kbps, cap.changed ? 64 : 88);
 
@@ -1017,6 +1067,13 @@ void RemoteHost::StreamLoop() {
                 stat_frames++;
                 stat_bytes += encoded.size();
                 stat_encode_ms_sum += enc_ms;
+                if (shrink_ == 1 && !is_kf) full_encode_ms += (enc_ms - full_encode_ms) * 0.1;
+                if (cap.changed) {
+                    if (perf_last_frame_ms != 0 && last_sent_ms - perf_last_frame_ms < 500) {
+                        perf_gap_ms = std::max(perf_gap_ms, last_sent_ms - perf_last_frame_ms);
+                    }
+                    perf_last_frame_ms = last_sent_ms;
+                }
             } else if (need_idr) {
                 force_idr_.store(true); // the encoder skipped this frame; the viewer still waits for a keyframe
             }
@@ -1024,7 +1081,10 @@ void RemoteHost::StreamLoop() {
                 const size_t budget = static_cast<size_t>(live_kbps) * 125 / std::min<uint32_t>(fps, 30);
                 if (!encoded_ok || encoded.size() > budget * 3 / 2) too_heavy++;
                 else if (too_heavy > 0) too_heavy--;
-                if (too_heavy >= 4 && shrink_ < kMaxShrink) set_shrink(shrink_ + 1);
+                if (too_heavy >= 4 && shrink_ < kMaxShrink) {
+                    set_shrink(shrink_ + 1);
+                    shrunk_for_drag = false;
+                }
             }
         } else if (need_idr) {
             force_idr_.store(true);
@@ -1057,6 +1117,22 @@ void RemoteHost::StreamLoop() {
             stats_.bitrate_mbps = (stat_bytes * 8.0) / (dt * 1000000.0);
             stats_.avg_encode_ms = stat_frames > 0 ? (stat_encode_ms_sum / stat_frames) : 0.0;
             stats_.nack_rtx_sent = nack_rtx_sent_;
+            HostPerfPayload hp{};
+            hp.capture_fps = static_cast<uint16_t>(
+                (cap.source_seq >= perf_seq && cap.source_seq != 0 ? cap.source_seq - perf_seq : perf_changed) / dt + 0.5);
+            hp.sent_fps = static_cast<uint16_t>(stat_frames / dt + 0.5);
+            hp.encode_ms_x10 = static_cast<uint16_t>(stats_.avg_encode_ms * 10.0);
+            hp.held_ms = static_cast<uint16_t>(std::min<int64_t>(perf_held_ms, 9999));
+            hp.longest_gap_ms = static_cast<uint16_t>(perf_gap_ms);
+            hp.changed_permille = static_cast<uint16_t>(perf_share * 1000.0);
+            hp.rate_kbps = rate_ctl_.RateKbps();
+            hp.shrink = static_cast<uint8_t>(shrink_);
+            std::strncpy(hp.host_version, kOpenRemoteVersion, sizeof(hp.host_version) - 1);
+            transport_->SendAppPacket(PKT_HOST_PERF, FLAG_NONE, &hp, sizeof(hp), pkt_seq_.fetch_add(1));
+            perf_seq = cap.source_seq;
+            perf_held_ms = perf_gap_ms = 0;
+            perf_share = 0.0;
+            perf_changed = 0;
             stat_window_start = now;
             stat_frames = 0;
             stat_bytes = 0;

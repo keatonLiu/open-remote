@@ -93,6 +93,8 @@ public:
         std::lock_guard<std::mutex> lk(mtx_);
         if (!has_acks_ || sent_.empty()) return false; // older viewers do not acknowledge
         if (now_ms - std::max(last_ack_ms_, last_sent_ms_) > 250) return false; // ACKs may be lost: keep going
+        // Many small frames fit the byte limit below, yet each one adds to the delay if the viewer cannot keep up
+        if (sent_.size() >= 4 + static_cast<size_t>(std::min(base_ms_, 200.0) / 16.0)) return true;
         const double limit = std::max(60000.0, rate_kbps_ / 8.0 * (std::min(base_ms_, 200.0) + 80.0));
         return static_cast<double>(in_flight_) > limit;
     }

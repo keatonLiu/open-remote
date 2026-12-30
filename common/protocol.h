@@ -46,6 +46,7 @@ enum PacketType : uint8_t {
     PKT_AUDIO_FRAME     = 35, // Host -> Viewer: 20 ms of Opus, plus the previous 20 ms again
     PKT_AUDIO_CONFIG    = 36, // Viewer -> Host: wants sound / wants the host silent; repeated every 2 s
     PKT_AUDIO_STATE     = 37, // Host -> Viewer: what became of it
+    PKT_HOST_PERF       = 38, // Host -> Viewer: where the time goes, for the viewer's log
 };
 
 enum AudioHostState : uint8_t {
@@ -300,6 +301,19 @@ struct StreamMetaPayload {
     uint8_t reserved;
     char    host_os[40];
     char    host_version[20];
+};
+
+struct HostPerfPayload { // about the last second
+    uint16_t capture_fps;     // frames the system delivered
+    uint16_t sent_fps;
+    uint16_t encode_ms_x10;   // average
+    uint16_t held_ms;         // time spent waiting for the link
+    uint16_t longest_gap_ms;  // between two frames sent
+    uint16_t changed_permille; // largest part of the screen changed at once
+    uint32_t rate_kbps;
+    uint8_t  shrink;          // 1 = full size, 2 = half, 3 = a third
+    uint8_t  reserved;
+    char     host_version[20];
 };
 
 struct AudioFrameHeader { // followed by cur_len + prev_len bytes

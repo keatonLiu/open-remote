@@ -145,6 +145,12 @@ private:
     QString status_text_{QStringLiteral("正在进行 P2P 打洞并等待远端首帧画面...")};
     QString notice_;
     std::atomic<bool> paint_pending_{false};
+    // Gaming mice report 1000 times a second; the remote window system handles every single drag step
+    void FlushMouseMove();
+    QTimer move_timer_;
+    QElapsedTimer move_clock_;
+    InputEventPayload pending_move_{};
+    bool move_pending_ = false;
     bool input_enabled_ = true;
 #ifdef _WIN32
     bool mac_key_map_ = false; // Windows default: physical Win -> macOS Command, Ctrl -> Control (optional Ctrl<->Win swap)
