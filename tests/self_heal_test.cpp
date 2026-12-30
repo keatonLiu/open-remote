@@ -58,6 +58,10 @@ int main(int argc, char** argv) {
         {"slowquit", "", "closed but stuck: ended, stays closed"},
     };
     bool all = true;
+    { // only what this run writes counts
+        InitLogger("healtest");
+        std::ofstream(GetLogFilePath(), std::ios::trunc);
+    }
     for (const auto& c : cases) {
         const std::string mark = (fs::temp_directory_path() / (std::string("or_heal_") + c.mode)).string();
         std::error_code ec;
@@ -80,15 +84,26 @@ int main(int argc, char** argv) {
         all = all && ok;
         std::printf("%s %s (%.1f s)\n", ok ? "ok  " : "FAIL", c.what, s);
     }
-    InitLogger("healtest");
     std::ifstream log(GetLogFilePath());
     const std::string text((std::istreambuf_iterator<char>(log)), {});
     log.close();
-    const bool told = text.find("main thread does not respond") != std::string::npos && text.find("Crashed") != std::string::npos
+    bool told = true;
+    auto expect = [&](const char* what, bool ok) {
+        told = told && ok;
+        std::printf("%s the log %s\n", ok ? "ok  " : "FAIL", what);
+    };
+    expect("tells of the hang", text.find("main thread does not respond") != std::string::npos);
+    expect("tells of the crash", text.find("Crashed") != std::string::npos);
 #ifndef _WIN32
-        && text.find("The main thread is here") != std::string::npos && text.find("Child") != std::string::npos
+    // Names of functions may be gone after optimizing, the program's own name in the frames is not
+    const auto frames_after = [&text](const char* title) {
+        const size_t at = text.find(title);
+        if (at == std::string::npos) return false;
+        const size_t own = text.find("self_heal_test", at);
+        return own != std::string::npos && own - at < 4000;
+    };
+    expect("shows where the main thread was", frames_after("The main thread is here"));
+    expect("shows where it crashed", frames_after("Crashed, signal"));
 #endif
-        ;
-    std::printf("%s the log says what happened\n", told ? "ok  " : "FAIL");
     return all && told ? 0 : 1;
 }
