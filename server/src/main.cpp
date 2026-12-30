@@ -612,10 +612,6 @@ int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN); // or writing to a computer that has just gone ends the server for everybody
 #endif
 
-    std::thread stun1_th(run_stun_server, stun1_port);
-    std::thread stun2_th(run_stun_server, stun2_port);
-    std::thread relay_th(run_relay_server, relay_port);
-
     sock_t listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     int opt = 1;
     setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
@@ -629,6 +625,10 @@ int main(int argc, char** argv) {
         std::cerr << "[SIGNAL] Failed to bind/listen TCP port " << signal_port << "\n";
         return 1;
     }
+
+    std::thread stun1_th(run_stun_server, stun1_port);
+    std::thread stun2_th(run_stun_server, stun2_port);
+    std::thread relay_th(run_relay_server, relay_port);
 
     std::cout << "========================================================\n"
               << " OpenRemote Server Ready (High-Performance C++ Edition)\n"

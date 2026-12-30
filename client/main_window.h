@@ -32,6 +32,8 @@
 
 namespace openremote {
 
+class StatusPill;
+
 struct SavedDevice {
     QString device_id;
     QString alias;
@@ -61,6 +63,7 @@ protected:
 
 private slots:
     void onSwitchPage(int index);
+    bool ShowSessionWindow(); // false if there is none
     void onSelectSidebarDevice(const QString& dev_id);
     void onProbeAndRegister();
     void WatchNetwork();
@@ -190,7 +193,7 @@ private:
     QStackedWidget* pages_ = nullptr;
 
     // Page 0: Device Detail Hero View (1:1 Screenshot-matched!)
-    QLabel* hero_status_pill_ = nullptr;
+    StatusPill* hero_status_pill_ = nullptr;
     QLabel* hero_device_name_ = nullptr;
     QPushButton* hero_more_btn_ = nullptr;
     QFrame* hero_banner_ = nullptr;

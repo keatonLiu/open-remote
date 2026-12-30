@@ -147,6 +147,8 @@ jobs:
           ./build_macos/host_services_test
           ./build_macos/self_heal_test
           ./build_macos/update_reconnect_test
+          ./build_macos/picture_filter_test
+          ./build_macos/mac_wallpaper_test
 
       - name: Test adaptive bitrate & progressive sharpening
         timeout-minutes: 3

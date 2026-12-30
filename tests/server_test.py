@@ -8,7 +8,8 @@ import subprocess
 import sys
 import time
 
-SIGNAL, STUN1, STUN2, RELAY = 31116, 31115, 31118, 31117
+BASE = 32115 if sys.argv[1].endswith(".py") else 31115  # both editions can be tested at the same time
+SIGNAL, STUN1, STUN2, RELAY = BASE + 1, BASE, BASE + 3, BASE + 2
 MAGIC = 0x5555524D
 STUN_REQ, STUN_RESP, BIND, BIND_ACK, DATA = 1, 2, 3, 4, 21
 WAIT = 0.8  # seconds; 60 outside of this test

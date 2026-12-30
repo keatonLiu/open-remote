@@ -79,6 +79,7 @@ std::vector<uint8_t> CaptureMacDesktopWallpaperJpeg(int max_w, int max_h, size_t
                       colorSpaceName:NSCalibratedRGBColorSpace
                          bytesPerRow:0
                         bitsPerPixel:0];
+        rep = [rep bitmapImageRepByRetaggingWithColorSpace:[NSColorSpace sRGBColorSpace]]; // other systems expect that
         if (!rep) return out;
 
         [NSGraphicsContext saveGraphicsState];

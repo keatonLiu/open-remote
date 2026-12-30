@@ -135,6 +135,8 @@ if(WIN32 OR APPLE)
         client/video_window.cpp
         common/self_heal.cpp
         client/settings_widgets.h
+        client/vector_icon.h
+        client/picture_filter.h
         client/settings_page.cpp
         client/main_window.cpp
         client/main.cpp
@@ -257,6 +259,11 @@ if(WIN32 OR APPLE)
     target_include_directories(update_reconnect_test PRIVATE client)
     target_link_libraries(update_reconnect_test PRIVATE Qt6::Core)
 
+    # The desktop picture on the page of a device
+    add_executable(picture_filter_test tests/picture_filter_test.cpp)
+    target_include_directories(picture_filter_test PRIVATE client)
+    target_link_libraries(picture_filter_test PRIVATE Qt6::Gui)
+
     # Adaptive bitrate against simulated links
     add_executable(rate_controller_test tests/rate_controller_test.cpp)
     target_include_directories(rate_controller_test PRIVATE engine)
@@ -284,5 +291,8 @@ if(WIN32 OR APPLE)
         target_include_directories(mac_encoder_test PRIVATE common engine)
         target_link_libraries(mac_encoder_test PRIVATE "-framework Foundation" "-framework CoreFoundation"
             "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox")
+        add_executable(mac_wallpaper_test tests/mac_wallpaper_test.mm engine/mac_wallpaper.mm common/logger.cpp)
+        target_include_directories(mac_wallpaper_test PRIVATE common engine)
+        target_link_libraries(mac_wallpaper_test PRIVATE "-framework Foundation" "-framework AppKit")
     endif()
 endif()

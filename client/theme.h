@@ -207,6 +207,12 @@ public:
         }
     }
 
+    int styleHint(StyleHint hint, const QStyleOption* opt = nullptr, const QWidget* widget = nullptr,
+                  QStyleHintReturn* ret = nullptr) const override {
+        if (hint == SH_ToolTip_WakeUpDelay) return 350; // ms
+        return QProxyStyle::styleHint(hint, opt, widget, ret);
+    }
+
     void drawControl(ControlElement elem, const QStyleOption* opt,
                      QPainter* p, const QWidget* widget = nullptr) const override {
         QProxyStyle::drawControl(elem, opt, p, widget);

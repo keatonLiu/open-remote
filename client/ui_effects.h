@@ -5,10 +5,7 @@
 #include <QEvent>
 #include <QGraphicsDropShadowEffect>
 #include <QGraphicsOpacityEffect>
-#include <QIcon>
 #include <QPainter>
-#include <QPainterPath>
-#include <QPixmap>
 #include <QPointer>
 #include <QPropertyAnimation>
 #include <QPushButton>
@@ -204,93 +201,5 @@ inline void AnimatePageFadeIn(QWidget* page) {
     });
     anim->start(QAbstractAnimation::DeleteWhenStopped);
 }
-
-// Crisp 2x HiDPI vector window control icons (shared across MainWindow & VideoWindow)
-enum class ChromeIconKind {
-    MenuLines,
-    WinMin,
-    WinMax,
-    WinRestore,
-    WinClose,
-};
-
-inline QIcon MakeChromeVectorIcon(ChromeIconKind kind, const QColor& color, int sz = 14) {
-    const int dpr = 2;
-    QPixmap pm(sz * dpr, sz * dpr);
-    pm.setDevicePixelRatio(dpr);
-    pm.fill(Qt::transparent);
-
-    QPainter p(&pm);
-    p.setRenderHint(QPainter::Antialiasing, true);
-    QPen pen(color, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-    p.setPen(pen);
-    p.setBrush(Qt::NoBrush);
-
-    switch (kind) {
-    case ChromeIconKind::MenuLines: {
-        qreal m = 2.0, e = sz - 2.0;
-        p.drawLine(QPointF(m, sz * 0.25), QPointF(e, sz * 0.25));
-        p.drawLine(QPointF(m, sz * 0.50), QPointF(e, sz * 0.50));
-        p.drawLine(QPointF(m, sz * 0.75), QPointF(e, sz * 0.75));
-        break;
-    }
-    case ChromeIconKind::WinMin: {
-        qreal y = sz * 0.52;
-        p.drawLine(QPointF(2.5, y), QPointF(sz - 2.5, y));
-        break;
-    }
-    case ChromeIconKind::WinMax: {
-        p.drawRoundedRect(QRectF(2.5, 2.5, sz - 5.0, sz - 5.0), 1.5, 1.5);
-        break;
-    }
-    case ChromeIconKind::WinRestore: {
-        p.drawRoundedRect(QRectF(2.2, 4.2, sz - 7.0, sz - 7.0), 1.3, 1.3);
-        QPainterPath back;
-        back.moveTo(4.6, 4.2);
-        back.lineTo(4.6, 2.2);
-        back.lineTo(sz - 2.2, 2.2);
-        back.lineTo(sz - 2.2, sz - 4.8);
-        back.lineTo(sz - 4.6, sz - 4.8);
-        p.drawPath(back);
-        break;
-    }
-    case ChromeIconKind::WinClose: {
-        qreal m = 3.0;
-        p.drawLine(QPointF(m, m), QPointF(sz - m, sz - m));
-        p.drawLine(QPointF(sz - m, m), QPointF(m, sz - m));
-        break;
-    }
-    }
-    return QIcon(pm);
-}
-
-// Reusable crisp close button whose vector X turns white on red hover
-class SmoothCloseButton : public QPushButton {
-public:
-    SmoothCloseButton(const char* css_class, int w, int h, QWidget* parent = nullptr)
-        : QPushButton(parent),
-          normal_icon_(MakeChromeVectorIcon(ChromeIconKind::WinClose, QColor(0x3A, 0x43, 0x52), 14)),
-          hover_icon_(MakeChromeVectorIcon(ChromeIconKind::WinClose, QColor(0xFF, 0xFF, 0xFF), 14)) {
-        setProperty("class", css_class);
-        setFocusPolicy(Qt::NoFocus);
-        setFixedSize(w, h);
-        setIcon(normal_icon_);
-        setIconSize(QSize(14, 14));
-    }
-
-protected:
-    void enterEvent(QEnterEvent* e) override {
-        setIcon(hover_icon_);
-        QPushButton::enterEvent(e);
-    }
-    void leaveEvent(QEvent* e) override {
-        setIcon(normal_icon_);
-        QPushButton::leaveEvent(e);
-    }
-
-private:
-    QIcon normal_icon_;
-    QIcon hover_icon_;
-};
 
 } // namespace openremote
