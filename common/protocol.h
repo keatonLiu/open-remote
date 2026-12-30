@@ -47,6 +47,7 @@ enum PacketType : uint8_t {
     PKT_AUDIO_CONFIG    = 36, // Viewer -> Host: wants sound / wants the host silent; repeated every 2 s
     PKT_AUDIO_STATE     = 37, // Host -> Viewer: what became of it
     PKT_HOST_PERF       = 38, // Host -> Viewer: where the time goes, for the viewer's log
+    PKT_HOST_UPDATE     = 39, // Host -> Viewer: the host is updating itself
 };
 
 enum AudioHostState : uint8_t {
@@ -57,6 +58,12 @@ enum AudioHostState : uint8_t {
 };
 
 constexpr uint8_t AUDIO_FLAG_PAUSE = 0x01; // silence follows, nothing is sent until sound returns
+
+enum HostUpdatePhase : uint8_t {
+    HOST_UPDATE_NONE        = 0, // cancelled or failed, the session goes on
+    HOST_UPDATE_DOWNLOADING = 1, // the session goes on; repeated twice a second
+    HOST_UPDATE_RESTARTING  = 2, // gone in a moment, back with the new version
+};
 
 enum HostCaptureState : uint8_t {
     HOST_CAPTURE_READY         = 0,
@@ -344,6 +351,12 @@ struct HostStatusPayload {
     uint8_t  capture_state; // HostCaptureState
     uint8_t  reserved;
     uint16_t down_seconds;  // how long the host has been without a picture
+};
+
+struct HostUpdatePayload {
+    uint8_t phase;   // HostUpdatePhase
+    uint8_t percent; // of the download
+    uint8_t reserved[2];
 };
 
 struct WallpaperChunkHeader {

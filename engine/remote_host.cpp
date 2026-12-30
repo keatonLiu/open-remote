@@ -211,6 +211,14 @@ void RemoteHost::SetPrivacyScreen(bool enable) {
     }
 }
 
+void RemoteHost::SendUpdateState(uint8_t phase, uint8_t percent) {
+    if (!running_.load() || !transport_) return;
+    HostUpdatePayload pay{};
+    pay.phase = phase;
+    pay.percent = percent;
+    transport_->SendAppPacket(PKT_HOST_UPDATE, FLAG_NONE, &pay, sizeof(pay), pkt_seq_.fetch_add(1));
+}
+
 void RemoteHost::SendClipboard(const std::string& utf8_text) {
     if (!running_.load() || !transport_ || utf8_text.empty()) return;
     uint16_t len = static_cast<uint16_t>(std::min<size_t>(utf8_text.size(), kMaxUdpPayload));

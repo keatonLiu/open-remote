@@ -45,6 +45,7 @@ public:
                         int fps, int bitrate_kbps);
     void SendDisconnect(const QString& session_id, const QString& target_id, const QString& reason = {});
     void DisconnectFromServer();
+    void SignOff(); // delivers what was sent, then goes offline
     void ForceReconnect();
 
     bool IsConnected() const { return socket_.state() == QAbstractSocket::ConnectedState; }

@@ -130,6 +130,7 @@ if(WIN32 OR APPLE)
         engine/remote_host.cpp
         engine/remote_viewer.cpp
         client/signal_client.cpp
+        client/update_reconnect.h
         client/remote_tools.cpp
         client/video_window.cpp
         client/main_window.cpp
@@ -230,6 +231,11 @@ if(WIN32 OR APPLE)
         target_compile_definitions(host_services_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(host_services_test PRIVATE ws2_32 iphlpapi shell32 advapi32)
     endif()
+
+    # Reconnecting to a host that restarts for an update
+    add_executable(update_reconnect_test tests/update_reconnect_test.cpp)
+    target_include_directories(update_reconnect_test PRIVATE client)
+    target_link_libraries(update_reconnect_test PRIVATE Qt6::Core)
 
     # Adaptive bitrate against simulated links
     add_executable(rate_controller_test tests/rate_controller_test.cpp)

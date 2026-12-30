@@ -48,12 +48,14 @@ public:
                                                const uint8_t* data, size_t len)>;
 
     using HostStatusCallback = std::function<void(const HostStatusPayload& status)>;
+    using HostUpdateCallback = std::function<void(const HostUpdatePayload& update)>;
 
     RemoteViewer();
     ~RemoteViewer();
 
     // Set before Start()
     void SetHostStatusCallback(HostStatusCallback cb) { on_host_status_ = std::move(cb); }
+    void SetHostUpdateCallback(HostUpdateCallback cb) { on_host_update_ = std::move(cb); } // before Start
 
     bool Start(UdpP2PTransport* transport, const PeerCandidates& peer,
                FrameCallback on_frame,
@@ -125,6 +127,7 @@ private:
     StreamMetaCallback on_meta_;
     WallpaperCallback on_wallpaper_;
     HostStatusCallback on_host_status_;
+    HostUpdateCallback on_host_update_;
     std::mutex svc_cb_mtx_;
     ServiceCallback on_svc_;
     ReliableChannel svc_channel_;

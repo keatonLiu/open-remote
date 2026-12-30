@@ -161,6 +161,8 @@ private:
     bool local_cursor_enabled_ = true;
 };
 
+class HostUpdateOverlay;
+
 class VideoWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -178,6 +180,13 @@ public:
     QString TargetId() const { return target_id_; }
     RemoteViewer* Viewer() { return &viewer_; }
     bool IsLinkConnected() const { return link_connected_; }
+    QString TargetAlias() const { return target_alias_; }
+    bool IsViewOnly() const { return view_only_; }
+
+    // The host restarts for an update: ends the stream, keeps the window and covers the last picture
+    void EnterUpdateWait();
+    bool IsWaitingForUpdate() const { return update_overlay_ != nullptr; }
+    void ShowUpdateFailed(const QString& why);
 
     void SetPendingAction(PendingToolAction act,
                           const QString& launch_target = {},
@@ -192,6 +201,8 @@ signals:
     void coverCaptured(const QString& target_id, const QImage& cover_img);
     void qualityChanged(int bitrate_kbps, int fps);
     void launchResult(bool ok, const QString& message);
+    void hostRestarting();     // entered the update wait
+    void reconnectRequested(); // "retry" on the update screen
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -225,6 +236,9 @@ private:
     StreamMetaPayload stream_meta_{};
     bool has_stream_meta_ = false;
     void ApplyHostStatus(const HostStatusPayload& status);
+    void ApplyHostUpdate(const HostUpdatePayload& update);
+    HostUpdateOverlay* update_overlay_ = nullptr;
+    QElapsedTimer update_notice_clock_; // running while the host reports a download
     QElapsedTimer host_status_clock_; // running while the host reports that it has no picture
     DisplayListPayload last_display_list_{};
     bool has_display_list_ = false;

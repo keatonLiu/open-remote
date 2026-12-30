@@ -23,6 +23,7 @@
 #include "remote_host.h"
 #include "signal_client.h"
 #include "udp_transport.h"
+#include "update_reconnect.h"
 #include "video_window.h"
 
 namespace openremote {
@@ -88,6 +89,9 @@ private:
     void ApplyAutoStart(bool enable);
     void CheckForUpdates(bool silent);
     void StartDownloadAndInstallUpdate(const QString& url_str, const QString& remote_version);
+    void TellViewerAboutRestart();
+    void RequestViewerSession(const QString& target_id, const QString& password);
+    void StopUpdateReconnect();
     void SaveDevicesStore();
     void UpsertDeviceRecord(const QString& dev_id, const QString& pwd, const QString& alias, bool mark_favorite_if_new);
     void ToggleFavoriteDevice(const QString& dev_id);
@@ -123,6 +127,8 @@ private:
     QString active_host_peer_id_;
     QString pending_viewer_session_id_;
     QString pending_viewer_alias_;
+    QString pending_viewer_pwd_;
+    UpdateReconnector update_reconnect_; // the computer being viewed restarts for an update
     int pending_viewer_bitrate_ = 8000;
     int pending_viewer_fps_ = 60;
     bool pending_viewer_view_only_ = false;

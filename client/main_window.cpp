@@ -44,6 +44,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QProgressDialog>
 #include <QStandardPaths>
 #include <QTextStream>
@@ -1100,6 +1101,19 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     connect(&host_stats_timer_, &QTimer::timeout, this, &MainWindow::onHostStatsTick);
     host_stats_timer_.start();
 
+    update_reconnect_.request = [this]() {
+        if (!video_window_ || !signal_client_.IsConnected()) return false;
+        pending_viewer_alias_ = video_window_->TargetAlias();
+        pending_viewer_view_only_ = video_window_->IsViewOnly();
+        RequestViewerSession(video_window_->TargetId(), pending_viewer_pwd_);
+        return true;
+    };
+    update_reconnect_.gave_up = [this](const QString& why) {
+        onAppendLog(QStringLiteral("[主控] 远端更新后未能自动重连: %1").arg(why.isEmpty() ? QStringLiteral("等待超时") : why));
+        StopUpdateReconnect();
+        if (video_window_) video_window_->ShowUpdateFailed(why);
+    };
+
     net_mgr_ = new QNetworkAccessManager(this);
     SetupSystemTray();
     UpdatePowerAssertion();
@@ -1460,6 +1474,13 @@ void MainWindow::StartDownloadAndInstallUpdate(const QString& url_str, const QSt
     dlg->setAutoReset(false);
     dlg->show();
 
+    // Whoever is watching this computer sees how far it is
+    auto* tell_viewer = new QTimer(dlg);
+    connect(tell_viewer, &QTimer::timeout, this, [this, dlg]() {
+        remote_host_.SendUpdateState(HOST_UPDATE_DOWNLOADING, static_cast<uint8_t>(std::clamp(dlg->value(), 0, 100)));
+    });
+    tell_viewer->start(500);
+
     QNetworkRequest req{QUrl(url_str)};
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setHeader(QNetworkRequest::UserAgentHeader,
@@ -1502,6 +1523,7 @@ void MainWindow::StartDownloadAndInstallUpdate(const QString& url_str, const QSt
         dlg->deleteLater();
 
         if (err != QNetworkReply::NoError) {
+            remote_host_.SendUpdateState(HOST_UPDATE_NONE, 0);
             QFile::remove(pkg_path);
             if (err != QNetworkReply::OperationCanceledError) {
                 QMessageBox::warning(this, QStringLiteral("下载失败"),
@@ -1531,9 +1553,18 @@ void MainWindow::StartDownloadAndInstallUpdate(const QString& url_str, const QSt
                << "Remove-Item -Recurse -Force '" << stage_dir << "'\n";
             ps.close();
         }
-        QProcess::startDetached(QStringLiteral("powershell.exe"),
+        QProcess installer;
+        // Started from a PowerShell 7 prompt we inherit its module path, and with those modules the Windows
+        // PowerShell used here cannot unpack anything: the old version would simply start again
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.remove(QStringLiteral("PSModulePath"));
+        installer.setProcessEnvironment(env);
+        installer.setProgram(QStringLiteral("powershell.exe"));
+        installer.setArguments(
             {QStringLiteral("-NoProfile"), QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"),
              QStringLiteral("-WindowStyle"), QStringLiteral("Hidden"), QStringLiteral("-File"), ps_path});
+        installer.startDetached();
+        TellViewerAboutRestart();
         PrepareQuit();
         QCoreApplication::quit();
 #elif defined(__APPLE__)
@@ -1560,10 +1591,24 @@ void MainWindow::StartDownloadAndInstallUpdate(const QString& url_str, const QSt
             sh.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
         }
         QProcess::startDetached(QStringLiteral("/bin/bash"), {sh_path});
+        TellViewerAboutRestart();
         PrepareQuit();
         QCoreApplication::quit();
 #endif
     });
+}
+
+// The viewer keeps its window open and reconnects by itself (UpdateReconnector). Signing off right away matters: as
+// long as the server knows this process, the viewer's request would still reach it instead of the new version.
+void MainWindow::TellViewerAboutRestart() {
+    if (remote_host_.IsRunning()) {
+        for (int i = 0; i < 3; ++i) {
+            remote_host_.SendUpdateState(HOST_UPDATE_RESTARTING, 100);
+            QThread::msleep(20);
+        }
+        signal_client_.SendDisconnect(active_host_session_id_, active_host_peer_id_, UpdateRestartReason());
+    }
+    signal_client_.SignOff();
 }
 
 void MainWindow::UpdatePowerAssertion() {
@@ -3194,6 +3239,27 @@ void MainWindow::onConnectClicked() {
         return;
     }
 
+    if (video_window_ && video_window_->IsWaitingForUpdate()) {
+        // Another session is wanted instead; closing ends the waiting, which clears what this request was given
+        const QString alias = pending_viewer_alias_;
+        const bool view_only = pending_viewer_view_only_;
+        video_window_->close();
+        pending_viewer_alias_ = alias;
+        pending_viewer_view_only_ = view_only;
+    }
+    RequestViewerSession(tid, tpwd);
+    UpsertDeviceRecord(tid, tpwd, pending_viewer_alias_, fav_after_connect_chk_->isChecked());
+}
+
+void MainWindow::StopUpdateReconnect() {
+    update_reconnect_.Cancel();
+    pending_viewer_session_id_.clear(); // a late answer must not open a window
+    pending_viewer_alias_.clear();
+    pending_viewer_view_only_ = false;
+}
+
+void MainWindow::RequestViewerSession(const QString& tid, const QString& tpwd) {
+    pending_viewer_pwd_ = tpwd;
     QString host = server_host_edit_->text().trimmed();
     auto vnat = viewer_transport_.ProbeNat(host.toStdString(),
                                            static_cast<uint16_t>(stun1_port_spin_->value()),
@@ -3205,7 +3271,6 @@ void MainWindow::onConnectClicked() {
         pending_viewer_alias_ = LookupAlias(tid);
     }
 
-    UpsertDeviceRecord(tid, tpwd, pending_viewer_alias_, fav_after_connect_chk_->isChecked());
     onAppendLog(QStringLiteral("[主控] 发起连接 target=%1 session=%2 viewer_pub=%3:%4 (%5)")
         .arg(tid, pending_viewer_session_id_, QString::fromStdString(vnat.public_ip))
         .arg(vnat.public_port1).arg(QString::fromStdString(vnat.nat_type)));
@@ -3218,6 +3283,15 @@ void MainWindow::onConnectClicked() {
 }
 
 void MainWindow::onConnectAck(const ConnectAckInfo& info) {
+    if (!info.session_id.isEmpty() && info.session_id != pending_viewer_session_id_) {
+        // Answer to a request that was given up or repeated meanwhile
+        if (info.ok) signal_client_.SendDisconnect(info.session_id, info.peer_id);
+        return;
+    }
+    if (update_reconnect_.Active()) {
+        update_reconnect_.OnAnswer(info.ok, info.error);
+        if (!info.ok) return;
+    }
     if (!info.ok) {
         pending_viewer_alias_.clear();
         pending_viewer_view_only_ = false;
@@ -3235,7 +3309,13 @@ void MainWindow::onConnectAck(const ConnectAckInfo& info) {
         .arg(QString::fromStdString(info.candidates.nat_type))
         .arg(info.candidates.relay_token));
 
-    if (video_window_) {
+    // After an update the new window takes the exact place of the old one, which goes only once it is covered
+    QPointer<VideoWindow> updated;
+    if (video_window_ && video_window_->IsWaitingForUpdate()) {
+        updated = video_window_;
+        disconnect(updated, nullptr, this, nullptr);
+        video_window_ = nullptr;
+    } else if (video_window_) {
         video_window_->close();
         video_window_ = nullptr;
     }
@@ -3280,14 +3360,29 @@ void MainWindow::onConnectAck(const ConnectAckInfo& info) {
         }
         SaveSettings();
     });
+    connect(video_window_, &VideoWindow::hostRestarting, this, [this]() {
+        onAppendLog(QStringLiteral("[主控] 远端正在更新，等待它重新上线..."));
+        update_reconnect_.Begin();
+    });
+    connect(video_window_, &VideoWindow::reconnectRequested, this, [this]() { update_reconnect_.Begin(true); });
     connect(video_window_, &VideoWindow::sessionClosed, this, [this](const QString& sid, const QString& tid) {
+        if (video_window_ && video_window_->IsWaitingForUpdate()) StopUpdateReconnect();
         signal_client_.SendDisconnect(sid, tid);
         video_window_ = nullptr;
         RebuildDeviceViews();
         RefreshSelectedDeviceHero();
         onAppendLog(QStringLiteral("[主控] 会话已关闭: %1").arg(sid));
     });
+    if (updated) {
+        const bool full = updated->isFullScreen() || updated->isMaximized();
+        video_window_->setGeometry(full ? updated->normalGeometry() : updated->geometry());
+        if (full) video_window_->setWindowState(updated->windowState() & ~Qt::WindowMinimized);
+    }
     video_window_->show();
+    if (updated) {
+        onAppendLog(QStringLiteral("[主控] 远端已更新完成，已自动重新连接"));
+        updated->close();
+    }
     selected_device_id_ = info.peer_id;
     RebuildDeviceViews();
     RefreshSelectedDeviceHero();
@@ -3417,6 +3512,11 @@ void MainWindow::onPeerDisconnected(const QString& session_id, const QString& re
         onAppendLog(QStringLiteral("[被控] 主控端已断开 session=%1").arg(session_id));
     }
     if (video_window_ && video_window_->SessionId() == session_id) {
+        if (reason == UpdateRestartReason()) {
+            video_window_->EnterUpdateWait();
+            return;
+        }
+        if (video_window_->IsWaitingForUpdate()) return; // that session is over anyway
         video_window_->close();
         if (!reason.isEmpty()) {
             onAppendLog(QStringLiteral("[主控] 被控端返回断开原因: %1").arg(reason));

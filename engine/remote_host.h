@@ -65,6 +65,7 @@ public:
     void SetPrivacyScreen(bool enable);
     bool IsPrivacyScreenEnabled() const { return privacy_screen_.IsEnabled(); }
     void SendClipboard(const std::string& utf8_text);
+    void SendUpdateState(uint8_t phase, uint8_t percent); // HostUpdatePhase
     HostRuntimeStats GetStats() const;
 
     // The displays just woke up: restart capture, since the old stream may be dead or frozen.

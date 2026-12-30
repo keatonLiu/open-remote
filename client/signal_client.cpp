@@ -48,6 +48,14 @@ void SignalClient::DisconnectFromServer() {
     socket_.abort();
 }
 
+void SignalClient::SignOff() {
+    auto_reconnect_ = false;
+    reconnect_timer_.stop();
+    heartbeat_timer_.stop();
+    socket_.disconnectFromHost();
+    if (socket_.state() != QAbstractSocket::UnconnectedState) socket_.waitForDisconnected(800);
+}
+
 void SignalClient::ForceReconnect() {
     if (!auto_reconnect_ || host_.isEmpty()) return;
     heartbeat_timer_.stop();

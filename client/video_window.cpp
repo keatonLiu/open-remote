@@ -1135,6 +1135,114 @@ void VideoCanvasWidget::keyReleaseEvent(QKeyEvent* event) {
     }
 }
 
+// ======================= HostUpdateOverlay =======================
+
+class HostUpdateOverlay : public QWidget {
+public:
+    explicit HostUpdateOverlay(QWidget* parent) : QWidget(parent) {
+        setObjectName("HostUpdateOverlay");
+        setCursor(Qt::ArrowCursor);
+        auto button = [this](const QString& text, const char* style) {
+            auto* b = new QPushButton(text, this);
+            b->setCursor(Qt::PointingHandCursor);
+            b->setFocusPolicy(Qt::NoFocus);
+            b->setFixedSize(120, 36);
+            b->setStyleSheet(QString::fromLatin1(style));
+            return b;
+        };
+        retry = button(QStringLiteral("重试"),
+            "QPushButton{background:#2F6BFF;color:#FFFFFF;border:none;border-radius:8px;font-size:14px;padding:0;}"
+            "QPushButton:hover{background:#4A7FFF;}");
+        leave = button(QStringLiteral("断开连接"),
+            "QPushButton{background:rgba(255,255,255,30);color:#FFFFFF;border:none;border-radius:8px;font-size:14px;padding:0;}"
+            "QPushButton:hover{background:rgba(255,255,255,55);}");
+        QObject::connect(&spin_, &QTimer::timeout, this, [this]() { update(); });
+        spin_.setInterval(33);
+        Wait();
+    }
+
+    void Wait() {
+        failed_ = false;
+        clock_.start();
+        spin_.start();
+        retry->hide();
+        Place();
+        update();
+    }
+
+    void Fail(const QString& why) {
+        failed_ = true;
+        why_ = why;
+        spin_.stop();
+        retry->show();
+        Place();
+        update();
+    }
+
+    QPushButton* retry = nullptr;
+    QPushButton* leave = nullptr;
+
+protected:
+    void resizeEvent(QResizeEvent*) override { Place(); }
+
+    // Nothing may reach the canvas below
+    void mousePressEvent(QMouseEvent* e) override { e->accept(); }
+    void mouseReleaseEvent(QMouseEvent* e) override { e->accept(); }
+    void mouseMoveEvent(QMouseEvent* e) override { e->accept(); }
+    void wheelEvent(QWheelEvent* e) override { e->accept(); }
+
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.fillRect(rect(), QColor(14, 18, 27, 225));
+        const QPointF c(width() / 2.0, height() / 2.0 - 70);
+        const QRectF ring(c.x() - 24, c.y() - 24, 48, 48);
+        p.setPen(QPen(QColor(255, 255, 255, 40), 4));
+        p.drawEllipse(ring);
+        if (failed_) {
+            p.setPen(QPen(QColor(0xF5, 0xA5, 0x24), 4, Qt::SolidLine, Qt::RoundCap));
+            p.drawEllipse(ring);
+            p.drawLine(QPointF(c.x(), c.y() - 11), QPointF(c.x(), c.y() + 3));
+            p.drawPoint(QPointF(c.x(), c.y() + 12));
+        } else {
+            p.setPen(QPen(QColor(0x5B, 0x8D, 0xFF), 4, Qt::SolidLine, Qt::RoundCap));
+            p.drawArc(ring, static_cast<int>(-(clock_.elapsed() % 1000) * 360 * 16 / 1000), 100 * 16);
+        }
+        QFont f = p.font();
+        f.setPixelSize(20);
+        f.setBold(true);
+        p.setFont(f);
+        p.setPen(Qt::white);
+        p.drawText(QRectF(20, c.y() + 44, width() - 40, 30), Qt::AlignCenter,
+                   failed_ ? QStringLiteral("未能自动重新连接") : QStringLiteral("远端正在更新"));
+        f.setPixelSize(14);
+        f.setBold(false);
+        p.setFont(f);
+        p.setPen(QColor(190, 199, 214));
+        p.drawText(QRectF(20, c.y() + 80, width() - 40, 24), Qt::AlignCenter,
+                   failed_ ? why_
+                           : QStringLiteral("更新完成后会自动重新连接，已等待 %1 秒").arg(clock_.elapsed() / 1000));
+    }
+
+private:
+    void Place() {
+        const int y = height() / 2 + 58;
+        const bool both = !retry->isHidden();
+        const int w = both ? 120 * 2 + 12 : 120;
+        int x = (width() - w) / 2;
+        if (both) {
+            retry->move(x, y);
+            x += 132;
+        }
+        leave->move(x, y);
+    }
+
+    QTimer spin_;
+    QElapsedTimer clock_;
+    QString why_;
+    bool failed_ = false;
+};
+
 // ======================= VideoWindow =======================
 
 VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
@@ -1220,6 +1328,9 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
 
     viewer_.SetHostStatusCallback([this](const HostStatusPayload& hs) {
         QMetaObject::invokeMethod(this, [this, hs]() { ApplyHostStatus(hs); }, Qt::QueuedConnection);
+    });
+    viewer_.SetHostUpdateCallback([this](const HostUpdatePayload& hu) {
+        QMetaObject::invokeMethod(this, [this, hu]() { ApplyHostUpdate(hu); }, Qt::QueuedConnection);
     });
     ApplyAudio(false);
     viewer_.Start(
@@ -1854,6 +1965,10 @@ void VideoWindow::RepositionOverlays() {
         screen_tab_bar_->SetMaxAvailableWidth(avail);
     }
 
+    if (update_overlay_) {
+        update_overlay_->setGeometry(canvas_->rect());
+        update_overlay_->raise();
+    }
     if (size_grip_) {
         size_grip_->move(canvas_->width() - size_grip_->width(), canvas_->height() - size_grip_->height());
         size_grip_->raise();
@@ -2183,6 +2298,53 @@ void VideoWindow::onToggleFullscreen() {
     }
 }
 
+void VideoWindow::ApplyHostUpdate(const HostUpdatePayload& update) {
+    if (!canvas_ || update_overlay_) return;
+    if (update.phase == HOST_UPDATE_RESTARTING) {
+        EnterUpdateWait();
+    } else if (update.phase == HOST_UPDATE_DOWNLOADING) {
+        update_notice_clock_.start();
+        canvas_->SetNotice(QStringLiteral("远端正在下载更新 %1%，安装后会自动重新连接").arg(std::min<int>(update.percent, 100)));
+    } else if (update_notice_clock_.isValid()) {
+        update_notice_clock_.invalidate();
+        canvas_->SetNotice(QString());
+    }
+}
+
+void VideoWindow::EnterUpdateWait() {
+    if (update_overlay_ || !canvas_) return;
+    if (fs_dialog_) fs_dialog_->close();
+    if (term_dialog_) term_dialog_->close();
+    if (tunnel_dialog_) tunnel_dialog_->close();
+    if (latency_popover_) latency_popover_->hide();
+    if (cc_panel_) cc_panel_->hide();
+    canvas_->ReleaseGrabbedModifiers();
+    canvas_->SetInputEnabled(false);
+    canvas_->SetNotice(QString());
+    canvas_->SetStatusText(QString());
+#ifdef _WIN32
+    UninstallWinKeyboardHook(this);
+#endif
+    stats_timer_.stop();
+    viewer_.Stop();
+    link_connected_ = false;
+
+    update_overlay_ = new HostUpdateOverlay(canvas_);
+    connect(update_overlay_->leave, &QPushButton::clicked, this, &QWidget::close);
+    connect(update_overlay_->retry, &QPushButton::clicked, this, [this]() {
+        update_overlay_->Wait();
+        emit reconnectRequested();
+    });
+    RepositionOverlays();
+    update_overlay_->show();
+    emit hostRestarting();
+}
+
+void VideoWindow::ShowUpdateFailed(const QString& why) {
+    if (!update_overlay_) return;
+    update_overlay_->Fail(why.isEmpty() ? QStringLiteral("远端更新后仍未上线，请确认它已重新启动 OpenRemote") : why);
+}
+
 void VideoWindow::ApplyHostStatus(const HostStatusPayload& status) {
     if (!canvas_) return;
     if (status.capture_state == HOST_CAPTURE_READY) {
@@ -2243,6 +2405,10 @@ void VideoWindow::onStatsTick() {
     if (host_status_clock_.isValid() && host_status_clock_.elapsed() > 8000) {
         // Reports stopped without a final "ready" packet (it can be lost)
         host_status_clock_.invalidate();
+        if (canvas_) canvas_->SetNotice(QString());
+    }
+    if (update_notice_clock_.isValid() && update_notice_clock_.elapsed() > 5000) {
+        update_notice_clock_.invalidate(); // the end of the download was not reported (packet lost)
         if (canvas_) canvas_->SetNotice(QString());
     }
     if (canvas_ && secs >= 10 && !host_status_clock_.isValid() && st.width == 0 && st.transport.rtt_ms <= 0.01) {
