@@ -1,4 +1,5 @@
 #include "udp_transport.h"
+#include "clock.h"
 #include "logger.h"
 
 #ifdef _WIN32
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -20,16 +22,6 @@
 namespace openremote {
 
 namespace {
-
-int64_t NowMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-uint64_t NowUs() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-}
 
 void EnsureNetInit() {
 #ifdef _WIN32
@@ -147,7 +139,7 @@ std::vector<std::string> UdpP2PTransport::EnumerateLanIPv4s() {
             inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip));
             std::string s(ip);
             if (s.rfind("169.254.", 0) == 0 || s == "127.0.0.1") continue;
-            if (std::find(result.begin(), result.end(), s) == result.end()) {
+            if (!std::ranges::contains(result, s)) {
                 result.push_back(s);
             }
         }
@@ -163,7 +155,7 @@ std::vector<std::string> UdpP2PTransport::EnumerateLanIPv4s() {
             inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip));
             std::string s(ip);
             if (s.rfind("169.254.", 0) == 0 || s == "127.0.0.1") continue;
-            if (std::find(result.begin(), result.end(), s) == result.end()) {
+            if (!std::ranges::contains(result, s)) {
                 result.push_back(s);
             }
         }
@@ -174,23 +166,22 @@ std::vector<std::string> UdpP2PTransport::EnumerateLanIPv4s() {
 }
 
 bool UdpP2PTransport::SendRawTo(const sockaddr_in& dst, uint8_t type, uint8_t flags,
-                                uint32_t token, uint32_t seq, const void* payload, uint16_t len) {
-    if (sock_ == kInvalidUdpSock) return false;
+                                uint32_t token, uint32_t seq, Bytes payload) {
     uint8_t pkt[sizeof(UdpHeader) + 2048];
-    if (len > 2048) return false;
+    if (sock_ == kInvalidUdpSock || payload.size() > sizeof(pkt) - sizeof(UdpHeader)) return false;
 
-    auto* hdr = reinterpret_cast<UdpHeader*>(pkt);
-    hdr->magic = kProtoMagic;
-    hdr->type = type;
-    hdr->flags = flags;
-    hdr->payload_len = len;
-    hdr->relay_token = token;
-    hdr->seq = seq;
-    if (len > 0 && payload) {
-        std::memcpy(pkt + sizeof(UdpHeader), payload, len);
-    }
+    const UdpHeader hdr{
+        .magic = kProtoMagic,
+        .type = type,
+        .flags = flags,
+        .payload_len = static_cast<uint16_t>(payload.size()),
+        .relay_token = token,
+        .seq = seq,
+    };
+    std::memcpy(pkt, &hdr, sizeof(hdr));
+    std::ranges::copy(payload, pkt + sizeof(hdr));
     int sent = static_cast<int>(sendto(sock_, reinterpret_cast<const char*>(pkt),
-                      static_cast<size_t>(sizeof(UdpHeader) + len), 0,
+                      static_cast<int>(sizeof(hdr) + payload.size()), 0,
                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)));
     if (sent > 0) {
         std::lock_guard<std::mutex> lk(state_mtx_);
@@ -217,8 +208,8 @@ NatProbeResult UdpP2PTransport::ProbeNat(const std::string& server_host, uint16_
     StunReqPayload req2{nonce2};
 
     for (int attempt = 0; attempt < 3; ++attempt) {
-        SendRawTo(s1, PKT_STUN_REQ, FLAG_NONE, 0, 1, &req1, sizeof(req1));
-        if (ok2) SendRawTo(s2, PKT_STUN_REQ, FLAG_NONE, 0, 2, &req2, sizeof(req2));
+        SendRawTo(s1, PKT_STUN_REQ, FLAG_NONE, 0, 1, BytesOf(req1));
+        if (ok2) SendRawTo(s2, PKT_STUN_REQ, FLAG_NONE, 0, 2, BytesOf(req2));
 
         int64_t deadline = NowMs() + timeout_ms / 3;
         while (NowMs() < deadline) {
@@ -241,10 +232,11 @@ NatProbeResult UdpP2PTransport::ProbeNat(const std::string& server_host, uint16_
             socklen_t fromlen = sizeof(from);
             int n = static_cast<int>(recvfrom(sock_, reinterpret_cast<char*>(buf), sizeof(buf), 0,
                              reinterpret_cast<sockaddr*>(&from), &fromlen));
-            if (n < static_cast<int>(sizeof(UdpHeader) + sizeof(StunRespPayload))) continue;
-            const auto* hdr = reinterpret_cast<const UdpHeader*>(buf);
-            if (hdr->magic != kProtoMagic || hdr->type != PKT_STUN_RESP) continue;
-            const auto* pay = reinterpret_cast<const StunRespPayload*>(buf + sizeof(UdpHeader));
+            if (n <= 0) continue;
+            const Bytes packet(buf, static_cast<size_t>(n));
+            const auto hdr = ReadAs<UdpHeader>(packet);
+            const auto pay = ReadAs<StunRespPayload>(packet, sizeof(UdpHeader));
+            if (!hdr || !pay || hdr->magic != kProtoMagic || hdr->type != PKT_STUN_RESP) continue;
 
             char ip_str[INET_ADDRSTRLEN] = {};
             in_addr ina{};
@@ -334,12 +326,13 @@ bool UdpP2PTransport::StartSession(PeerRole role, const PeerCandidates& peer, Pa
 
     running_.store(true);
     recv_thread_ = std::thread(&UdpP2PTransport::RecvLoop, this);
-    maint_thread_ = std::thread(&UdpP2PTransport::MaintenanceLoop, this);
+    maint_thread_ = std::jthread([this](std::stop_token stop) { MaintenanceLoop(std::move(stop)); });
     return true;
 }
 
 void UdpP2PTransport::StopSession() {
     running_.store(false);
+    maint_thread_.request_stop();
     if (recv_thread_.joinable()) recv_thread_.join();
     if (maint_thread_.joinable()) maint_thread_.join();
     std::lock_guard<std::mutex> lk(state_mtx_);
@@ -350,10 +343,8 @@ void UdpP2PTransport::StopSession() {
 
 void UdpP2PTransport::SendRelayBind() {
     if (!has_relay_addr_ || peer_.relay_token == 0) return;
-    RelayBindPayload p{};
-    p.role = static_cast<uint8_t>(role_);
-    p.magic_check = kProtoMagic;
-    SendRawTo(relay_addr_, PKT_RELAY_BIND, FLAG_VIA_RELAY, peer_.relay_token, 0, &p, sizeof(p));
+    const RelayBindPayload p{.role = std::to_underlying(role_), .magic_check = kProtoMagic};
+    SendRawTo(relay_addr_, PKT_RELAY_BIND, FLAG_VIA_RELAY, peer_.relay_token, 0, BytesOf(p));
 }
 
 void UdpP2PTransport::SendPunchBurst() {
@@ -364,12 +355,13 @@ void UdpP2PTransport::SendPunchBurst() {
         epoch = punch_epoch_;
     }
     for (const auto& t : punch_targets_) {
-        PunchPayload p{};
-        p.role = static_cast<uint8_t>(role_);
-        p.candidate_kind = t.kind;
-        p.punch_epoch = epoch;
-        p.timestamp_us = NowUs();
-        if (SendRawTo(t.addr, PKT_PUNCH_SYN, FLAG_NONE, peer_.relay_token, epoch, &p, sizeof(p))) {
+        const PunchPayload p{
+            .role = std::to_underlying(role_),
+            .candidate_kind = t.kind,
+            .punch_epoch = epoch,
+            .timestamp_us = NowUs(),
+        };
+        if (SendRawTo(t.addr, PKT_PUNCH_SYN, FLAG_NONE, peer_.relay_token, epoch, BytesOf(p))) {
             std::lock_guard<std::mutex> lk(state_mtx_);
             punch_sent_++;
         }
@@ -394,13 +386,11 @@ void UdpP2PTransport::SendPing() {
             return;
         }
     }
-    PingPayload p{};
-    p.send_time_us = NowUs();
-    p.path_kind = path_kind;
-    SendRawTo(dst, PKT_PING, flags, peer_.relay_token, 0, &p, sizeof(p));
+    const PingPayload p{.send_time_us = NowUs(), .path_kind = path_kind};
+    SendRawTo(dst, PKT_PING, flags, peer_.relay_token, 0, BytesOf(p));
 }
 
-bool UdpP2PTransport::SendAppPacket(uint8_t pkt_type, uint8_t flags, const void* payload, uint16_t payload_len, uint32_t seq) {
+bool UdpP2PTransport::SendAppPacket(uint8_t pkt_type, uint8_t flags, Bytes payload, uint32_t seq) {
     sockaddr_in dst{};
     uint8_t final_flags = flags;
     {
@@ -415,17 +405,15 @@ bool UdpP2PTransport::SendAppPacket(uint8_t pkt_type, uint8_t flags, const void*
             return false;
         }
     }
-    return SendRawTo(dst, pkt_type, final_flags, peer_.relay_token, seq, payload, payload_len);
+    return SendRawTo(dst, pkt_type, final_flags, peer_.relay_token, seq, payload);
 }
 
-void UdpP2PTransport::MaintenanceLoop() {
+void UdpP2PTransport::MaintenanceLoop(std::stop_token stop) {
     SendRelayBind();
     SendPunchBurst();
 
     int tick = 0;
-    while (running_.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        if (!running_.load()) break;
+    while (SleepUnlessStopped(stop, std::chrono::milliseconds(200))) {
         ++tick;
 
         int64_t now = NowMs();
@@ -459,6 +447,16 @@ void UdpP2PTransport::MaintenanceLoop() {
     }
 }
 
+bool UdpP2PTransport::UseDirectPath(const sockaddr_in& from, bool is_lan, int64_t now_ms) {
+    last_p2p_rx_ms_ = now_ms;
+    if (p2p_established_ && (!is_lan || p2p_is_lan_)) return false; // the local network is better than any other way
+    p2p_established_ = true;
+    p2p_is_lan_ = is_lan;
+    p2p_addr_ = from;
+    mode_ = is_lan ? LinkMode::P2P_LAN : LinkMode::P2P_WAN;
+    return true;
+}
+
 void UdpP2PTransport::RecvLoop() {
     std::vector<uint8_t> buf(65536);
     while (running_.load()) {
@@ -480,32 +478,29 @@ void UdpP2PTransport::RecvLoop() {
         socklen_t fromlen = sizeof(from);
         int n = static_cast<int>(recvfrom(sock_, reinterpret_cast<char*>(buf.data()), buf.size(), 0,
                          reinterpret_cast<sockaddr*>(&from), &fromlen));
-        if (n < static_cast<int>(sizeof(UdpHeader))) continue;
-
-        const auto* hdr = reinterpret_cast<const UdpHeader*>(buf.data());
-        if (hdr->magic != kProtoMagic) continue;
-        if (hdr->payload_len + sizeof(UdpHeader) > static_cast<size_t>(n)) continue;
+        if (n <= 0) continue;
+        const Bytes packet(buf.data(), static_cast<size_t>(n));
+        const auto hdr = ReadAs<UdpHeader>(packet);
+        if (!hdr || hdr->magic != kProtoMagic || hdr->payload_len > packet.size() - sizeof(UdpHeader)) continue;
         if (hdr->relay_token != peer_.relay_token && hdr->type != PKT_STUN_RESP) continue;
 
-        const uint8_t* pay = buf.data() + sizeof(UdpHeader);
-        int64_t now = NowMs();
+        const Bytes payload = packet.subspan(sizeof(UdpHeader), hdr->payload_len);
+        const int64_t now = NowMs();
 
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
-            rx_bytes_ += static_cast<uint64_t>(n);
+            rx_bytes_ += packet.size();
             if (hdr->type != PKT_RELAY_BIND_ACK) last_peer_rx_ms_ = now;
         }
 
-        if (hdr->type == PKT_RELAY_BIND_ACK) {
+        switch (hdr->type) {
+        case PKT_RELAY_BIND_ACK: {
             bool first_bind = false;
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
-                first_bind = !relay_bound_;
-                relay_bound_ = true;
+                first_bind = !std::exchange(relay_bound_, true);
                 last_relay_rx_ms_ = now;
-                if (!p2p_established_) {
-                    mode_ = LinkMode::RELAY;
-                }
+                if (!p2p_established_) mode_ = LinkMode::RELAY;
             }
             if (first_bind) {
                 Logf("P2P", "Relay bound via %s (role=%d token=%u)",
@@ -514,31 +509,23 @@ void UdpP2PTransport::RecvLoop() {
             continue;
         }
 
-        if (hdr->type == PKT_PUNCH_SYN && hdr->payload_len >= sizeof(PunchPayload)) {
-            const auto* pp = reinterpret_cast<const PunchPayload*>(pay);
-            if (pp->role == static_cast<uint8_t>(role_)) continue;
-            PunchPayload ack = *pp;
-            ack.role = static_cast<uint8_t>(role_);
+        case PKT_PUNCH_SYN: {
+            const auto punch = ReadAs<PunchPayload>(payload);
+            if (!punch) break;
+            if (punch->role == std::to_underlying(role_)) continue;
+            PunchPayload ack = *punch;
+            ack.role = std::to_underlying(role_);
             // Send 2 ACKs + immediate PING so peer locks direct P2P in 1 RTT!
-            SendRawTo(from, PKT_PUNCH_ACK, FLAG_NONE, peer_.relay_token, hdr->seq, &ack, sizeof(ack));
-            SendRawTo(from, PKT_PUNCH_ACK, FLAG_NONE, peer_.relay_token, hdr->seq, &ack, sizeof(ack));
-            PingPayload ping{};
-            ping.send_time_us = NowUs();
-            ping.path_kind = 0;
-            SendRawTo(from, PKT_PING, FLAG_NONE, peer_.relay_token, 0, &ping, sizeof(ping));
+            SendRawTo(from, PKT_PUNCH_ACK, FLAG_NONE, peer_.relay_token, hdr->seq, BytesOf(ack));
+            SendRawTo(from, PKT_PUNCH_ACK, FLAG_NONE, peer_.relay_token, hdr->seq, BytesOf(ack));
+            const PingPayload ping{.send_time_us = NowUs()};
+            SendRawTo(from, PKT_PING, FLAG_NONE, peer_.relay_token, 0, BytesOf(ping));
 
+            const bool is_lan = punch->candidate_kind == 0;
             bool newly_locked = false;
-            bool is_lan = (pp->candidate_kind == 0);
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
-                if (!p2p_established_ || (is_lan && !p2p_is_lan_)) {
-                    p2p_established_ = true;
-                    p2p_is_lan_ = is_lan;
-                    p2p_addr_ = from;
-                    mode_ = is_lan ? LinkMode::P2P_LAN : LinkMode::P2P_WAN;
-                    newly_locked = true;
-                }
-                last_p2p_rx_ms_ = now;
+                newly_locked = UseDirectPath(from, is_lan, now);
             }
             if (newly_locked) {
                 Logf("P2P", "LOCKED %s (via SYN) peer=%s",
@@ -547,27 +534,20 @@ void UdpP2PTransport::RecvLoop() {
             continue;
         }
 
-        if (hdr->type == PKT_PUNCH_ACK && hdr->payload_len >= sizeof(PunchPayload)) {
-            const auto* pp = reinterpret_cast<const PunchPayload*>(pay);
-            if (pp->role == static_cast<uint8_t>(role_)) continue;
-            uint64_t rtt_us = (NowUs() > pp->timestamp_us) ? (NowUs() - pp->timestamp_us) : 0;
+        case PKT_PUNCH_ACK: {
+            const auto punch = ReadAs<PunchPayload>(payload);
+            if (!punch) break;
+            if (punch->role == std::to_underlying(role_)) continue;
+            const uint64_t now_us = NowUs();
+            const uint64_t rtt_us = now_us > punch->timestamp_us ? now_us - punch->timestamp_us : 0;
 
+            const bool is_lan = punch->candidate_kind == 0;
             bool newly_locked = false;
-            bool is_lan = (pp->candidate_kind == 0);
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 punch_ack_++;
-                if (!p2p_established_ || (is_lan && !p2p_is_lan_)) {
-                    p2p_established_ = true;
-                    p2p_is_lan_ = is_lan;
-                    p2p_addr_ = from;
-                    mode_ = is_lan ? LinkMode::P2P_LAN : LinkMode::P2P_WAN;
-                    newly_locked = true;
-                }
-                last_p2p_rx_ms_ = now;
-                if (rtt_us > 0 && rtt_us < 2000000) {
-                    rtt_ms_ = static_cast<double>(rtt_us) / 1000.0;
-                }
+                newly_locked = UseDirectPath(from, is_lan, now);
+                if (rtt_us > 0 && rtt_us < 2000000) rtt_ms_ = static_cast<double>(rtt_us) / 1000.0;
             }
             if (newly_locked) {
                 Logf("P2P", "LOCKED %s (via ACK) peer=%s rtt=%.2fms",
@@ -577,40 +557,39 @@ void UdpP2PTransport::RecvLoop() {
             continue;
         }
 
-        if (hdr->type == PKT_PING && hdr->payload_len >= sizeof(PingPayload)) {
-            uint8_t rflags = (hdr->flags & FLAG_VIA_RELAY) ? FLAG_VIA_RELAY : FLAG_NONE;
-            SendRawTo(from, PKT_PONG, rflags, peer_.relay_token, hdr->seq, pay, hdr->payload_len);
+        case PKT_PING: {
+            if (payload.size() < sizeof(PingPayload)) break;
+            const uint8_t reply_flags = hdr->flags & FLAG_VIA_RELAY;
+            SendRawTo(from, PKT_PONG, reply_flags, peer_.relay_token, hdr->seq, payload);
             std::lock_guard<std::mutex> lk(state_mtx_);
-            if (rflags == FLAG_NONE) last_p2p_rx_ms_ = now;
-            else last_relay_rx_ms_ = now;
+            (reply_flags == FLAG_NONE ? last_p2p_rx_ms_ : last_relay_rx_ms_) = now;
             continue;
         }
 
-        if (hdr->type == PKT_PONG && hdr->payload_len >= sizeof(PingPayload)) {
-            const auto* pp = reinterpret_cast<const PingPayload*>(pay);
-            uint64_t now_u = NowUs();
-            if (now_u > pp->send_time_us) {
-                double sample = static_cast<double>(now_u - pp->send_time_us) / 1000.0;
+        case PKT_PONG: {
+            const auto ping = ReadAs<PingPayload>(payload);
+            if (!ping) break;
+            const uint64_t now_us = NowUs();
+            if (now_us > ping->send_time_us) {
+                const double sample = static_cast<double>(now_us - ping->send_time_us) / 1000.0;
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 rtt_ms_ = (rtt_ms_ <= 0.01) ? sample : (rtt_ms_ * 0.7 + sample * 0.3);
-                if (pp->path_kind == 0) last_p2p_rx_ms_ = now;
-                else last_relay_rx_ms_ = now;
+                (ping->path_kind == 0 ? last_p2p_rx_ms_ : last_relay_rx_ms_) = now;
             }
             continue;
+        }
+
+        default:
+            break;
         }
 
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
-            if ((hdr->flags & FLAG_VIA_RELAY) == 0 && p2p_established_) {
-                last_p2p_rx_ms_ = now;
-            } else if (hdr->flags & FLAG_VIA_RELAY) {
-                last_relay_rx_ms_ = now;
-            }
+            if (hdr->flags & FLAG_VIA_RELAY) last_relay_rx_ms_ = now;
+            else if (p2p_established_) last_p2p_rx_ms_ = now;
         }
 
-        if (on_packet_) {
-            on_packet_(*hdr, pay, hdr->payload_len);
-        }
+        if (on_packet_) on_packet_(*hdr, payload);
     }
 }
 

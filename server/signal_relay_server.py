@@ -9,7 +9,7 @@ Deploy on Beijing Alibaba Cloud 200Mbps Linux with:
 import argparse
 import asyncio
 import json
-import random
+import secrets
 import socket
 import struct
 import time
@@ -128,13 +128,9 @@ class SignalServer:
         self.relay_port = relay_port
         self.devices: dict[str, DeviceRecord] = {}
         self.updating: dict[str, float] = {}  # gone for an update since
-        self.next_token = random.randint(100000, 900000)
 
     def _alloc_token(self) -> int:
-        self.next_token += 1
-        if self.next_token > 0x7FFFFFFF:
-            self.next_token = 100000
-        return self.next_token
+        return 1 + secrets.randbelow(0x7FFFFFFF)  # the two computers know each other by it: nobody may guess it
 
     def _is_updating(self, dev_id: str) -> bool:
         return time.time() - self.updating.get(dev_id, 0) < 300

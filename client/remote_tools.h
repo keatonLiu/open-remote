@@ -54,6 +54,7 @@ private:
     void PopulateLocalTable();
     void PopulateRemoteTable();
     void StartUpload();
+    void FailTransfer(uint32_t stream_id, const QString& why);
     void StartDownload();
     void CreateLocalFolder();
     void CreateRemoteFolder();

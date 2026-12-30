@@ -6,6 +6,8 @@
 #include <QLocalSocket>
 #include <QTimer>
 
+#include <csignal>
+
 #include "logger.h"
 #include "main_window.h"
 #include "self_heal.h"
@@ -40,6 +42,9 @@ private:
 } // namespace
 
 int main(int argc, char* argv[]) {
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN); // or a mapped port's program that closes its connection ends this one
+#endif
     QApplication app(argc, argv);
     app.setApplicationName("OpenRemote");
     app.setOrganizationName("OpenRemote");

@@ -1,4 +1,5 @@
 #include "mac_capturer.h"
+#include "clock.h"
 #include "logger.h"
 
 #import <AppKit/AppKit.h>
@@ -19,10 +20,7 @@
 
 namespace {
 
-uint64_t NowUs() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-}
+using openremote::NowUs;
 
 struct StreamFrameBox {
     std::mutex mtx;

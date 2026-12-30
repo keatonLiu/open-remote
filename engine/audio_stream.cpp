@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "clock.h"
 #include "logger.h"
 
 namespace openremote {
@@ -21,11 +22,6 @@ constexpr size_t kMaxTarget = 200 * kMs;
 constexpr size_t kFade = 5 * kMs;
 constexpr int kMaxOpusBytes = 560;
 constexpr int kSilentFramesBeforePause = 15; // 300 ms
-
-int64_t NowMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 
 // When this process last played received sound. Two computers controlling each other would otherwise send the
 // same sound around in circles (Windows captures our own output too; macOS leaves it out by itself).
@@ -85,7 +81,7 @@ void AudioEncoderStream::EncodeFrame() {
     h.prev_len = static_cast<uint16_t>(prev_.size());
     std::memcpy(pkt, &h, sizeof(h));
     if (!prev_.empty()) std::memcpy(cur + len, prev_.data(), prev_.size());
-    send_(PKT_AUDIO_FRAME, pkt, sizeof(h) + len + prev_.size());
+    send_(PKT_AUDIO_FRAME, Bytes(pkt).first(sizeof(h) + len + prev_.size()));
     prev_.assign(cur, cur + len);
 }
 
@@ -120,13 +116,14 @@ size_t AudioDecoderStream::BufferedMs() const {
     return count_ / kMs;
 }
 
-void AudioDecoderStream::OnPacket(const uint8_t* data, size_t len) {
-    AudioFrameHeader h{};
-    if (!dec_ || len < sizeof(h)) return;
-    std::memcpy(&h, data, sizeof(h));
-    if (h.cur_len == 0 || sizeof(h) + size_t(h.cur_len) + h.prev_len > len) return;
-    const uint8_t* cur = data + sizeof(h);
-    const uint8_t* prev = cur + h.cur_len;
+void AudioDecoderStream::OnPacket(Bytes data) {
+    const auto header = ReadAs<AudioFrameHeader>(data);
+    if (!dec_ || !header) return;
+    const AudioFrameHeader& h = *header;
+    const Bytes sound = data.subspan(sizeof(h));
+    if (h.cur_len == 0 || size_t{h.cur_len} + h.prev_len > sound.size()) return;
+    const Bytes cur = sound.first(h.cur_len);
+    const Bytes prev = sound.subspan(h.cur_len, h.prev_len);
 
     if (have_seq_) {
         const int32_t ahead = static_cast<int32_t>(h.seq - last_seq_);
@@ -135,21 +132,21 @@ void AudioDecoderStream::OnPacket(const uint8_t* data, size_t len) {
             Reset(); // the host started over, or a long outage
         } else {
             for (int32_t missing = ahead - 1; missing > 0; --missing) {
-                if (missing == 1 && h.prev_len > 0) Decode(prev, h.prev_len);
-                else if (missing <= 5) Decode(nullptr, 0);
+                if (missing == 1 && !prev.empty()) Decode(prev);
+                else if (missing <= 5) Decode({});
             }
         }
     }
     have_seq_ = true;
     last_seq_ = h.seq;
-    Decode(cur, h.cur_len);
+    Decode(cur);
     std::lock_guard<std::mutex> lk(mtx_);
     ended_ = (h.flags & AUDIO_FLAG_PAUSE) != 0;
 }
 
-void AudioDecoderStream::Decode(const uint8_t* data, int len) {
+void AudioDecoderStream::Decode(Bytes data) {
     float pcm[kFrame * 2];
-    const int n = opus_decode_float(dec_, data, len, pcm, static_cast<int>(kFrame), 0);
+    const int n = opus_decode_float(dec_, data.empty() ? nullptr : data.data(), static_cast<int>(data.size()), pcm, static_cast<int>(kFrame), 0);
     if (n <= 0) return;
     std::lock_guard<std::mutex> lk(mtx_);
     for (int i = 0; i < n; ++i) {
@@ -345,7 +342,7 @@ void AudioSender::Loop() {
             AudioStatePayload st{};
             st.state = static_cast<uint8_t>(state);
             st.host_muted = muted ? 1 : 0;
-            send_(PKT_AUDIO_STATE, &st, sizeof(st));
+            send_(PKT_AUDIO_STATE, BytesOf(st));
         }
         lk.lock();
     }
@@ -389,9 +386,9 @@ void AudioReceiver::Configure(bool enable, int volume_percent, bool mute_host) {
     cv_.notify_all();
 }
 
-void AudioReceiver::OnFrame(const uint8_t* data, size_t len) {
+void AudioReceiver::OnFrame(Bytes data) {
     if (!enable_.load()) return;
-    stream_.OnPacket(data, len);
+    stream_.OnPacket(data);
     if (!got_audio_.exchange(true)) cv_.notify_all();
 }
 
@@ -413,7 +410,7 @@ void AudioReceiver::Loop() {
         const int64_t now = NowMs();
         if (changed || now - sent_ms >= 2000) {
             sent_ms = now;
-            send_(PKT_AUDIO_CONFIG, &cfg, sizeof(cfg));
+            send_(PKT_AUDIO_CONFIG, BytesOf(cfg));
         }
         if (player && (!cfg.enable || player->State() == AudioDeviceState::Failed)) {
             player->Stop();

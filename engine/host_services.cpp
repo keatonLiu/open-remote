@@ -9,6 +9,9 @@
 #include <filesystem>
 #include <future>
 #include <sstream>
+#include <string_view>
+#include <tuple>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -109,7 +112,8 @@ bool ConnectInterruptible(SockFd s, const sockaddr* addr, socklen_t addr_len, in
 
 #ifndef _WIN32
 // A forked child must not keep our sockets, log file or other terminals open
-void CloseInheritedFds() {
+void PrepareChild() {
+    signal(SIGPIPE, SIG_DFL); // we ignore it, but "yes | head" would never end that way
     int max_fd = getdtablesize();
     if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
     for (int fd = 3; fd < max_fd; ++fd) ::close(fd);
@@ -129,7 +133,7 @@ void ReapChildAsync(pid_t pid) {
 }
 #endif
 
-std::string JsonEscape(const std::string& s) {
+std::string JsonEscape(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 8);
     for (unsigned char c : s) {
@@ -316,18 +320,18 @@ struct HostServices::TermSession {
     }
 #endif
 
-    void Write(const uint8_t* data, size_t len) {
-        if (!running.load() || !data || len == 0) return;
+    void Write(Bytes data) {
+        if (!running.load() || data.empty()) return;
 #ifdef _WIN32
         if (in_write) {
             DWORD written = 0;
-            WriteFile(in_write, data, static_cast<DWORD>(len), &written, nullptr);
+            WriteFile(in_write, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
         }
 #else
         // Queued, so a program that ignores its input cannot block the network thread that calls this
         std::lock_guard<std::mutex> lk(mtx);
-        if (pending_in.size() + len > 4 * 1024 * 1024) return;
-        pending_in.append(reinterpret_cast<const char*>(data), len);
+        if (pending_in.size() + data.size() > 4 * 1024 * 1024) return;
+        pending_in += TextOf(data);
         WakeLocked();
 #endif
     }
@@ -393,14 +397,13 @@ struct HostServices::TunnelSession {
     std::atomic<SockFd> sock{kInvalidSock}; // closed only after the reader thread has ended
     std::thread reader;
 
-    void SendBytes(const uint8_t* data, size_t len) {
-        SockFd s = sock.load();
-        if (s == kInvalidSock || !data || len == 0) return;
-        size_t off = 0;
-        while (off < len && running.load()) {
-            int n = ::send(s, reinterpret_cast<const char*>(data + off), static_cast<int>(len - off), 0);
+    void SendBytes(Bytes data) {
+        const SockFd s = sock.load();
+        if (s == kInvalidSock) return;
+        while (!data.empty() && running.load()) {
+            const auto n = ::send(s, reinterpret_cast<const char*>(data.data()), static_cast<int>(data.size()), 0);
             if (n <= 0) break;
-            off += static_cast<size_t>(n);
+            data = data.subspan(static_cast<size_t>(n));
         }
     }
 
@@ -417,6 +420,33 @@ struct HostServices::TunnelSession {
 
 // ======================= HostServices =======================
 
+namespace {
+
+// The session with this number, or null
+template <class Sessions>
+typename Sessions::mapped_type Find(std::mutex& mtx, const Sessions& sessions, uint32_t id) {
+    std::lock_guard<std::mutex> lk(mtx);
+    const auto it = sessions.find(id);
+    return it != sessions.end() ? it->second : nullptr;
+}
+
+// The same, and it is not in the list any more
+template <class Sessions>
+typename Sessions::mapped_type Take(std::mutex& mtx, Sessions& sessions, uint32_t id) {
+    std::lock_guard<std::mutex> lk(mtx);
+    auto node = sessions.extract(id);
+    return node ? std::move(node.mapped()) : nullptr;
+}
+
+// All of them. They are stopped after the lock is released: that can take a moment.
+template <class Sessions>
+Sessions TakeAll(std::mutex& mtx, Sessions& sessions) {
+    std::lock_guard<std::mutex> lk(mtx);
+    return std::exchange(sessions, {});
+}
+
+} // namespace
+
 HostServices::HostServices() = default;
 
 HostServices::~HostServices() {
@@ -431,22 +461,8 @@ void HostServices::AttachChannel(ReliableChannel* channel) {
 void HostServices::StopAll() {
     alive_.store(false); // channel_ stays set: worker threads may still be using it
 
-    {
-        std::map<uint32_t, std::shared_ptr<TermSession>> tmp;
-        {
-            std::lock_guard<std::mutex> lk(term_mtx_);
-            tmp.swap(terms_);
-        }
-        for (auto& kv : tmp) kv.second->Stop();
-    }
-    {
-        std::map<uint32_t, std::shared_ptr<TunnelSession>> tmp;
-        {
-            std::lock_guard<std::mutex> lk(tun_mtx_);
-            tmp.swap(tunnels_);
-        }
-        for (auto& kv : tmp) kv.second->Stop();
-    }
+    for (const auto& [id, sess] : TakeAll(term_mtx_, terms_)) sess->Stop();
+    for (const auto& [id, sess] : TakeAll(tun_mtx_, tunnels_)) sess->Stop();
     {
         std::lock_guard<std::mutex> lk(fs_mtx_);
         uploads_.clear();
@@ -457,21 +473,21 @@ void HostServices::StopAll() {
     }
 }
 
-void HostServices::OnMessage(uint8_t svc_id, uint8_t op, uint32_t stream_id, const uint8_t* data, size_t len) {
+void HostServices::OnMessage(uint8_t svc_id, uint8_t op, uint32_t stream_id, Bytes data) {
     if (!alive_.load() || !channel_) return;
     switch (svc_id) {
-    case SVC_FS:     HandleFs(op, stream_id, data, len); break;
-    case SVC_TERM:   HandleTerm(op, stream_id, data, len); break;
-    case SVC_TUNNEL: HandleTunnel(op, stream_id, data, len); break;
-    case SVC_LAUNCH: HandleLaunch(op, stream_id, data, len); break;
+    case SVC_FS:     HandleFs(op, stream_id, data); break;
+    case SVC_TERM:   HandleTerm(op, stream_id, data); break;
+    case SVC_TUNNEL: HandleTunnel(op, stream_id, data); break;
+    case SVC_LAUNCH: HandleLaunch(op, stream_id, data); break;
     default: break;
     }
 }
 
 // ======================= 1. File Transfer Service =======================
 
-void HostServices::HandleFs(uint8_t op, uint32_t stream_id, const uint8_t* data, size_t len) {
-    std::string str(reinterpret_cast<const char*>(data), len);
+void HostServices::HandleFs(uint8_t op, uint32_t stream_id, Bytes data) {
+    const std::string str(TextOf(data));
 
     if (op == FS_LIST_REQ) {
         std::string req_path = str.empty() ? DefaultHomeDir() : str;
@@ -485,7 +501,7 @@ void HostServices::HandleFs(uint8_t op, uint32_t stream_id, const uint8_t* data,
 
         struct Entry {
             std::string name;
-            bool is_dir = false;
+            bool is_file = false;
             uint64_t size = 0;
             int64_t mtime = 0;
         };
@@ -496,8 +512,8 @@ void HostServices::HandleFs(uint8_t op, uint32_t stream_id, const uint8_t* data,
             e.name = PathToUtf8(it->path().filename());
             if (e.name.empty()) continue;
             std::error_code st_ec;
-            e.is_dir = it->is_directory(st_ec);
-            if (!e.is_dir) {
+            e.is_file = !it->is_directory(st_ec);
+            if (e.is_file) {
                 e.size = static_cast<uint64_t>(it->file_size(st_ec));
                 if (st_ec) e.size = 0;
             }
@@ -509,10 +525,7 @@ void HostServices::HandleFs(uint8_t op, uint32_t stream_id, const uint8_t* data,
             }
             entries.push_back(std::move(e));
         }
-        std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
-            if (a.is_dir != b.is_dir) return a.is_dir > b.is_dir;
-            return a.name < b.name;
-        });
+        std::ranges::sort(entries, {}, [](const Entry& e) { return std::tie(e.is_file, e.name); }); // folders first
 
         std::ostringstream oss;
         oss << "{\"path\":\"" << JsonEscape(cur_str) << "\",\"roots\":[";
@@ -525,7 +538,7 @@ void HostServices::HandleFs(uint8_t op, uint32_t stream_id, const uint8_t* data,
         for (size_t i = 0; i < entries.size(); ++i) {
             if (i) oss << ",";
             oss << "{\"n\":\"" << JsonEscape(entries[i].name)
-                << "\",\"d\":" << (entries[i].is_dir ? "true" : "false")
+                << "\",\"d\":" << (entries[i].is_file ? "false" : "true")
                 << ",\"s\":" << entries[i].size
                 << ",\"t\":" << entries[i].mtime << "}";
         }
@@ -591,11 +604,12 @@ void HostServices::HandleFs(uint8_t op, uint32_t stream_id, const uint8_t* data,
                 ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
                 std::streamsize got = ifs.gcount();
                 if (got > 0 && channel_) {
-                    channel_->Send(SVC_FS, FS_CHUNK, stream_id, buf.data(), static_cast<size_t>(got));
+                    channel_->Send(SVC_FS, FS_CHUNK, stream_id, BytesOf(std::string_view(buf.data(), static_cast<size_t>(got))));
                 }
             }
             if (alive_.load() && channel_) {
-                channel_->SendString(SVC_FS, FS_DONE, stream_id, "ok");
+                if (ifs.bad()) channel_->SendString(SVC_FS, FS_ERROR, stream_id, "读取远端文件时出错，文件不完整");
+                else channel_->SendString(SVC_FS, FS_DONE, stream_id, "ok");
             }
         });
         return;
@@ -605,52 +619,37 @@ void HostServices::HandleFs(uint8_t op, uint32_t stream_id, const uint8_t* data,
         fs::path p = PathFromUtf8(str);
         std::error_code ec;
         if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
-        auto up = std::make_unique<UploadSession>();
-        up->path = str;
-        up->ofs.open(p, std::ios::binary | std::ios::trunc);
-        if (!up->ofs.is_open()) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
             channel_->SendString(SVC_FS, FS_ERROR, stream_id, "无法创建远端文件");
             return;
         }
         std::lock_guard<std::mutex> lk(fs_mtx_);
-        uploads_[stream_id] = std::move(up);
+        uploads_.insert_or_assign(stream_id, std::move(ofs));
         return;
     }
 
-    if (op == FS_CHUNK) {
+    if (op == FS_CHUNK || op == FS_DONE) {
         std::lock_guard<std::mutex> lk(fs_mtx_);
-        auto it = uploads_.find(stream_id);
-        if (it != uploads_.end() && it->second->ofs.is_open()) {
-            it->second->ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
-            it->second->bytes += len;
-        }
-        return;
-    }
-
-    if (op == FS_DONE) {
-        std::lock_guard<std::mutex> lk(fs_mtx_);
-        auto it = uploads_.find(stream_id);
-        if (it != uploads_.end()) {
-            it->second->ofs.flush();
-            it->second->ofs.close();
-            uploads_.erase(it);
-            if (channel_) channel_->SendString(SVC_FS, FS_DONE, stream_id, "ok");
-        }
+        const auto it = uploads_.find(stream_id);
+        if (it == uploads_.end()) return;
+        std::ofstream& ofs = it->second;
+        if (op == FS_CHUNK) ofs.write(str.data(), static_cast<std::streamsize>(str.size()));
+        else ofs.close(); // writes the rest: a full disk may show only now
+        if (!ofs) channel_->SendString(SVC_FS, FS_ERROR, stream_id, "写入远端文件失败，磁盘可能已满");
+        else if (op == FS_DONE) channel_->SendString(SVC_FS, FS_DONE, stream_id, "ok");
+        if (!ofs || op == FS_DONE) uploads_.erase(it);
         return;
     }
 }
 
 // ======================= 2. Interactive PTY Terminal Service =======================
 
-void HostServices::HandleTerm(uint8_t op, uint32_t stream_id, const uint8_t* data, size_t len) {
+void HostServices::HandleTerm(uint8_t op, uint32_t stream_id, Bytes data) {
     if (op == TERM_OPEN) {
-        uint16_t cols = 100, rows = 30;
-        if (len >= 4) {
-            std::memcpy(&cols, data, 2);
-            std::memcpy(&rows, data + 2, 2);
-        }
-        cols = std::clamp<uint16_t>(cols, 20, 300);
-        rows = std::clamp<uint16_t>(rows, 8, 120);
+        const auto size = ReadAs<TermSizePayload>(data).value_or(TermSizePayload{.cols = 100, .rows = 30});
+        const uint16_t cols = std::clamp<uint16_t>(size.cols, 20, 300);
+        const uint16_t rows = std::clamp<uint16_t>(size.rows, 8, 120);
 
         auto sess = std::make_shared<TermSession>();
         sess->id = stream_id;
@@ -701,7 +700,7 @@ void HostServices::HandleTerm(uint8_t op, uint32_t stream_id, const uint8_t* dat
                             DWORD got = 0;
                             while (ReadFile(sess->out_read, buf, sizeof(buf), &got, nullptr) && got > 0) {
                                 if (alive_.load() && sess->running.load()) {
-                                    channel_->Send(SVC_TERM, TERM_DATA, sess->id, buf, got);
+                                    channel_->Send(SVC_TERM, TERM_DATA, sess->id, BytesOf(std::string_view(buf, got)));
                                 }
                             }
                             if (alive_.load() && channel_) {
@@ -730,7 +729,7 @@ void HostServices::HandleTerm(uint8_t op, uint32_t stream_id, const uint8_t* dat
         int mfd = -1;
         pid_t pid = forkpty(&mfd, nullptr, nullptr, &ws);
         if (pid == 0) {
-            CloseInheritedFds();
+            PrepareChild();
             setenv("TERM", "xterm-256color", 1);
             setenv("LANG", "en_US.UTF-8", 1);
             const char* home = getenv("HOME");
@@ -747,7 +746,7 @@ void HostServices::HandleTerm(uint8_t op, uint32_t stream_id, const uint8_t* dat
             ok = true;
             sess->reader = std::thread([this, sess]() {
                 sess->Pump([&](const char* buf, size_t n) {
-                    if (alive_.load()) channel_->Send(SVC_TERM, TERM_DATA, sess->id, buf, n);
+                    if (alive_.load()) channel_->Send(SVC_TERM, TERM_DATA, sess->id, BytesOf(std::string_view(buf, n)));
                 });
                 if (alive_.load() && channel_) {
                     channel_->SendString(SVC_TERM, TERM_CLOSE, sess->id, "");
@@ -758,10 +757,8 @@ void HostServices::HandleTerm(uint8_t op, uint32_t stream_id, const uint8_t* dat
 
         if (ok) {
             Logf("HostSvc", "Opened remote PTY terminal id=%u (%ux%u)", stream_id, cols, rows);
+            if (const auto old = Take(term_mtx_, terms_, stream_id)) old->Stop();
             std::lock_guard<std::mutex> lk(term_mtx_);
-            if (auto it = terms_.find(stream_id); it != terms_.end()) {
-                it->second->Stop();
-            }
             terms_[stream_id] = sess;
         } else {
             channel_->SendString(SVC_TERM, TERM_DATA, stream_id, "\r\n[OpenRemote] Failed to launch remote shell.\r\n");
@@ -771,50 +768,28 @@ void HostServices::HandleTerm(uint8_t op, uint32_t stream_id, const uint8_t* dat
     }
 
     if (op == TERM_DATA) {
-        std::shared_ptr<TermSession> sess;
-        {
-            std::lock_guard<std::mutex> lk(term_mtx_);
-            auto it = terms_.find(stream_id);
-            if (it != terms_.end()) sess = it->second;
-        }
-        if (sess) sess->Write(data, len);
+        if (const auto sess = Find(term_mtx_, terms_, stream_id)) sess->Write(data);
         return;
     }
 
-    if (op == TERM_RESIZE && len >= 4) {
-        uint16_t cols = 100, rows = 30;
-        std::memcpy(&cols, data, 2);
-        std::memcpy(&rows, data + 2, 2);
-        std::shared_ptr<TermSession> sess;
-        {
-            std::lock_guard<std::mutex> lk(term_mtx_);
-            auto it = terms_.find(stream_id);
-            if (it != terms_.end()) sess = it->second;
-        }
-        if (sess) sess->Resize(cols, rows);
+    if (op == TERM_RESIZE) {
+        const auto size = ReadAs<TermSizePayload>(data);
+        if (!size) return;
+        if (const auto sess = Find(term_mtx_, terms_, stream_id)) sess->Resize(size->cols, size->rows);
         return;
     }
 
     if (op == TERM_CLOSE) {
-        std::shared_ptr<TermSession> sess;
-        {
-            std::lock_guard<std::mutex> lk(term_mtx_);
-            auto it = terms_.find(stream_id);
-            if (it != terms_.end()) {
-                sess = it->second;
-                terms_.erase(it);
-            }
-        }
-        if (sess) sess->Stop();
+        if (const auto sess = Take(term_mtx_, terms_, stream_id)) sess->Stop();
         return;
     }
 }
 
 // ======================= 3. TCP Port Mapping Service =======================
 
-void HostServices::HandleTunnel(uint8_t op, uint32_t stream_id, const uint8_t* data, size_t len) {
+void HostServices::HandleTunnel(uint8_t op, uint32_t stream_id, Bytes data) {
     if (op == TUN_OPEN) {
-        std::string target(reinterpret_cast<const char*>(data), len);
+        const std::string target(TextOf(data));
         size_t colon = target.rfind(':');
         if (colon == std::string::npos) {
             channel_->SendString(SVC_TUNNEL, TUN_OPEN_ACK, stream_id, "0:invalid target");
@@ -886,7 +861,7 @@ void HostServices::HandleTunnel(uint8_t op, uint32_t stream_id, const uint8_t* d
                 int n = ::recv(s, buf, sizeof(buf), 0);
                 if (n <= 0) break;
                 if (channel_) {
-                    channel_->Send(SVC_TUNNEL, TUN_DATA, sess->id, buf, static_cast<size_t>(n));
+                    channel_->Send(SVC_TUNNEL, TUN_DATA, sess->id, BytesOf(std::string_view(buf, static_cast<size_t>(n))));
                 }
             }
             ShutdownSock(s); // unblocks a send() in progress; Stop() closes the socket
@@ -898,43 +873,24 @@ void HostServices::HandleTunnel(uint8_t op, uint32_t stream_id, const uint8_t* d
     }
 
     if (op == TUN_DATA) {
-        std::shared_ptr<TunnelSession> sess;
-        {
-            std::lock_guard<std::mutex> lk(tun_mtx_);
-            auto it = tunnels_.find(stream_id);
-            if (it != tunnels_.end()) sess = it->second;
-        }
-        if (sess) sess->SendBytes(data, len);
+        if (const auto sess = Find(tun_mtx_, tunnels_, stream_id)) sess->SendBytes(data);
         return;
     }
 
     if (op == TUN_CLOSE) {
-        std::shared_ptr<TunnelSession> sess;
-        {
-            std::lock_guard<std::mutex> lk(tun_mtx_);
-            auto it = tunnels_.find(stream_id);
-            if (it != tunnels_.end()) {
-                sess = it->second;
-                tunnels_.erase(it);
-            }
-        }
-        if (sess) sess->Stop();
+        if (const auto sess = Take(tun_mtx_, tunnels_, stream_id)) sess->Stop();
         return;
     }
 }
 
 // ======================= 4. Quick Launch Service =======================
 
-void HostServices::HandleLaunch(uint8_t op, uint32_t stream_id, const uint8_t* data, size_t len) {
+void HostServices::HandleLaunch(uint8_t op, uint32_t stream_id, Bytes data) {
     if (op != LAUNCH_RUN) return;
-    std::string body(reinterpret_cast<const char*>(data), len);
-    std::string target = body;
-    std::string args;
-    size_t nl = body.find('\n');
-    if (nl != std::string::npos) {
-        target = body.substr(0, nl);
-        args = body.substr(nl + 1);
-    }
+    const std::string_view body = TextOf(data);
+    const size_t nl = body.find('\n');
+    const std::string target(body.substr(0, nl));
+    const std::string args(nl == body.npos ? std::string_view() : body.substr(nl + 1));
     if (target.empty()) {
         channel_->SendString(SVC_LAUNCH, LAUNCH_ACK, stream_id, "0:empty target");
         return;
@@ -951,9 +907,8 @@ void HostServices::HandleLaunch(uint8_t op, uint32_t stream_id, const uint8_t* d
 #elif defined(__APPLE__)
     pid_t pid = fork();
     if (pid == 0) {
-        CloseInheritedFds();
-        bool is_path_or_url = (!target.empty() && target[0] == '/') ||
-                              target.find("://") != std::string::npos;
+        PrepareChild();
+        const bool is_path_or_url = target.starts_with('/') || target.contains("://");
         if (is_path_or_url) {
             execlp("/usr/bin/open", "open", target.c_str(), nullptr);
         } else {

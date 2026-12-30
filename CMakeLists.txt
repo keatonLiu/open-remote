@@ -5,9 +5,9 @@ if(APPLE)
     enable_language(OBJCXX)
 endif()
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_OBJCXX_STANDARD 17)
+set(CMAKE_OBJCXX_STANDARD 23)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 if(MSVC)
@@ -48,9 +48,9 @@ add_compile_definitions(
     OPENREMOTE_GIT_COMMIT="${OPENREMOTE_GIT_COMMIT}"
 )
 
-# Auto-detect bundled Qt 6.5.3 MSVC SDK on Windows
-if(WIN32 AND NOT CMAKE_PREFIX_PATH AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/Qt/6.5.3/msvc2019_64")
-    list(APPEND CMAKE_PREFIX_PATH "${CMAKE_SOURCE_DIR}/third_party/Qt/6.5.3/msvc2019_64")
+# Auto-detect the Qt in third_party on Windows
+if(WIN32 AND NOT CMAKE_PREFIX_PATH AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/Qt/6.8.3/msvc2022_64")
+    list(APPEND CMAKE_PREFIX_PATH "${CMAKE_SOURCE_DIR}/third_party/Qt/6.8.3/msvc2022_64")
 endif()
 
 # ---------------- 1. Cross-platform Signaling + STUN + Relay Server ----------------

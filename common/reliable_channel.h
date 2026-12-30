@@ -1,15 +1,16 @@
 #pragma once
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <string_view>
+#include <utility>
 #include <vector>
 
+#include "bytes.h"
+#include "clock.h"
 #include "protocol.h"
 #include "udp_transport.h"
 
@@ -19,8 +20,7 @@ namespace openremote {
 // Supports arbitrary message sizes (auto-segmented into 1140B packets), selective ACK, and fast 45ms retransmit.
 class ReliableChannel {
 public:
-    using MessageCallback = std::function<void(uint8_t svc_id, uint8_t op, uint32_t stream_id,
-                                               const uint8_t* data, size_t len)>;
+    using MessageCallback = std::function<void(uint8_t svc_id, uint8_t op, uint32_t stream_id, Bytes data)>;
 
     void Reset(UdpP2PTransport* transport, MessageCallback on_msg) {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -50,50 +50,37 @@ public:
     }
 
     // Send a reliable message of arbitrary length (automatically split into ordered segments)
-    bool Send(uint8_t svc_id, uint8_t op, uint32_t stream_id, const void* data, size_t len) {
+    bool Send(uint8_t svc_id, uint8_t op, uint32_t stream_id, Bytes data) {
         constexpr size_t kMaxSeg = kMaxUdpPayload - sizeof(ReliableFrameHeader) - 16; // ~1172B
-        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(data);
 
         std::lock_guard<std::mutex> lk(mtx_);
         if (!transport_) return false;
 
-        int64_t now = NowMs();
-        size_t offset = 0;
-        do {
-            size_t chunk = (len > offset) ? std::min(kMaxSeg, len - offset) : 0;
-            bool more = (offset + chunk < len);
-            uint32_t seq = next_tx_seq_++;
+        const int64_t now = NowMs();
+        do { // once even without data: some messages are just that
+            const Bytes chunk = data.first(std::min(kMaxSeg, data.size()));
+            data = data.subspan(chunk.size());
+            const ReliableFrameHeader fh{
+                .msg_seq = next_tx_seq_++,
+                .svc_id = svc_id,
+                .op = op,
+                .flags = static_cast<uint16_t>(data.empty() ? 0 : kSvcFlagMore),
+                .stream_id = stream_id,
+            };
 
-            ReliableFrameHeader fh{};
-            fh.msg_seq = seq;
-            fh.svc_id = svc_id;
-            fh.op = op;
-            fh.flags = more ? kSvcFlagMore : 0;
-            fh.stream_id = stream_id;
-
-            std::vector<uint8_t> pkt(sizeof(ReliableFrameHeader) + chunk);
-            std::memcpy(pkt.data(), &fh, sizeof(fh));
-            if (chunk > 0 && bytes) {
-                std::memcpy(pkt.data() + sizeof(fh), bytes + offset, chunk);
-            }
-
-            transport_->SendAppPacket(PKT_SVC_DATA, FLAG_NONE, pkt.data(),
-                                      static_cast<uint16_t>(pkt.size()), seq);
-
-            TxEntry te;
-            te.raw_pkt = std::move(pkt);
-            te.last_send_ms = now;
-            te.retries = 0;
-            in_flight_[seq] = std::move(te);
-
-            offset += chunk;
-        } while (offset < len);
+            std::vector<uint8_t> pkt;
+            pkt.reserve(sizeof(fh) + chunk.size());
+            Append(pkt, fh);
+            Append(pkt, chunk);
+            transport_->SendAppPacket(PKT_SVC_DATA, FLAG_NONE, pkt, fh.msg_seq);
+            in_flight_.insert_or_assign(uint32_t{fh.msg_seq}, TxEntry{.raw_pkt = std::move(pkt), .last_send_ms = now});
+        } while (!data.empty());
 
         return true;
     }
 
-    bool SendString(uint8_t svc_id, uint8_t op, uint32_t stream_id, const std::string& s) {
-        return Send(svc_id, op, stream_id, s.data(), s.size());
+    bool SendString(uint8_t svc_id, uint8_t op, uint32_t stream_id, std::string_view text) {
+        return Send(svc_id, op, stream_id, BytesOf(text));
     }
 
     // Periodic tick (call every ~15-30ms from host/viewer loop) to retransmit unacked segments
@@ -102,26 +89,20 @@ public:
         if (!transport_ || in_flight_.empty()) return;
         int64_t now = NowMs();
         int sent = 0;
-        for (auto it = in_flight_.begin(); it != in_flight_.end() && sent < 16; ++it) {
-            int64_t rto = std::min<int64_t>(400, 50 + static_cast<int64_t>(it->second.retries) * 35);
-            if (now - it->second.last_send_ms >= rto) {
-                transport_->SendAppPacket(PKT_SVC_DATA, FLAG_RTX,
-                                          it->second.raw_pkt.data(),
-                                          static_cast<uint16_t>(it->second.raw_pkt.size()),
-                                          it->first);
-                it->second.last_send_ms = now;
-                it->second.retries++;
-                sent++;
-            }
+        for (auto& [seq, entry] : in_flight_) {
+            const int64_t rto = std::min<int64_t>(400, 50 + static_cast<int64_t>(entry.retries) * 35);
+            if (now - entry.last_send_ms < rto) continue;
+            transport_->SendAppPacket(PKT_SVC_DATA, FLAG_RTX, entry.raw_pkt, seq);
+            entry.last_send_ms = now;
+            entry.retries++;
+            if (++sent == 16) break;
         }
     }
 
-    void OnDataPacket(const uint8_t* payload, size_t len) {
-        if (!payload || len < sizeof(ReliableFrameHeader)) return;
-        ReliableFrameHeader fh{};
-        std::memcpy(&fh, payload, sizeof(fh));
-        const uint8_t* body = payload + sizeof(fh);
-        size_t body_len = len - sizeof(fh);
+    void OnDataPacket(Bytes payload) {
+        const auto fh = ReadAs<ReliableFrameHeader>(payload);
+        if (!fh) return;
+        const Bytes body = payload.subspan(sizeof(*fh));
 
         struct Delivered {
             uint8_t svc_id;
@@ -135,86 +116,62 @@ public:
         {
             std::lock_guard<std::mutex> lk(mtx_);
             cb = on_msg_;
-            if (fh.msg_seq >= next_rx_seq_) {
-                if (rx_ooo_.find(fh.msg_seq) == rx_ooo_.end() && rx_ooo_.size() < 256) {
-                    RxSeg seg;
-                    seg.svc_id = fh.svc_id;
-                    seg.op = fh.op;
-                    seg.flags = fh.flags;
-                    seg.stream_id = fh.stream_id;
-                    seg.body.assign(body, body + body_len);
-                    rx_ooo_[fh.msg_seq] = std::move(seg);
-                }
+            // The segment everything else waits for is always taken, however many of the later ones are kept already:
+            // without it none of them could ever be delivered
+            const uint32_t seq = fh->msg_seq;
+            if (seq == next_rx_seq_ || (seq > next_rx_seq_ && rx_ooo_.size() < kMaxOutOfOrder)) {
+                rx_ooo_.try_emplace(seq, RxSeg{
+                    .svc_id = fh->svc_id,
+                    .op = fh->op,
+                    .flags = fh->flags,
+                    .stream_id = fh->stream_id,
+                    .body = {body.begin(), body.end()},
+                });
             }
 
-            while (true) {
-                auto it = rx_ooo_.find(next_rx_seq_);
-                if (it == rx_ooo_.end()) break;
-                RxSeg seg = std::move(it->second);
-                rx_ooo_.erase(it);
+            for (auto node = rx_ooo_.extract(next_rx_seq_); node; node = rx_ooo_.extract(next_rx_seq_)) {
+                const RxSeg& seg = node.mapped();
                 next_rx_seq_++;
 
-                if (!rx_reasm_active_) {
+                if (!std::exchange(rx_reasm_active_, true)) {
                     rx_reasm_svc_ = seg.svc_id;
                     rx_reasm_op_ = seg.op;
                     rx_reasm_stream_ = seg.stream_id;
-                    rx_reasm_.clear();
-                    rx_reasm_active_ = true;
                 }
-                rx_reasm_.insert(rx_reasm_.end(), seg.body.begin(), seg.body.end());
+                Append(rx_reasm_, seg.body);
 
                 if ((seg.flags & kSvcFlagMore) == 0) {
-                    Delivered d;
-                    d.svc_id = rx_reasm_svc_;
-                    d.op = rx_reasm_op_;
-                    d.stream_id = rx_reasm_stream_;
-                    d.data = std::move(rx_reasm_);
-                    rx_reasm_.clear();
+                    ready.push_back({rx_reasm_svc_, rx_reasm_op_, rx_reasm_stream_, std::exchange(rx_reasm_, {})});
                     rx_reasm_active_ = false;
-                    ready.push_back(std::move(d));
                 }
             }
 
             // Send cumulative + selective ACK immediately
             if (transport_) {
-                ReliableAckHeader ack{};
-                ack.ack_seq = (next_rx_seq_ > 1) ? (next_rx_seq_ - 1) : 0;
-                uint32_t mask = 0;
+                ReliableAckHeader ack{.ack_seq = next_rx_seq_ - 1};
                 for (uint32_t i = 0; i < 32; ++i) {
-                    if (rx_ooo_.find(ack.ack_seq + 1 + i) != rx_ooo_.end()) {
-                        mask |= (1u << i);
-                    }
+                    if (rx_ooo_.contains(next_rx_seq_ + i)) ack.sack_mask |= 1u << i;
                 }
-                ack.sack_mask = mask;
-                transport_->SendAppPacket(PKT_SVC_ACK, FLAG_NONE, &ack, sizeof(ack), ack.ack_seq);
+                transport_->SendAppPacket(PKT_SVC_ACK, FLAG_NONE, BytesOf(ack), ack.ack_seq);
             }
         }
 
         if (cb) {
-            for (const auto& d : ready) {
-                cb(d.svc_id, d.op, d.stream_id, d.data.data(), d.data.size());
-            }
+            for (const auto& d : ready) cb(d.svc_id, d.op, d.stream_id, d.data);
         }
     }
 
-    void OnAckPacket(const uint8_t* payload, size_t len) {
-        if (!payload || len < sizeof(ReliableAckHeader)) return;
-        ReliableAckHeader ack{};
-        std::memcpy(&ack, payload, sizeof(ack));
+    void OnAckPacket(Bytes payload) {
+        const auto ack = ReadAs<ReliableAckHeader>(payload);
+        if (!ack) return;
 
         std::lock_guard<std::mutex> lk(mtx_);
-        for (auto it = in_flight_.begin(); it != in_flight_.end();) {
-            if (it->first <= ack.ack_seq) {
-                it = in_flight_.erase(it);
-            } else {
-                uint32_t diff = it->first - ack.ack_seq;
-                if (diff >= 1 && diff <= 32 && ((ack.sack_mask >> (diff - 1)) & 1u)) {
-                    it = in_flight_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
+        std::erase_if(in_flight_, [&ack](const auto& entry) {
+            const uint32_t seq = entry.first;
+            if (seq <= ack->ack_seq) return true;
+            const uint32_t ahead = seq - ack->ack_seq - 1;
+            return ahead < 32 && ((ack->sack_mask >> ahead) & 1u) != 0;
+        });
     }
 
 private:
@@ -231,10 +188,7 @@ private:
         std::vector<uint8_t> body;
     };
 
-    static int64_t NowMs() {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-    }
+    static constexpr size_t kMaxOutOfOrder = 256;
 
     mutable std::mutex mtx_;
     UdpP2PTransport* transport_ = nullptr;

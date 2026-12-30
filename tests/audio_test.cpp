@@ -32,11 +32,10 @@ static void Network(const char* name, int loss_pct, int jitter_ms, double clock_
     AudioDecoderStream dec;
     std::multimap<int, std::vector<uint8_t>> wire;
     int now = 0, packets = 0;
-    AudioEncoderStream enc([&](uint8_t, const void* d, size_t n) {
+    AudioEncoderStream enc([&](uint8_t, Bytes d) {
         packets++;
         if (static_cast<int>(rng() % 100) < loss_pct) return;
-        const auto* p = static_cast<const uint8_t*>(d);
-        wire.emplace(now + 20 + (jitter_ms ? static_cast<int>(rng() % jitter_ms) : 0), std::vector<uint8_t>(p, p + n));
+        wire.emplace(now + 20 + (jitter_ms ? static_cast<int>(rng() % jitter_ms) : 0), std::vector<uint8_t>(d.begin(), d.end()));
     });
     double phase = 0, owed = 0;
     const double step = 2 * 3.14159265358979 * 440 / kAudioRate;
@@ -49,7 +48,7 @@ static void Network(const char* name, int loss_pct, int jitter_ms, double clock_
         for (size_t i = 0; i < in.size() / 2; ++i, phase += step) in[i * 2] = in[i * 2 + 1] = 0.5f * static_cast<float>(std::sin(phase));
         enc.Push(in.data(), in.size() / 2);
         while (!wire.empty() && wire.begin()->first <= now) {
-            dec.OnPacket(wire.begin()->second.data(), wire.begin()->second.size());
+            dec.OnPacket(wire.begin()->second);
             wire.erase(wire.begin());
         }
         dec.Read(out.data(), 480);
@@ -71,11 +70,9 @@ static void Network(const char* name, int loss_pct, int jitter_ms, double clock_
 static void Silence() {
     int sent = 0;
     bool paused = false;
-    AudioEncoderStream enc([&](uint8_t, const void* d, size_t) {
+    AudioEncoderStream enc([&](uint8_t, Bytes d) {
         sent++;
-        AudioFrameHeader h{};
-        std::memcpy(&h, d, sizeof(h));
-        paused = (h.flags & AUDIO_FLAG_PAUSE) != 0;
+        paused = (ReadAs<AudioFrameHeader>(d)->flags & AUDIO_FLAG_PAUSE) != 0;
     });
     std::vector<float> loud(960 * 2, 0.1f), quiet(960 * 2, 0.0f);
     for (int i = 0; i < 50; ++i) enc.Push(quiet.data(), 960);
@@ -92,16 +89,13 @@ static void Session(bool devices, bool mute = false) {
     int frames = 0, states = 0;
     int64_t bytes = 0;
     const auto t0 = Clock::now();
-    sender.Start([&](uint8_t type, const void* d, size_t n) {
-        const auto* p = static_cast<const uint8_t*>(d);
+    sender.Start([&](uint8_t type, Bytes d) {
         if (type == PKT_AUDIO_FRAME) {
-            { std::lock_guard<std::mutex> lk(mtx); frames++; bytes += static_cast<int64_t>(n); }
-            receiver.OnFrame(p, n);
+            { std::lock_guard<std::mutex> lk(mtx); frames++; bytes += static_cast<int64_t>(d.size()); }
+            receiver.OnFrame(d);
         } else if (type == PKT_AUDIO_STATE) {
-            AudioStatePayload st{};
-            std::memcpy(&st, p, sizeof(st));
             { std::lock_guard<std::mutex> lk(mtx); states++; }
-            receiver.OnState(st);
+            receiver.OnState(*ReadAs<AudioStatePayload>(d));
         }
     }, true);
     std::unique_ptr<AudioPlayer> tone;
@@ -113,12 +107,8 @@ static void Session(bool devices, bool mute = false) {
         });
     }
     receiver.Configure(devices, 0, mute);
-    receiver.Start([&](uint8_t type, const void* d, size_t n) {
-        AudioConfigPayload cfg{};
-        if (type == PKT_AUDIO_CONFIG && n >= sizeof(cfg)) {
-            std::memcpy(&cfg, d, sizeof(cfg));
-            sender.OnConfig(cfg);
-        }
+    receiver.Start([&](uint8_t type, Bytes d) {
+        if (const auto cfg = ReadAs<AudioConfigPayload>(d); cfg && type == PKT_AUDIO_CONFIG) sender.OnConfig(*cfg);
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(devices ? 5000 : 800));
     const int state = receiver.HostState();

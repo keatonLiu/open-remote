@@ -44,8 +44,7 @@ public:
     using CursorShapeCallback = std::function<void(const CursorShapePayload& cursor)>;
     using StreamMetaCallback = std::function<void(const StreamMetaPayload& meta)>;
     using WallpaperCallback = std::function<void(const std::vector<uint8_t>& jpeg_bytes)>;
-    using ServiceCallback = std::function<void(uint8_t svc_id, uint8_t op, uint32_t stream_id,
-                                               const uint8_t* data, size_t len)>;
+    using ServiceCallback = std::function<void(uint8_t svc_id, uint8_t op, uint32_t stream_id, Bytes data)>;
 
     using HostStatusCallback = std::function<void(const HostStatusPayload& status)>;
     using HostUpdateCallback = std::function<void(const HostUpdatePayload& update)>;
@@ -82,8 +81,8 @@ public:
 
     // Reliable multiplexed service channel (File Transfer / Terminal / Port Mapping / Quick Launch)
     void SetServiceCallback(ServiceCallback cb);
-    bool SendServiceMessage(uint8_t svc_id, uint8_t op, uint32_t stream_id, const void* data, size_t len);
-    bool SendServiceString(uint8_t svc_id, uint8_t op, uint32_t stream_id, const std::string& str);
+    bool SendServiceMessage(uint8_t svc_id, uint8_t op, uint32_t stream_id, Bytes data);
+    bool SendServiceString(uint8_t svc_id, uint8_t op, uint32_t stream_id, std::string_view text);
     size_t ServiceInFlightCount() const { return svc_channel_.InFlightCount(); }
 
     ViewerRuntimeStats GetStats() const;
@@ -111,7 +110,16 @@ private:
         bool Complete() const { return frag_count > 0 && received_count == frag_count; }
     };
 
-    void OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len);
+    bool Send(uint8_t type, Bytes payload) { return transport_->SendAppPacket(type, FLAG_NONE, payload, pkt_seq_.fetch_add(1)); }
+    uint32_t SendTwice(uint8_t type, Bytes payload); // one of them may get lost; the host tells them by their common number
+
+    void OnPacket(const UdpHeader& hdr, Bytes payload);
+    void OnVideoFrag(const UdpHeader& hdr, const VideoFragHeader& fh, Bytes data);
+    void OnVideoFec(const UdpHeader& hdr, const VideoFecHeader& fh, Bytes data);
+    void OnWallpaperChunk(const WallpaperChunkHeader& wh, Bytes data);
+    void OnHostPerf(HostPerfPayload hp);
+    template <class Header>
+    FrameAssembly* AssemblyFor(const UdpHeader& hdr, const Header& h); // rx_mtx_ held
     void TryFecRecovery(FrameAssembly& fa);
     std::vector<FrameAssembly> TakeReadyFrames(); // rx_mtx_ held
     void DeliverCompleteFrame(const FrameAssembly& fa);

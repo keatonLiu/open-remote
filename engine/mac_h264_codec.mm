@@ -169,8 +169,8 @@ bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, u
     width_ = (width & ~1u);
     height_ = (height & ~1u);
     if (width_ < 64 || height_ < 64) return false;
-    fps_ = std::max<uint32_t>(10, std::min<uint32_t>(120, fps));
-    bitrate_kbps_ = std::max<uint32_t>(500, std::min<uint32_t>(80000, bitrate_kbps));
+    fps_ = std::clamp<uint32_t>(fps, 10, 120);
+    bitrate_kbps_ = std::clamp<uint32_t>(bitrate_kbps, 500, 80000);
     codec_type_ = (codec_type == 2) ? 2 : 1;
     impl_->is_hevc = (codec_type_ == 2);
 
@@ -242,7 +242,7 @@ void MacH264Encoder::UpdateBitrate(uint32_t bitrate_kbps) {
 }
 
 void MacH264Encoder::SetDynamicRate(uint32_t bitrate_kbps, uint32_t /*quality_0_100*/) {
-    bitrate_kbps_ = std::max<uint32_t>(500, std::min<uint32_t>(80000, bitrate_kbps));
+    bitrate_kbps_ = std::clamp<uint32_t>(bitrate_kbps, 500, 80000);
     if (!impl_ || !impl_->session) return;
 
     int32_t bps = static_cast<int32_t>(bitrate_kbps_ * 1000u);

@@ -1,4 +1,5 @@
 #include "dxgi_capturer.h"
+#include "clock.h"
 #include "secure_desktop.h"
 
 #include <algorithm>
@@ -14,11 +15,6 @@
 namespace openremote {
 
 namespace {
-uint64_t NowUs() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-
 std::string WideToUtf8(const wchar_t* wstr) {
     if (!wstr || !wstr[0]) return {};
     int need = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);

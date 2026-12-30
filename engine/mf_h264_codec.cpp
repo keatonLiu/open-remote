@@ -549,8 +549,8 @@ bool MfH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, ui
     width_ = (width & ~1u);
     height_ = (height & ~1u);
     if (width_ < 64 || height_ < 64) return false;
-    fps_ = std::max<uint32_t>(10, std::min<uint32_t>(144, fps));
-    bitrate_kbps_ = std::max<uint32_t>(500, std::min<uint32_t>(80000, bitrate_kbps));
+    fps_ = std::clamp<uint32_t>(fps, 10, 144);
+    bitrate_kbps_ = std::clamp<uint32_t>(bitrate_kbps, 500, 80000);
     nv12_scratch_.resize(static_cast<size_t>(width_) * height_ * 3 / 2);
 
     if (codec_type == 2) {
@@ -590,7 +590,7 @@ void MfH264Encoder::UpdateBitrate(uint32_t bitrate_kbps) {
 }
 
 void MfH264Encoder::SetDynamicRate(uint32_t bitrate_kbps, uint32_t quality_0_100) {
-    bitrate_kbps_ = std::max<uint32_t>(500, std::min<uint32_t>(80000, bitrate_kbps));
+    bitrate_kbps_ = std::clamp<uint32_t>(bitrate_kbps, 500, 80000);
     if (!codec_api_) return;
     VARIANT v{};
     v.vt = VT_UI4;

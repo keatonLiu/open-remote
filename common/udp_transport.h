@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,6 +28,7 @@ using openremote_sock_t = int;
 constexpr openremote_sock_t kInvalidUdpSock = -1;
 #endif
 
+#include "bytes.h"
 #include "protocol.h"
 
 namespace openremote {
@@ -72,7 +74,7 @@ struct TransportStats {
 
 class UdpP2PTransport {
 public:
-    using PacketCallback = std::function<void(const UdpHeader&, const uint8_t* payload, size_t len)>;
+    using PacketCallback = std::function<void(const UdpHeader&, Bytes payload)>;
 
     UdpP2PTransport();
     ~UdpP2PTransport();
@@ -86,17 +88,18 @@ public:
     bool StartSession(PeerRole role, const PeerCandidates& peer, PacketCallback on_packet);
     void StopSession();
 
-    bool SendAppPacket(uint8_t pkt_type, uint8_t flags, const void* payload, uint16_t payload_len, uint32_t seq = 0);
+    bool SendAppPacket(uint8_t pkt_type, uint8_t flags, Bytes payload, uint32_t seq = 0);
 
     TransportStats GetStats() const;
 
 private:
     void RecvLoop();
-    void MaintenanceLoop();
+    void MaintenanceLoop(std::stop_token stop);
+    bool UseDirectPath(const sockaddr_in& from, bool is_lan, int64_t now_ms); // state_mtx_ held; true if that is new
     void SendPunchBurst();
     void SendRelayBind();
     void SendPing();
-    bool SendRawTo(const sockaddr_in& dst, uint8_t type, uint8_t flags, uint32_t token, uint32_t seq, const void* payload, uint16_t len);
+    bool SendRawTo(const sockaddr_in& dst, uint8_t type, uint8_t flags, uint32_t token, uint32_t seq, Bytes payload);
     static bool ResolveIPv4(const std::string& host, uint16_t port, sockaddr_in& out);
     static std::string AddrToString(const sockaddr_in& a);
 
@@ -105,7 +108,7 @@ private:
 
     std::atomic<bool> running_{false};
     std::thread recv_thread_;
-    std::thread maint_thread_;
+    std::jthread maint_thread_;
 
     PeerRole role_ = ROLE_VIEWER;
     PeerCandidates peer_;

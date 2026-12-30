@@ -1,4 +1,5 @@
 #include "input_injector.h"
+#include "clock.h"
 #include "logger.h"
 
 #import <ApplicationServices/ApplicationServices.h>
@@ -16,11 +17,6 @@
 namespace openremote {
 
 namespace {
-
-int64_t NowMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 
 // Map standard Windows VK_* virtual key codes to macOS CGKeyCode (ANSI layout)
 int WinVkToMacKeyCode(uint32_t vk) {

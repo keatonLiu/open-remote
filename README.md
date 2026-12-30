@@ -1,6 +1,6 @@
 # OpenRemote
 
-基于 **C++17 + Qt 6** 构建的跨平台超低延迟 P2P 远程桌面工具，支持 **Windows** 与 **macOS (Apple Silicon / Intel Universal)** 客户端及轻量级跨平台信令/STUN/中继服务端。
+基于 **C++23 + Qt 6** 构建的跨平台超低延迟 P2P 远程桌面工具，支持 **Windows** 与 **macOS (Apple Silicon / Intel Universal)** 客户端及轻量级跨平台信令/STUN/中继服务端。
 
 ## 核心特性
 
@@ -38,7 +38,7 @@
 启动方式（二选一）：
 - **C++ 高性能版（Linux）**：
   ```bash
-  g++ -O3 -std=c++17 -pthread -Icommon server/src/main.cpp -o openremote_server
+  g++ -O3 -std=c++23 -pthread -Icommon server/src/main.cpp -o openremote_server
   ./openremote_server --signal-port 21116 --stun1 21115 --stun2 21118 --relay-port 21117
   ```
 - **Python 3 便携版**：

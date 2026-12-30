@@ -3,7 +3,7 @@ set -euo pipefail
 
 echo "=== Building OpenRemote C++ High-Performance Server for Linux ==="
 mkdir -p build
-g++ -O3 -std=c++17 -pthread -I../common src/main.cpp -o build/openremote_server
+g++ -O3 -std=c++23 -Wall -Wextra -pthread -I../common src/main.cpp -o build/openremote_server
 
 echo "Build complete: $(pwd)/build/openremote_server"
 echo ""

@@ -3,7 +3,9 @@
 #include <cstdint>
 #include <vector>
 #include <algorithm>
-#include <cstring>
+#include <span>
+
+#include "bytes.h"
 
 namespace openremote {
 
@@ -20,30 +22,17 @@ struct FecParityPacket {
     std::vector<uint8_t> parity_data;
 };
 
-inline FecParityPacket BuildXorFecParity(
-    const std::vector<const uint8_t*>& frags,
-    const std::vector<uint16_t>& lens,
-    uint16_t group_start_idx)
-{
+inline FecParityPacket BuildXorFecParity(std::span<const Bytes> frags, uint16_t group_start_idx) {
     FecParityPacket out;
     out.group_start_idx = group_start_idx;
     out.group_count = static_cast<uint16_t>(frags.size());
-    uint16_t max_len = 0;
-    uint16_t xor_len = 0;
-    for (uint16_t l : lens) {
-        if (l > max_len) max_len = l;
-        xor_len ^= l;
+    for (const Bytes frag : frags) {
+        out.xor_len ^= static_cast<uint16_t>(frag.size());
+        out.max_frag_len = std::max(out.max_frag_len, static_cast<uint16_t>(frag.size()));
     }
-    out.max_frag_len = max_len;
-    out.xor_len = xor_len;
-    out.parity_data.assign(max_len, 0);
-
-    for (size_t i = 0; i < frags.size(); ++i) {
-        const uint8_t* src = frags[i];
-        uint16_t len = lens[i];
-        for (uint16_t b = 0; b < len; ++b) {
-            out.parity_data[b] ^= src[b];
-        }
+    out.parity_data.assign(out.max_frag_len, 0);
+    for (const Bytes frag : frags) {
+        for (size_t b = 0; b < frag.size(); ++b) out.parity_data[b] ^= frag[b];
     }
     return out;
 }

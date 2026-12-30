@@ -1,8 +1,9 @@
 // Cross-platform high-performance Signaling (TCP) + STUN (UDP x2) + Relay (UDP) Server
-// Compiles cleanly on both Windows (MSVC) and Linux (g++ -O3 -std=c++17 -pthread).
+// Windows (MSVC) and Linux (g++ 11 or newer, see deploy_linux.sh). Tested by tests/server_test.py.
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
@@ -11,6 +12,7 @@ constexpr sock_t kInvalidSock = INVALID_SOCKET;
 inline void close_sock(sock_t s) { closesocket(s); }
 #else
 #include <arpa/inet.h>
+#include <csignal>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -20,21 +22,28 @@ constexpr sock_t kInvalidSock = -1;
 inline void close_sock(sock_t s) { close(s); }
 #endif
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "bytes.h"
+#include "clock.h"
 #include "protocol.h"
 
 using namespace openremote;
@@ -43,11 +52,6 @@ namespace {
 
 std::atomic<bool> g_running{true};
 
-int64_t now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
 std::string ip_to_str(const sockaddr_in& addr) {
     char buf[INET_ADDRSTRLEN] = {};
     inet_ntop(AF_INET, &addr.sin_addr, buf, sizeof(buf));
@@ -55,7 +59,7 @@ std::string ip_to_str(const sockaddr_in& addr) {
 }
 
 // Minimal safe JSON helpers for line-delimited signaling messages
-std::string json_escape(const std::string& s) {
+std::string json_escape(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 8);
     for (char c : s) {
@@ -68,77 +72,134 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
-std::string json_get_str(const std::string& json, const std::string& key) {
-    std::string pat = "\"" + key + "\":\"";
-    auto pos = json.find(pat);
-    if (pos == std::string::npos) return "";
-    pos += pat.size();
+// What follows "key": and then `opening`, or nothing if the key is not there
+std::string_view json_value(std::string_view json, std::string_view key, std::string_view opening) {
+    std::string pat;
+    pat.append("\"").append(key).append("\":").append(opening);
+    const size_t pos = json.find(pat);
+    return pos == json.npos ? std::string_view() : json.substr(pos + pat.size());
+}
+
+std::string json_get_str(std::string_view json, std::string_view key, std::string_view if_empty = "") {
     std::string val;
-    while (pos < json.size() && json[pos] != '"') {
-        if (json[pos] == '\\' && pos + 1 < json.size()) {
-            ++pos;
+    const std::string_view rest = json_value(json, key, "\"");
+    for (size_t i = 0; i < rest.size() && rest[i] != '"'; ++i) {
+        if (rest[i] == '\\' && i + 1 < rest.size()) ++i;
+        val += rest[i];
+    }
+    return val.empty() ? std::string(if_empty) : val;
+}
+
+template <class T = int64_t>
+T json_get_int(std::string_view json, std::string_view key, T def_val = 0) {
+    std::string_view rest = json_value(json, key, "");
+    rest.remove_prefix(std::min(rest.find_first_not_of(' '), rest.size()));
+    int64_t val = 0;
+    const auto [end, err] = std::from_chars(rest.data(), rest.data() + rest.size(), val);
+    return err == std::errc() ? static_cast<T>(val) : def_val;
+}
+
+std::string json_get_raw_array(std::string_view json, std::string_view key) {
+    const std::string_view rest = json_value(json, key, "[");
+    const size_t end = rest.find(']');
+    return end == rest.npos ? "[]" : "[" + std::string(rest.substr(0, end + 1));
+}
+
+// The TCP connection of one computer. Other computers' threads write to it as well, even while it is being closed.
+class Connection {
+public:
+    explicit Connection(sock_t s) : sock_(s) {}
+
+    void Send(std::string_view line) {
+        std::lock_guard lk(mtx_);
+        while (sock_ != kInvalidSock && !line.empty()) {
+            const auto n = send(sock_, line.data(), static_cast<int>(line.size()), 0);
+            if (n <= 0) break;
+            line.remove_prefix(static_cast<size_t>(n));
         }
-        val += json[pos++];
     }
-    return val;
-}
 
-int64_t json_get_int(const std::string& json, const std::string& key, int64_t def_val = 0) {
-    std::string pat = "\"" + key + "\":";
-    auto pos = json.find(pat);
-    if (pos == std::string::npos) return def_val;
-    pos += pat.size();
-    while (pos < json.size() && json[pos] == ' ') ++pos;
-    try {
-        return std::stoll(json.substr(pos));
-    } catch (...) {
-        return def_val;
+    // The system may give the same number to the next connection at once: nobody may use it from here on
+    void Close() {
+        std::lock_guard lk(mtx_);
+        if (sock_ != kInvalidSock) close_sock(std::exchange(sock_, kInvalidSock));
     }
-}
 
-std::string json_get_raw_array(const std::string& json, const std::string& key) {
-    std::string pat = "\"" + key + "\":[";
-    auto pos = json.find(pat);
-    if (pos == std::string::npos) return "[]";
-    pos += pat.size() - 1;
-    auto end = json.find(']', pos);
-    if (end == std::string::npos) return "[]";
-    return json.substr(pos, end - pos + 1);
-}
-
-void send_all(sock_t s, const std::string& line) {
-    size_t total = 0;
-    while (total < line.size()) {
-        int n = send(s, line.data() + total, static_cast<int>(line.size() - total), 0);
-        if (n <= 0) break;
-        total += static_cast<size_t>(n);
-    }
-}
+private:
+    std::mutex mtx_;
+    sock_t sock_;
+};
 
 struct DeviceInfo {
     std::string device_id;
     std::string token;
-    sock_t sock = kInvalidSock;
-    std::string obs_ip;
+    std::shared_ptr<Connection> conn;
+    std::atomic<int64_t> last_seen_ms{0};
+    // Under g_dev_mtx
     std::string lan_ips_json = "[]";
     uint16_t udp_port = 0;
     std::string pub_ip;
     uint16_t pub_port = 0;
-    std::string nat_type = "unknown";
-    int64_t last_seen_ms = 0;
-    std::mutex send_mtx;
+    std::string nat_type;
 };
 
 std::mutex g_dev_mtx;
 std::unordered_map<std::string, std::shared_ptr<DeviceInfo>> g_devices;
 std::unordered_map<std::string, int64_t> g_updating; // gone for an update since; under g_dev_mtx
 constexpr int64_t kUpdatingMs = 5 * 60 * 1000;
-std::atomic<uint32_t> g_next_token{100001};
+constexpr int64_t kOnlineMs = 35000; // clients ping every 10 s; a computer that lost its network never says goodbye
+constexpr size_t kMaxLine = 64 * 1024;
 
-void send_line(const std::shared_ptr<DeviceInfo>& dev, const std::string& line) {
-    if (!dev) return;
-    std::lock_guard<std::mutex> lk(dev->send_mtx);
-    send_all(dev->sock, line);
+std::shared_ptr<DeviceInfo> find_device(const std::string& id) {
+    std::lock_guard lk(g_dev_mtx);
+    const auto it = g_devices.find(id);
+    return it != g_devices.end() ? it->second : nullptr;
+}
+
+bool is_updating_locked(const std::string& id) {
+    const auto it = g_updating.find(id);
+    return it != g_updating.end() && NowMs() - it->second < kUpdatingMs;
+}
+
+// The two computers of a session know each other by this number, so nobody else may be able to guess it.
+// Below 2^31, because some programs read it as a signed number.
+uint32_t new_session_token() {
+    static std::random_device random; // the system's generator
+    static std::mutex mtx;
+    std::lock_guard lk(mtx);
+    for (;;) {
+        if (const uint32_t token = random() & 0x7FFFFFFFu) return token;
+    }
+}
+
+// A UDP packet of ours with this payload
+template <Wire T>
+std::array<uint8_t, sizeof(UdpHeader) + sizeof(T)> make_packet(uint8_t type, uint8_t flags, uint32_t token, uint32_t seq, const T& payload) {
+    const UdpHeader hdr{
+        .magic = kProtoMagic,
+        .type = type,
+        .flags = flags,
+        .payload_len = sizeof(T),
+        .relay_token = token,
+        .seq = seq,
+    };
+    std::array<uint8_t, sizeof(UdpHeader) + sizeof(T)> out;
+    std::memcpy(out.data(), &hdr, sizeof(hdr));
+    std::memcpy(out.data() + sizeof(hdr), &payload, sizeof(T));
+    return out;
+}
+
+void send_udp(sock_t s, const sockaddr_in& to, Bytes packet) {
+    sendto(s, reinterpret_cast<const char*>(packet.data()), static_cast<int>(packet.size()), 0,
+           reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+}
+
+// Waits for the next packet; empty if there was none after all
+Bytes receive_udp(sock_t s, std::span<uint8_t> buf, sockaddr_in& from) {
+    socklen_t fromlen = sizeof(from);
+    const auto n = recvfrom(s, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+                            reinterpret_cast<sockaddr*>(&from), &fromlen);
+    return n > 0 ? Bytes(buf.data(), static_cast<size_t>(n)) : Bytes();
 }
 
 // ---------------- STUN UDP Loop ----------------
@@ -164,33 +225,17 @@ void run_stun_server(uint16_t port) {
     std::vector<uint8_t> buf(2048);
     while (g_running.load()) {
         sockaddr_in from{};
-        socklen_t fromlen = sizeof(from);
-        int n = recvfrom(s, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
-                         reinterpret_cast<sockaddr*>(&from), &fromlen);
-        if (n < static_cast<int>(sizeof(UdpHeader) + sizeof(StunReqPayload))) continue;
+        const Bytes packet = receive_udp(s, buf, from);
+        const auto hdr = ReadAs<UdpHeader>(packet);
+        const auto req = ReadAs<StunReqPayload>(packet, sizeof(UdpHeader));
+        if (!hdr || !req || hdr->magic != kProtoMagic || hdr->type != PKT_STUN_REQ) continue;
 
-        const auto* hdr = reinterpret_cast<const UdpHeader*>(buf.data());
-        if (hdr->magic != kProtoMagic || hdr->type != PKT_STUN_REQ) continue;
-
-        const auto* req = reinterpret_cast<const StunReqPayload*>(buf.data() + sizeof(UdpHeader));
-        uint8_t resp_buf[sizeof(UdpHeader) + sizeof(StunRespPayload)]{};
-        auto* rhdr = reinterpret_cast<UdpHeader*>(resp_buf);
-        auto* rpay = reinterpret_cast<StunRespPayload*>(resp_buf + sizeof(UdpHeader));
-
-        rhdr->magic = kProtoMagic;
-        rhdr->type = PKT_STUN_RESP;
-        rhdr->flags = FLAG_NONE;
-        rhdr->payload_len = sizeof(StunRespPayload);
-        rhdr->relay_token = 0;
-        rhdr->seq = hdr->seq;
-
-        rpay->nonce = req->nonce;
-        rpay->mapped_ipv4 = from.sin_addr.s_addr;
-        rpay->mapped_port = ntohs(from.sin_port);
-        rpay->server_port = port;
-
-        sendto(s, reinterpret_cast<const char*>(resp_buf), sizeof(resp_buf), 0,
-               reinterpret_cast<const sockaddr*>(&from), fromlen);
+        send_udp(s, from, make_packet(PKT_STUN_RESP, FLAG_NONE, 0, hdr->seq, StunRespPayload{
+            .nonce = req->nonce,
+            .mapped_ipv4 = from.sin_addr.s_addr,
+            .mapped_port = ntohs(from.sin_port),
+            .server_port = port,
+        }));
     }
     close_sock(s);
 }
@@ -198,13 +243,12 @@ void run_stun_server(uint16_t port) {
 // ---------------- High-Speed UDP Relay Loop ----------------
 struct RelayPeer {
     sockaddr_in addr{};
-    bool bound = false;
-    int64_t last_ms = 0;
+    int64_t last_ms = 0; // 0 = has not joined
+
+    bool heard_within(int64_t ms, int64_t now) const { return last_ms != 0 && now - last_ms < ms; }
 };
 
-struct RelayPair {
-    RelayPeer peers[2];
-};
+using RelayPair = std::array<RelayPeer, 2>; // by role
 
 inline bool same_addr(const sockaddr_in& a, const sockaddr_in& b) {
     return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
@@ -235,295 +279,244 @@ void run_relay_server(uint16_t port) {
 
     std::unordered_map<uint32_t, RelayPair> sessions;
     std::vector<uint8_t> buf(65536);
-    int64_t last_gc = now_ms();
+    int64_t last_gc = NowMs();
 
     while (g_running.load()) {
         sockaddr_in from{};
-        socklen_t fromlen = sizeof(from);
-        int n = recvfrom(s, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
-                         reinterpret_cast<sockaddr*>(&from), &fromlen);
-        if (n < static_cast<int>(sizeof(UdpHeader))) continue;
+        const Bytes packet = receive_udp(s, buf, from);
+        const auto hdr = ReadAs<UdpHeader>(packet);
+        if (!hdr || hdr->magic != kProtoMagic || hdr->relay_token == 0) continue;
 
-        const auto* hdr = reinterpret_cast<const UdpHeader*>(buf.data());
-        if (hdr->magic != kProtoMagic || hdr->relay_token == 0) continue;
-
-        int64_t tnow = now_ms();
-        auto& pair = sessions[hdr->relay_token];
-
-        if (hdr->type == PKT_RELAY_BIND && n >= static_cast<int>(sizeof(UdpHeader) + sizeof(RelayBindPayload))) {
-            const auto* bind_pay = reinterpret_cast<const RelayBindPayload*>(buf.data() + sizeof(UdpHeader));
-            uint8_t role = bind_pay->role <= 1 ? bind_pay->role : 0;
-            pair.peers[role].addr = from;
-            pair.peers[role].bound = true;
-            pair.peers[role].last_ms = tnow;
-
-            uint8_t ack[sizeof(UdpHeader) + sizeof(RelayBindPayload)]{};
-            auto* ah = reinterpret_cast<UdpHeader*>(ack);
-            auto* ap = reinterpret_cast<RelayBindPayload*>(ack + sizeof(UdpHeader));
-            ah->magic = kProtoMagic;
-            ah->type = PKT_RELAY_BIND_ACK;
-            ah->flags = FLAG_VIA_RELAY;
-            ah->payload_len = sizeof(RelayBindPayload);
-            ah->relay_token = hdr->relay_token;
-            ah->seq = hdr->seq;
-            ap->role = role;
-            ap->magic_check = kProtoMagic;
-            sendto(s, reinterpret_cast<const char*>(ack), sizeof(ack), 0,
-                   reinterpret_cast<const sockaddr*>(&from), fromlen);
-        } else {
-            int sender_role = -1;
-            if (pair.peers[0].bound && same_addr(pair.peers[0].addr, from)) sender_role = 0;
-            else if (pair.peers[1].bound && same_addr(pair.peers[1].addr, from)) sender_role = 1;
-
-            if (sender_role >= 0) {
-                pair.peers[sender_role].last_ms = tnow;
-                int other = 1 - sender_role;
-                if (pair.peers[other].bound && (tnow - pair.peers[other].last_ms < 60000)) {
-                    sendto(s, reinterpret_cast<const char*>(buf.data()), n, 0,
-                           reinterpret_cast<const sockaddr*>(&pair.peers[other].addr), sizeof(sockaddr_in));
-                }
+        const uint32_t token = hdr->relay_token;
+        const int64_t now = NowMs();
+        const auto bind_req = ReadAs<RelayBindPayload>(packet, sizeof(UdpHeader));
+        if (hdr->type == PKT_RELAY_BIND && bind_req) {
+            const uint8_t role = bind_req->role <= 1 ? bind_req->role : 0;
+            sessions[token][role] = {.addr = from, .last_ms = now};
+            send_udp(s, from, make_packet(PKT_RELAY_BIND_ACK, FLAG_VIA_RELAY, token, hdr->seq,
+                                          RelayBindPayload{.role = role, .magic_check = kProtoMagic}));
+        } else if (const auto it = sessions.find(token); it != sessions.end()) { // only joining creates a session
+            for (size_t role = 0; role < 2; ++role) {
+                RelayPeer& sender = it->second[role];
+                const RelayPeer& other = it->second[1 - role];
+                if (sender.last_ms == 0 || !same_addr(sender.addr, from)) continue;
+                sender.last_ms = now;
+                if (other.heard_within(60000, now)) send_udp(s, other.addr, packet);
+                break;
             }
         }
 
-        if (tnow - last_gc > 30000) {
-            last_gc = tnow;
-            for (auto it = sessions.begin(); it != sessions.end();) {
-                bool alive0 = it->second.peers[0].bound && (tnow - it->second.peers[0].last_ms < 120000);
-                bool alive1 = it->second.peers[1].bound && (tnow - it->second.peers[1].last_ms < 120000);
-                if (!alive0 && !alive1) it = sessions.erase(it);
-                else ++it;
-            }
+        if (now - last_gc > 30000) {
+            last_gc = now;
+            std::erase_if(sessions, [now](const auto& session) {
+                return !session.second[0].heard_within(120000, now) && !session.second[1].heard_within(120000, now);
+            });
         }
     }
     close_sock(s);
 }
 
-// ---------------- TCP Signaling Session Handler ----------------
-void handle_signal_client(sock_t csock, sockaddr_in peer_addr, uint16_t relay_port) {
-    int nodelay = 1;
-    setsockopt(csock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+// ---------------- TCP Signaling ----------------
+// One connected program, on a thread of its own
+class SignalSession {
+public:
+    SignalSession(sock_t sock, const sockaddr_in& addr, uint16_t relay_port)
+        : sock_(sock), conn_(std::make_shared<Connection>(sock)), peer_ip_(ip_to_str(addr)), relay_port_(relay_port) {}
 
-    std::string peer_ip = ip_to_str(peer_addr);
-    std::string my_device_id;
-    std::shared_ptr<DeviceInfo> my_dev;
+    void Run() {
+        const int on = 1;
+        setsockopt(sock_, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
+        setsockopt(sock_, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&on), sizeof(on));
 
-    std::string recv_buf;
-    char tmp[4096];
+        std::string received;
+        char tmp[4096];
+        while (g_running.load()) {
+            const auto n = recv(sock_, tmp, sizeof(tmp), 0);
+            if (n <= 0) break;
+            received.append(tmp, static_cast<size_t>(n));
 
-    while (g_running.load()) {
-        int n = recv(csock, tmp, sizeof(tmp), 0);
-        if (n <= 0) break;
-        recv_buf.append(tmp, static_cast<size_t>(n));
+            size_t begin = 0;
+            for (size_t nl; (nl = received.find('\n', begin)) != received.npos; begin = nl + 1) {
+                std::string_view line = std::string_view(received).substr(begin, nl - begin);
+                if (line.ends_with('\r')) line.remove_suffix(1);
+                if (!line.empty()) OnLine(line);
+            }
+            received.erase(0, begin);
+            if (received.size() > kMaxLine) break; // none of our programs sends that
+        }
 
-        size_t nl;
-        while ((nl = recv_buf.find('\n')) != std::string::npos) {
-            std::string line = recv_buf.substr(0, nl);
-            recv_buf.erase(0, nl + 1);
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
+        SignOff();
+        conn_->Close();
+    }
 
-            std::string mtype = json_get_str(line, "type");
-            if (mtype == "ping") {
-                if (my_dev) my_dev->last_seen_ms = now_ms();
-                std::string pong = "{\"type\":\"pong\",\"ts\":" + std::to_string(now_ms()) + "}\n";
-                if (my_dev) send_line(my_dev, pong);
-                else send_all(csock, pong);
-            } else if (mtype == "register") {
-                std::string dev_id = json_get_str(line, "device_id");
-                if (dev_id.empty()) {
-                    send_all(csock, "{\"type\":\"registered\",\"ok\":false,\"error\":\"empty device_id\"}\n");
-                    continue;
-                }
-                auto dev = std::make_shared<DeviceInfo>();
-                dev->device_id = dev_id;
-                dev->token = json_get_str(line, "token");
-                dev->sock = csock;
-                dev->obs_ip = peer_ip;
-                dev->lan_ips_json = json_get_raw_array(line, "lan_ips");
-                dev->udp_port = static_cast<uint16_t>(json_get_int(line, "udp_port", 0));
-                dev->pub_ip = json_get_str(line, "pub_ip");
-                if (dev->pub_ip.empty()) dev->pub_ip = peer_ip;
-                dev->pub_port = static_cast<uint16_t>(json_get_int(line, "pub_port", dev->udp_port));
-                dev->nat_type = json_get_str(line, "nat_type");
-                if (dev->nat_type.empty()) dev->nat_type = "unknown";
-                dev->last_seen_ms = now_ms();
+private:
+    void OnLine(std::string_view line) {
+        const std::string type = json_get_str(line, "type");
+        if (type == "ping") OnPing();
+        else if (type == "register") OnRegister(line);
+        else if (type == "update_endpoint") OnUpdateEndpoint(line);
+        else if (type == "updating") OnUpdating();
+        else if (type == "query_status") OnQueryStatus(line);
+        else if (type == "connect_req") OnConnectRequest(line);
+        else if (type == "disconnect") OnDisconnect(line);
+    }
 
-                {
-                    std::lock_guard<std::mutex> lk(g_dev_mtx);
-                    g_devices[dev_id] = dev;
-                    g_updating.erase(dev_id);
-                }
-                my_device_id = dev_id;
-                my_dev = dev;
+    void OnPing() {
+        if (me_) me_->last_seen_ms = NowMs();
+        conn_->Send("{\"type\":\"pong\",\"ts\":" + std::to_string(NowMs()) + "}\n");
+    }
 
-                std::cout << "[SIGNAL] Registered device=" << dev_id
-                          << " pub=" << dev->pub_ip << ":" << dev->pub_port
-                          << " nat=" << dev->nat_type << "\n";
+    void OnRegister(std::string_view line) {
+        const std::string id = json_get_str(line, "device_id");
+        if (id.empty()) {
+            conn_->Send("{\"type\":\"registered\",\"ok\":false,\"error\":\"empty device_id\"}\n");
+            return;
+        }
+        auto dev = std::make_shared<DeviceInfo>();
+        dev->device_id = id;
+        dev->token = json_get_str(line, "token");
+        dev->conn = conn_;
+        dev->last_seen_ms = NowMs();
+        dev->lan_ips_json = json_get_raw_array(line, "lan_ips");
+        dev->udp_port = json_get_int<uint16_t>(line, "udp_port");
+        dev->pub_ip = json_get_str(line, "pub_ip", peer_ip_);
+        dev->pub_port = json_get_int(line, "pub_port", dev->udp_port);
+        dev->nat_type = json_get_str(line, "nat_type", "unknown");
+        std::cout << "[SIGNAL] Registered device=" << id << " pub=" << dev->pub_ip << ":" << dev->pub_port
+                  << " nat=" << dev->nat_type << "\n";
 
-                std::ostringstream oss;
-                oss << "{\"type\":\"registered\",\"ok\":true,\"obs_ip\":\"" << json_escape(peer_ip)
-                    << "\",\"relay_port\":" << relay_port << "}\n";
-                send_line(dev, oss.str());
-            } else if (mtype == "update_endpoint") {
-                if (my_dev) {
-                    std::lock_guard<std::mutex> lk(g_dev_mtx);
-                    std::string pub_ip = json_get_str(line, "pub_ip");
-                    if (!pub_ip.empty()) my_dev->pub_ip = pub_ip;
-                    my_dev->pub_port = static_cast<uint16_t>(json_get_int(line, "pub_port", my_dev->pub_port));
-                    my_dev->udp_port = static_cast<uint16_t>(json_get_int(line, "udp_port", my_dev->udp_port));
-                    std::string nt = json_get_str(line, "nat_type");
-                    if (!nt.empty()) my_dev->nat_type = nt;
-                    std::string lans = json_get_raw_array(line, "lan_ips");
-                    if (lans != "[]") my_dev->lan_ips_json = lans;
-                    my_dev->last_seen_ms = now_ms();
-                }
-            } else if (mtype == "updating") {
-                // Sent right before the device goes offline to install a new version
-                if (my_dev) {
-                    std::lock_guard<std::mutex> lk(g_dev_mtx);
-                    for (auto it = g_updating.begin(); it != g_updating.end();) {
-                        if (now_ms() - it->second > kUpdatingMs) it = g_updating.erase(it);
-                        else ++it;
-                    }
-                    g_updating[my_device_id] = now_ms();
-                }
-            } else if (mtype == "query_status") {
-                const std::string ids = json_get_raw_array(line, "ids");
-                std::string online, updating;
-                {
-                    std::lock_guard<std::mutex> lk(g_dev_mtx);
-                    size_t pos = 0;
-                    for (int count = 0; count < 200; ++count) {
-                        const size_t b = ids.find('"', pos);
-                        if (b == std::string::npos) break;
-                        const size_t e = ids.find('"', b + 1);
-                        if (e == std::string::npos) break;
-                        const std::string id = ids.substr(b + 1, e - b - 1);
-                        pos = e + 1;
-                        auto up = g_updating.find(id);
-                        auto it = g_devices.find(id);
-                        std::string* list = nullptr;
-                        if (up != g_updating.end() && now_ms() - up->second < kUpdatingMs) list = &updating;
-                        // Clients ping every 10 s; a computer that lost its network never says goodbye
-                        else if (it != g_devices.end() && now_ms() - it->second->last_seen_ms < 35000) list = &online;
-                        if (list) *list += (list->empty() ? "\"" : ",\"") + json_escape(id) + "\"";
-                    }
-                }
-                const std::string reply = "{\"type\":\"device_status\",\"online\":[" + online + "],\"updating\":[" + updating + "]}\n";
-                if (my_dev) send_line(my_dev, reply);
-                else send_all(csock, reply);
-            } else if (mtype == "connect_req") {
-                std::string target_id = json_get_str(line, "target_id");
-                std::string req_token = json_get_str(line, "token");
-                std::string session_id = json_get_str(line, "session_id");
-                std::string from_id = json_get_str(line, "from_id");
+        if (me_ && me_->device_id != id) SignOff();
+        {
+            std::lock_guard lk(g_dev_mtx);
+            g_devices[id] = dev;
+            g_updating.erase(id);
+        }
+        me_ = std::move(dev);
 
-                std::shared_ptr<DeviceInfo> target;
-                bool target_updating = false;
-                {
-                    std::lock_guard<std::mutex> lk(g_dev_mtx);
-                    auto it = g_devices.find(target_id);
-                    if (it != g_devices.end()) target = it->second;
-                    auto up = g_updating.find(target_id);
-                    target_updating = up != g_updating.end() && now_ms() - up->second < kUpdatingMs;
-                }
+        std::ostringstream oss;
+        oss << "{\"type\":\"registered\",\"ok\":true,\"obs_ip\":\"" << json_escape(peer_ip_)
+            << "\",\"relay_port\":" << relay_port_ << "}\n";
+        conn_->Send(oss.str());
+    }
 
-                auto reply_err = [&](const std::string& msg) {
-                    std::ostringstream oss;
-                    oss << "{\"type\":\"connect_ack\",\"ok\":false,\"session_id\":\""
-                        << json_escape(session_id) << "\",\"error\":\"" << json_escape(msg) << "\"}\n";
-                    if (my_dev) send_line(my_dev, oss.str());
-                    else send_all(csock, oss.str());
-                };
+    void OnUpdateEndpoint(std::string_view line) {
+        if (!me_) return;
+        std::lock_guard lk(g_dev_mtx);
+        me_->pub_ip = json_get_str(line, "pub_ip", me_->pub_ip);
+        me_->pub_port = json_get_int(line, "pub_port", me_->pub_port);
+        me_->udp_port = json_get_int(line, "udp_port", me_->udp_port);
+        me_->nat_type = json_get_str(line, "nat_type", me_->nat_type);
+        if (std::string lans = json_get_raw_array(line, "lan_ips"); lans != "[]") me_->lan_ips_json = std::move(lans);
+        me_->last_seen_ms = NowMs();
+    }
 
-                if (!target) {
-                    reply_err(target_updating ? "Target device updating" : "Target device offline");
-                    continue;
-                }
-                if (!target->token.empty() && target->token != req_token) {
-                    reply_err("Invalid access password");
-                    continue;
-                }
+    // Sent right before the device goes offline to install a new version
+    void OnUpdating() {
+        if (!me_) return;
+        const int64_t now = NowMs();
+        std::lock_guard lk(g_dev_mtx);
+        std::erase_if(g_updating, [now](const auto& entry) { return now - entry.second > kUpdatingMs; });
+        g_updating[me_->device_id] = now;
+    }
 
-                uint32_t relay_token = g_next_token.fetch_add(1);
-                std::string from_pub_ip = json_get_str(line, "from_pub_ip");
-                if (from_pub_ip.empty()) from_pub_ip = peer_ip;
-                uint16_t from_pub_port = static_cast<uint16_t>(json_get_int(line, "from_pub_port", 0));
-                uint16_t from_udp_port = static_cast<uint16_t>(json_get_int(line, "from_udp_port", 0));
-                std::string from_lan_ips = json_get_raw_array(line, "from_lan_ips");
-                std::string from_nat = json_get_str(line, "from_nat_type");
-                if (from_nat.empty()) from_nat = "unknown";
-                int64_t fps = json_get_int(line, "fps", 60);
-                int64_t bitrate = json_get_int(line, "bitrate_kbps", 8000);
-
-                std::cout << "[SIGNAL] Match session=" << session_id << " " << from_id
-                          << " -> " << target_id << " relay_token=" << relay_token << "\n";
-
-                // Notify Host
-                {
-                    std::ostringstream oss;
-                    oss << "{\"type\":\"incoming_call\",\"session_id\":\"" << json_escape(session_id)
-                        << "\",\"peer_id\":\"" << json_escape(from_id)
-                        << "\",\"peer_lan_ips\":" << from_lan_ips
-                        << ",\"peer_udp_port\":" << from_udp_port
-                        << ",\"peer_pub_ip\":\"" << json_escape(from_pub_ip)
-                        << "\",\"peer_pub_port\":" << from_pub_port
-                        << ",\"peer_nat_type\":\"" << json_escape(from_nat)
-                        << "\",\"relay_token\":" << relay_token
-                        << ",\"relay_port\":" << relay_port
-                        << ",\"fps\":" << fps
-                        << ",\"bitrate_kbps\":" << bitrate << "}\n";
-                    send_line(target, oss.str());
-                }
-
-                // Ack Viewer
-                {
-                    std::ostringstream oss;
-                    oss << "{\"type\":\"connect_ack\",\"ok\":true,\"session_id\":\"" << json_escape(session_id)
-                        << "\",\"peer_id\":\"" << json_escape(target_id)
-                        << "\",\"peer_lan_ips\":" << target->lan_ips_json
-                        << ",\"peer_udp_port\":" << target->udp_port
-                        << ",\"peer_pub_ip\":\"" << json_escape(target->pub_ip)
-                        << "\",\"peer_pub_port\":" << target->pub_port
-                        << ",\"peer_nat_type\":\"" << json_escape(target->nat_type)
-                        << "\",\"relay_token\":" << relay_token
-                        << ",\"relay_port\":" << relay_port << "}\n";
-                    if (my_dev) send_line(my_dev, oss.str());
-                    else send_all(csock, oss.str());
-                }
-            } else if (mtype == "disconnect") {
-                std::string target_id = json_get_str(line, "target_id");
-                std::string session_id = json_get_str(line, "session_id");
-                std::string reason = json_get_str(line, "reason");
-                std::shared_ptr<DeviceInfo> target;
-                {
-                    std::lock_guard<std::mutex> lk(g_dev_mtx);
-                    auto it = g_devices.find(target_id);
-                    if (it != g_devices.end()) target = it->second;
-                }
-                if (target) {
-                    std::ostringstream oss;
-                    oss << "{\"type\":\"peer_disconnected\",\"session_id\":\"" << json_escape(session_id) << "\"";
-                    if (!reason.empty()) {
-                        oss << ",\"reason\":\"" << json_escape(reason) << "\"";
-                    }
-                    oss << "}\n";
-                    send_line(target, oss.str());
-                }
+    void OnQueryStatus(std::string_view line) {
+        const std::string ids = json_get_raw_array(line, "ids");
+        std::string online, updating;
+        {
+            std::lock_guard lk(g_dev_mtx);
+            size_t pos = 0;
+            for (int count = 0; count < 200; ++count) {
+                const size_t b = ids.find('"', pos);
+                if (b == ids.npos) break;
+                const size_t e = ids.find('"', b + 1);
+                if (e == ids.npos) break;
+                const std::string id = ids.substr(b + 1, e - b - 1);
+                pos = e + 1;
+                const auto it = g_devices.find(id);
+                std::string* list = is_updating_locked(id) ? &updating
+                    : it != g_devices.end() && NowMs() - it->second->last_seen_ms < kOnlineMs ? &online : nullptr;
+                if (list) *list += (list->empty() ? "\"" : ",\"") + json_escape(id) + "\"";
             }
         }
+        conn_->Send("{\"type\":\"device_status\",\"online\":[" + online + "],\"updating\":[" + updating + "]}\n");
     }
 
-    if (!my_device_id.empty()) {
-        std::lock_guard<std::mutex> lk(g_dev_mtx);
-        auto it = g_devices.find(my_device_id);
-        if (it != g_devices.end() && it->second == my_dev) {
-            g_devices.erase(it);
-            std::cout << "[SIGNAL] Disconnected device=" << my_device_id << "\n";
+    void OnConnectRequest(std::string_view line) {
+        const std::string target_id = json_get_str(line, "target_id");
+        const std::string session_id = json_get_str(line, "session_id");
+        const std::string from_id = json_get_str(line, "from_id");
+
+        const auto refuse = [&](std::string_view why) {
+            std::ostringstream oss;
+            oss << "{\"type\":\"connect_ack\",\"ok\":false,\"session_id\":\"" << json_escape(session_id)
+                << "\",\"error\":\"" << why << "\"}\n";
+            conn_->Send(oss.str());
+        };
+
+        const uint32_t relay_token = new_session_token();
+        std::shared_ptr<DeviceInfo> target;
+        bool target_updating = false;
+        std::ostringstream ack;
+        {
+            std::lock_guard lk(g_dev_mtx);
+            target_updating = is_updating_locked(target_id);
+            if (const auto it = g_devices.find(target_id); it != g_devices.end()) {
+                target = it->second;
+                ack << "{\"type\":\"connect_ack\",\"ok\":true,\"session_id\":\"" << json_escape(session_id)
+                    << "\",\"peer_id\":\"" << json_escape(target_id)
+                    << "\",\"peer_lan_ips\":" << target->lan_ips_json
+                    << ",\"peer_udp_port\":" << target->udp_port
+                    << ",\"peer_pub_ip\":\"" << json_escape(target->pub_ip)
+                    << "\",\"peer_pub_port\":" << target->pub_port
+                    << ",\"peer_nat_type\":\"" << json_escape(target->nat_type)
+                    << "\",\"relay_token\":" << relay_token
+                    << ",\"relay_port\":" << relay_port_ << "}\n";
+            }
         }
+        if (!target) return refuse(target_updating ? "Target device updating" : "Target device offline");
+        if (!target->token.empty() && target->token != json_get_str(line, "token")) return refuse("Invalid access password");
+
+        std::cout << "[SIGNAL] Match session=" << session_id << " " << from_id << " -> " << target_id << "\n";
+
+        std::ostringstream ring;
+        ring << "{\"type\":\"incoming_call\",\"session_id\":\"" << json_escape(session_id)
+             << "\",\"peer_id\":\"" << json_escape(from_id)
+             << "\",\"peer_lan_ips\":" << json_get_raw_array(line, "from_lan_ips")
+             << ",\"peer_udp_port\":" << json_get_int<uint16_t>(line, "from_udp_port")
+             << ",\"peer_pub_ip\":\"" << json_escape(json_get_str(line, "from_pub_ip", peer_ip_))
+             << "\",\"peer_pub_port\":" << json_get_int<uint16_t>(line, "from_pub_port")
+             << ",\"peer_nat_type\":\"" << json_escape(json_get_str(line, "from_nat_type", "unknown"))
+             << "\",\"relay_token\":" << relay_token
+             << ",\"relay_port\":" << relay_port_
+             << ",\"fps\":" << json_get_int(line, "fps", int64_t{60})
+             << ",\"bitrate_kbps\":" << json_get_int(line, "bitrate_kbps", int64_t{8000}) << "}\n";
+        target->conn->Send(ring.str());
+        conn_->Send(ack.str());
     }
-    close_sock(csock);
-}
+
+    void OnDisconnect(std::string_view line) {
+        const auto target = find_device(json_get_str(line, "target_id"));
+        if (!target) return;
+        std::string msg = "{\"type\":\"peer_disconnected\",\"session_id\":\"" + json_escape(json_get_str(line, "session_id")) + "\"";
+        if (const std::string reason = json_get_str(line, "reason"); !reason.empty()) msg += ",\"reason\":\"" + json_escape(reason) + "\"";
+        target->conn->Send(msg + "}\n");
+    }
+
+    void SignOff() {
+        if (!me_) return;
+        std::lock_guard lk(g_dev_mtx);
+        const auto it = g_devices.find(me_->device_id);
+        if (it == g_devices.end() || it->second != me_) return; // it has connected again meanwhile
+        std::cout << "[SIGNAL] Disconnected device=" << me_->device_id << "\n";
+        g_devices.erase(it);
+    }
+
+    const sock_t sock_; // for receiving; conn_ closes it
+    const std::shared_ptr<Connection> conn_;
+    const std::string peer_ip_;
+    const uint16_t relay_port_;
+    std::shared_ptr<DeviceInfo> me_; // once registered
+};
 
 } // namespace
 
@@ -534,7 +527,7 @@ int main(int argc, char** argv) {
     uint16_t relay_port  = kDefaultRelayPort;
 
     for (int i = 1; i + 1 < argc; ++i) {
-        std::string arg = argv[i];
+        const std::string_view arg = argv[i];
         if (arg == "--signal-port") signal_port = static_cast<uint16_t>(std::stoi(argv[++i]));
         else if (arg == "--stun1") stun1_port = static_cast<uint16_t>(std::stoi(argv[++i]));
         else if (arg == "--stun2") stun2_port = static_cast<uint16_t>(std::stoi(argv[++i]));
@@ -544,6 +537,8 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
+#else
+    std::signal(SIGPIPE, SIG_IGN); // or writing to a computer that has just gone ends the server for everybody
 #endif
 
     std::thread stun1_th(run_stun_server, stun1_port);
@@ -577,7 +572,7 @@ int main(int argc, char** argv) {
         socklen_t clilen = sizeof(cli);
         sock_t csock = accept(listen_sock, reinterpret_cast<sockaddr*>(&cli), &clilen);
         if (csock == kInvalidSock) continue;
-        std::thread(handle_signal_client, csock, cli, relay_port).detach();
+        std::thread([csock, cli, relay_port] { SignalSession(csock, cli, relay_port).Run(); }).detach();
     }
 
     close_sock(listen_sock);

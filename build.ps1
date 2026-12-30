@@ -3,12 +3,23 @@ $ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
 $BuildDir = Join-Path $Root "build"
 $DistDir  = Join-Path $Root "dist"
-$QtDir    = Join-Path $Root "third_party\Qt\6.5.3\msvc2019_64"
-$VsDevCmd = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-$CmakeExe = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
-$NinjaExe = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+$QtDir    = Join-Path $Root "third_party\Qt\6.8.3\msvc2022_64"
 
-Write-Host "=== Configuring & Building OpenRemote (Release, MSVC 2019 + Qt 6.5.3) ===" -ForegroundColor Cyan
+# The newest Visual Studio (or its Build Tools) with the C++ compiler; it brings CMake and Ninja along
+$VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if (-not (Test-Path $VsWhere)) { throw "Visual Studio Build Tools are not installed" }
+$VsDir = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
+if (-not $VsDir) { throw "No Visual Studio with the C++ compiler and CMake found" }
+$VsDevCmd = Join-Path $VsDir "VC\Auxiliary\Build\vcvars64.bat"
+$CmakeExe = Join-Path $VsDir "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+$NinjaExe = Join-Path $VsDir "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+
+# A build folder set up by another Visual Studio has to be configured from scratch
+$Fresh = ""
+$Cache = Join-Path $BuildDir "CMakeCache.txt"
+if ((Test-Path $Cache) -and -not (Select-String -Path $Cache -SimpleMatch -Quiet -Pattern ("CMAKE_LINKER:FILEPATH=" + $VsDir.Replace("\", "/") + "/"))) { $Fresh = "--fresh" }
+
+Write-Host "=== Configuring & Building OpenRemote (Release, $VsDir) ===" -ForegroundColor Cyan
 
 $BuildNum = "0"
 $ShortSha = "local"
@@ -26,7 +37,7 @@ $batContent = @"
 set VSLANG=1033
 call "$VsDevCmd"
 if errorlevel 1 exit /b 1
-"$CmakeExe" -S "$Root" -B "$BuildDir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="$NinjaExe" -DCMAKE_PREFIX_PATH="$QtDir" -DOPENREMOTE_BUILD_NUMBER=$BuildNum -DOPENREMOTE_GIT_COMMIT=$ShortSha
+"$CmakeExe" $Fresh -S "$Root" -B "$BuildDir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="$NinjaExe" -DCMAKE_PREFIX_PATH="$QtDir" -DOPENREMOTE_BUILD_NUMBER=$BuildNum -DOPENREMOTE_GIT_COMMIT=$ShortSha
 if errorlevel 1 exit /b 1
 "$CmakeExe" --build "$BuildDir" --parallel
 if errorlevel 1 exit /b 1

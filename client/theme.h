@@ -254,7 +254,7 @@ public:
             if (widget && widget->property("_or_anim_hooked").toBool()) {
                 t = widget->property("_or_check_t").toDouble();
             }
-            t = std::max(0.0, std::min(1.0, t));
+            t = std::clamp(t, 0.0, 1.0);
 
             // 1. Background fill smoothly fades white -> blue (#2B75F3) over t in [0, 0.55]
             double bg_t = std::min(1.0, t / 0.55);

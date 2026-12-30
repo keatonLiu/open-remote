@@ -1,5 +1,6 @@
 #include "remote_host.h"
 
+#include "clock.h"
 #include "fec_xor.h"
 #include "input_injector.h"
 #include "logger.h"
@@ -23,17 +24,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <iterator>
+#include <optional>
 
 namespace openremote {
-
-namespace {
-
-int64_t NowMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-} // namespace
 
 RemoteHost::RemoteHost() = default;
 
@@ -100,8 +94,8 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
 
     transport_ = transport;
     on_clipboard_ = std::move(on_clipboard);
-    target_fps_.store(std::max<uint32_t>(10, std::min<uint32_t>(120, cfg.target_fps)));
-    target_bitrate_kbps_.store(std::max<uint32_t>(1000, std::min<uint32_t>(60000, cfg.target_bitrate_kbps)));
+    target_fps_.store(std::clamp<uint32_t>(cfg.target_fps, 10, 120));
+    target_bitrate_kbps_.store(std::clamp<uint32_t>(cfg.target_bitrate_kbps, 1000, 60000));
     max_width_.store(cfg.max_width);
     max_height_.store(cfg.max_height);
     view_width_.store(0);
@@ -144,22 +138,19 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
         nack_rtx_sent_ = 0;
     }
 
-    svc_channel_.Reset(transport_, [this](uint8_t svc_id, uint8_t op, uint32_t stream_id,
-                                          const uint8_t* data, size_t len) {
-        host_services_.OnMessage(svc_id, op, stream_id, data, len);
+    svc_channel_.Reset(transport_, [this](uint8_t svc_id, uint8_t op, uint32_t stream_id, Bytes data) {
+        host_services_.OnMessage(svc_id, op, stream_id, data);
     });
     host_services_.AttachChannel(&svc_channel_);
 
     if (!transport_->StartSession(ROLE_HOST, peer,
-            [this](const UdpHeader& hdr, const uint8_t* payload, size_t len) {
-                OnPacket(hdr, payload, len);
-            })) {
+            [this](const UdpHeader& hdr, Bytes payload) { OnPacket(hdr, payload); })) {
         capturer_.Shutdown();
         return false;
     }
 
-    audio_.Start([this, transport](uint8_t type, const void* data, size_t len) {
-        transport->SendAppPacket(type, FLAG_NONE, data, static_cast<uint16_t>(len), pkt_seq_.fetch_add(1));
+    audio_.Start([this, transport](uint8_t type, Bytes data) {
+        transport->SendAppPacket(type, FLAG_NONE, data, pkt_seq_.fetch_add(1));
     }, cfg.allow_input);
     running_.store(true);
     cursor_resend_.store(true);
@@ -196,6 +187,11 @@ void RemoteHost::Stop() {
     encoder_.Shutdown();
     capturer_.Shutdown();
     capture_ready_.store(false);
+    ForgetSentFrames();
+}
+
+// Fragments of another picture size or display must not be sent again
+void RemoteHost::ForgetSentFrames() {
     std::lock_guard<std::mutex> lk(cache_mtx_);
     sent_cache_.clear();
 }
@@ -210,16 +206,12 @@ void RemoteHost::SetPrivacyScreen(bool enable) {
 
 void RemoteHost::SendUpdateState(uint8_t phase, uint8_t percent) {
     if (!running_.load() || !transport_) return;
-    HostUpdatePayload pay{};
-    pay.phase = phase;
-    pay.percent = percent;
-    transport_->SendAppPacket(PKT_HOST_UPDATE, FLAG_NONE, &pay, sizeof(pay), pkt_seq_.fetch_add(1));
+    Send(PKT_HOST_UPDATE, BytesOf(HostUpdatePayload{.phase = phase, .percent = percent}));
 }
 
 void RemoteHost::SendClipboard(const std::string& utf8_text) {
     if (!running_.load() || !transport_ || utf8_text.empty()) return;
-    uint16_t len = static_cast<uint16_t>(std::min<size_t>(utf8_text.size(), kMaxUdpPayload));
-    transport_->SendAppPacket(PKT_CLIPBOARD, FLAG_NONE, utf8_text.data(), len, pkt_seq_.fetch_add(1));
+    Send(PKT_CLIPBOARD, BytesOf(utf8_text).first(std::min<size_t>(utf8_text.size(), kMaxUdpPayload)));
 }
 
 void RemoteHost::SendDisplayList() {
@@ -234,19 +226,18 @@ void RemoteHost::SendDisplayList() {
     if (virtual_display_.IsActive()) pay.flags |= 0x02;
 #endif
     for (uint8_t i = 0; i < pay.count; ++i) {
-        pay.displays[i].index = i;
-        pay.displays[i].is_primary = list[i].is_primary ? 1 : 0;
-        pay.displays[i].width = static_cast<uint16_t>(list[i].width);
-        pay.displays[i].height = static_cast<uint16_t>(list[i].height);
-        pay.displays[i].left = static_cast<int16_t>(std::clamp<int32_t>(list[i].left, -32768, 32767));
-        pay.displays[i].top = static_cast<int16_t>(std::clamp<int32_t>(list[i].top, -32768, 32767));
-        pay.displays[i].display_id = list[i].display_id;
-        if (!list[i].name.empty()) {
-            std::strncpy(pay.displays[i].name, list[i].name.c_str(), sizeof(pay.displays[i].name) - 1);
-            pay.displays[i].name[sizeof(pay.displays[i].name) - 1] = '\0';
-        }
+        const DisplayRect& from = list[i];
+        DisplayInfoWire& to = pay.displays[i];
+        to.index = i;
+        to.is_primary = from.is_primary ? 1 : 0;
+        to.width = static_cast<uint16_t>(from.width);
+        to.height = static_cast<uint16_t>(from.height);
+        to.left = static_cast<int16_t>(std::clamp<int32_t>(from.left, -32768, 32767));
+        to.top = static_cast<int16_t>(std::clamp<int32_t>(from.top, -32768, 32767));
+        to.display_id = from.display_id;
+        CopyText(to.name, from.name);
     }
-    transport_->SendAppPacket(PKT_DISPLAY_LIST, FLAG_NONE, &pay, sizeof(pay), pkt_seq_.fetch_add(1));
+    Send(PKT_DISPLAY_LIST, BytesOf(pay));
 }
 
 void RemoteHost::SendPrivacyState() {
@@ -254,7 +245,7 @@ void RemoteHost::SendPrivacyState() {
     PrivacyScreenPayload pay{};
     pay.enable = privacy_screen_.IsEnabled() ? 1 : 0;
     pay.supported = privacy_screen_.IsSupported() ? 1 : 0;
-    transport_->SendAppPacket(PKT_PRIVACY_STATE, FLAG_NONE, &pay, sizeof(pay), pkt_seq_.fetch_add(1));
+    Send(PKT_PRIVACY_STATE, BytesOf(pay));
 }
 
 void RemoteHost::SendStreamMeta() {
@@ -264,25 +255,26 @@ void RemoteHost::SendStreamMeta() {
     meta.codec_type = encoder_.CodecType(); // 1=H264, 2=H265
 #ifdef _WIN32
     meta.capture_type = capturer_.UsingDxgi() ? CAPTURE_DXGI : CAPTURE_GDI;
-    std::strncpy(meta.host_os, "Windows 64-bit", sizeof(meta.host_os) - 1);
+    CopyText(meta.host_os, "Windows 64-bit");
 #elif defined(__APPLE__)
     meta.capture_type = CAPTURE_SCK;
-    std::strncpy(meta.host_os, "macOS Universal", sizeof(meta.host_os) - 1);
+    CopyText(meta.host_os, "macOS Universal");
 #else
     meta.capture_type = CAPTURE_GDI;
-    std::strncpy(meta.host_os, "Linux 64-bit", sizeof(meta.host_os) - 1);
+    CopyText(meta.host_os, "Linux 64-bit");
 #endif
-    std::strncpy(meta.host_version, kOpenRemoteVersion, sizeof(meta.host_version) - 1);
-    transport_->SendAppPacket(PKT_STREAM_META, FLAG_NONE, &meta, sizeof(meta), pkt_seq_.fetch_add(1));
+    CopyText(meta.host_version, kOpenRemoteVersion);
+    Send(PKT_STREAM_META, BytesOf(meta));
 }
 
 // A little per frame, about 2 Mbps, so that the stream does not notice
 void RemoteHost::SendWallpaperPiece(int64_t now_ms) {
     if (wallpaper_from_ms_ == 0) wallpaper_from_ms_ = now_ms + 1500;
     if (now_ms < wallpaper_from_ms_ || svc_channel_.InFlightCount() > 24) return;
-    const size_t n = std::min<size_t>(4 * 1100, wallpaper_jpeg_.size() - wallpaper_sent_);
-    if (!svc_channel_.Send(SVC_WALLPAPER, 0, static_cast<uint32_t>(wallpaper_jpeg_.size()), wallpaper_jpeg_.data() + wallpaper_sent_, n)) return;
-    wallpaper_sent_ += n;
+    const Bytes left = Bytes(wallpaper_jpeg_).subspan(wallpaper_sent_);
+    const Bytes piece = left.first(std::min<size_t>(4 * 1100, left.size()));
+    if (!svc_channel_.Send(SVC_WALLPAPER, 0, static_cast<uint32_t>(wallpaper_jpeg_.size()), piece)) return;
+    wallpaper_sent_ += piece.size();
     if (wallpaper_sent_ == wallpaper_jpeg_.size()) Logf("Host", "Sent the wallpaper (%zu bytes)", wallpaper_sent_);
 }
 
@@ -337,35 +329,28 @@ void RemoteHost::PollAndSendCursorShape() {
     if (force || visible != last_visible || shape != last_shape) {
         last_visible = visible;
         last_shape = shape;
-        CursorShapePayload cp{};
-        cp.visible = visible;
-        cp.std_shape = shape;
-        transport_->SendAppPacket(PKT_CURSOR_SHAPE, FLAG_NONE, &cp, sizeof(cp), pkt_seq_.fetch_add(1));
+        Send(PKT_CURSOR_SHAPE, BytesOf(CursorShapePayload{.visible = visible, .std_shape = shape}));
     }
 }
 
-void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len) {
+void RemoteHost::OnPacket(const UdpHeader& hdr, Bytes payload) {
     switch (hdr.type) {
     case PKT_INPUT_EVENT: {
-        if (allow_input_.load() && len >= sizeof(InputEventPayload)) {
-            // Deduplicate redundant UDP copies of critical mouse/key edges by hdr.seq!
-            if (hdr.seq != 0) {
-                std::lock_guard<std::mutex> lk(input_dedup_mtx_);
-                for (uint32_t s : recent_input_seqs_) {
-                    if (s == hdr.seq) return;
-                }
-                recent_input_seqs_[recent_input_pos_] = hdr.seq;
-                recent_input_pos_ = (recent_input_pos_ + 1) % 32;
-            }
-            InputEventPayload ev{};
-            std::memcpy(&ev, payload, sizeof(ev));
-            DisplayRect r{};
-            {
-                std::lock_guard<std::mutex> lk(rect_mtx_);
-                r = active_rect_;
-            }
-            InputInjector::Inject(ev, r);
+        const auto ev = ReadAs<InputEventPayload>(payload);
+        if (!ev || !allow_input_.load()) break;
+        // Deduplicate redundant UDP copies of critical mouse/key edges by hdr.seq!
+        if (hdr.seq != 0) {
+            std::lock_guard<std::mutex> lk(input_dedup_mtx_);
+            if (std::ranges::contains(recent_input_seqs_, uint32_t{hdr.seq})) return;
+            recent_input_seqs_[recent_input_pos_] = hdr.seq;
+            recent_input_pos_ = (recent_input_pos_ + 1) % std::size(recent_input_seqs_);
         }
+        DisplayRect r{};
+        {
+            std::lock_guard<std::mutex> lk(rect_mtx_);
+            r = active_rect_;
+        }
+        InputInjector::Inject(*ev, r);
         break;
     }
     case PKT_REQUEST_IDR: {
@@ -381,97 +366,40 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
         }
         break;
     }
-    case PKT_SWITCH_DISPLAY: {
-        if (len >= sizeof(SwitchDisplayPayload)) {
-            if (hdr.seq != 0 && hdr.seq == last_switch_seq_.load()) {
-                break; // Deduplicate redundant UDP copy
-            }
-            if (hdr.seq != 0) last_switch_seq_.store(hdr.seq);
-            SwitchDisplayPayload sp{};
-            std::memcpy(&sp, payload, sizeof(sp));
+    case PKT_SWITCH_DISPLAY:
+        if (const auto sp = ReadAs<SwitchDisplayPayload>(payload)) {
+            if (hdr.seq != 0 && last_switch_seq_.exchange(hdr.seq) == hdr.seq) break; // redundant UDP copy
             Logf("Host", "RX PKT_SWITCH_DISPLAY idx=%u id=%u seq=%u (current_idx=%d current_id=%u)",
-                 sp.display_index, sp.display_id, hdr.seq,
+                 sp->display_index, sp->display_id, hdr.seq,
                  capturer_.ActiveOutputIndex(), capturer_.ActiveDisplayId());
-            pending_display_focus_.store(sp.take_focus != 0);
-            pending_display_switch_id_.store(sp.display_id);
-            pending_display_switch_.store(static_cast<int>(sp.display_index));
+            pending_display_focus_.store(sp->take_focus != 0);
+            pending_display_switch_id_.store(sp->display_id);
+            pending_display_switch_.store(sp->display_index);
         }
         break;
-    }
-    case PKT_VIRTUAL_DISPLAY: {
-        if (len >= sizeof(VirtualDisplayPayload)) {
-            VirtualDisplayPayload vp{};
-            std::memcpy(&vp, payload, sizeof(vp));
-            pending_virtual_w_.store(vp.width ? vp.width : 1920);
-            pending_virtual_h_.store(vp.height ? vp.height : 1080);
-            pending_virtual_disp_cmd_.store(vp.enable ? 1 : 0);
+    case PKT_VIRTUAL_DISPLAY:
+        if (const auto vp = ReadAs<VirtualDisplayPayload>(payload)) {
+            pending_virtual_w_.store(vp->width ? vp->width : 1920);
+            pending_virtual_h_.store(vp->height ? vp->height : 1080);
+            pending_virtual_disp_cmd_.store(vp->enable ? 1 : 0);
         }
         break;
-    }
-    case PKT_PRIVACY_SCREEN: {
-        if (len >= sizeof(PrivacyScreenPayload)) {
-            PrivacyScreenPayload pp{};
-            std::memcpy(&pp, payload, sizeof(pp));
-            pending_privacy_cmd_.store(pp.enable ? 1 : 0);
-        }
+    case PKT_PRIVACY_SCREEN:
+        if (const auto pp = ReadAs<PrivacyScreenPayload>(payload)) pending_privacy_cmd_.store(pp->enable ? 1 : 0);
         break;
-    }
-    case PKT_AUDIO_CONFIG: {
-        if (len >= sizeof(AudioConfigPayload)) {
-            AudioConfigPayload cfg{};
-            std::memcpy(&cfg, payload, sizeof(cfg));
-            audio_.OnConfig(cfg);
-        }
+    case PKT_AUDIO_CONFIG:
+        if (const auto cfg = ReadAs<AudioConfigPayload>(payload)) audio_.OnConfig(*cfg);
         break;
-    }
-    case PKT_VIDEO_ACK: {
-        if (len >= sizeof(VideoAckPayload)) {
-            VideoAckPayload ack{};
-            std::memcpy(&ack, payload, sizeof(ack));
-            rate_ctl_.OnFrameAck(ack.frame_id, NowMs());
-        }
+    case PKT_VIDEO_ACK:
+        if (const auto ack = ReadAs<VideoAckPayload>(payload)) rate_ctl_.OnFrameAck(ack->frame_id, NowMs());
         break;
-    }
-    case PKT_VIDEO_NACK: {
-        if (len < sizeof(VideoNackHeader)) break;
-        VideoNackHeader nh{};
-        std::memcpy(&nh, payload, sizeof(nh));
-        size_t max_items = (len - sizeof(VideoNackHeader)) / sizeof(uint16_t);
-        uint16_t count = static_cast<uint16_t>(std::min<size_t>(nh.missing_count, max_items));
-        if (count == 0) break;
-
-        std::vector<std::vector<uint8_t>> to_resend;
-        bool is_kf = false;
-        {
-            std::lock_guard<std::mutex> lk(cache_mtx_);
-            for (const auto& entry : sent_cache_) {
-                if (entry.frame_id == nh.frame_id) {
-                    is_kf = entry.is_keyframe;
-                    const auto* indices = reinterpret_cast<const uint16_t*>(payload + sizeof(VideoNackHeader));
-                    for (uint16_t i = 0; i < count; ++i) {
-                        uint16_t idx = indices[i];
-                        if (idx < entry.raw_frag_payloads.size()) {
-                            to_resend.push_back(entry.raw_frag_payloads[idx]);
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        for (const auto& p : to_resend) {
-            uint8_t flags = FLAG_RTX | (is_kf ? FLAG_KEYFRAME : 0);
-            transport_->SendAppPacket(PKT_VIDEO_FRAG, flags, p.data(), static_cast<uint16_t>(p.size()), pkt_seq_.fetch_add(1));
-        }
-        if (!to_resend.empty()) {
-            std::lock_guard<std::mutex> lk(stats_mtx_);
-            nack_rtx_sent_ += to_resend.size();
-        }
+    case PKT_VIDEO_NACK:
+        if (const auto nack = ReadAs<VideoNackHeader>(payload)) ResendFragments(*nack, payload.subspan(sizeof(*nack)));
         break;
-    }
-    case PKT_QOS_CONFIG: {
-        if (len >= kQosConfigMinSize) {
+    case PKT_QOS_CONFIG:
+        if (payload.size() >= kQosConfigMinSize) { // older viewers send less than the whole struct
             QosConfigPayload qc{};
-            std::memcpy(&qc, payload, std::min<size_t>(len, sizeof(qc)));
+            std::memcpy(&qc, payload.data(), std::min(payload.size(), sizeof(qc)));
             {
                 std::lock_guard<std::mutex> lk(qos_mtx_);
                 pending_qos_ = qc;
@@ -481,24 +409,37 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
                  qc.target_bitrate_kbps, qc.target_fps, qc.max_width, qc.max_height, qc.fec_enabled, qc.codec_type);
         }
         break;
-    }
-    case PKT_CLIPBOARD: {
-        if (on_clipboard_ && len > 0) {
-            on_clipboard_(std::string(reinterpret_cast<const char*>(payload), len));
-        }
+    case PKT_CLIPBOARD:
+        if (on_clipboard_ && !payload.empty()) on_clipboard_(std::string(TextOf(payload)));
         break;
-    }
-    case PKT_SVC_DATA: {
-        svc_channel_.OnDataPacket(payload, len);
+    case PKT_SVC_DATA:
+        svc_channel_.OnDataPacket(payload);
         break;
-    }
-    case PKT_SVC_ACK: {
-        svc_channel_.OnAckPacket(payload, len);
+    case PKT_SVC_ACK:
+        svc_channel_.OnAckPacket(payload);
         break;
-    }
     default:
         break;
     }
+}
+
+void RemoteHost::ResendFragments(const VideoNackHeader& nack, Bytes indices) {
+    std::vector<std::vector<uint8_t>> resend;
+    uint8_t flags = FLAG_RTX;
+    {
+        std::lock_guard<std::mutex> lk(cache_mtx_);
+        const auto frame = std::ranges::find(sent_cache_, uint32_t{nack.frame_id}, &SentFrameCache::frame_id);
+        if (frame == sent_cache_.end()) return;
+        if (frame->is_keyframe) flags |= FLAG_KEYFRAME;
+        for (size_t i = 0; i < nack.missing_count; ++i) {
+            const auto idx = ReadAs<uint16_t>(indices, i * sizeof(uint16_t));
+            if (!idx) break;
+            if (*idx < frame->raw_frag_payloads.size()) resend.push_back(frame->raw_frag_payloads[*idx]);
+        }
+    }
+    for (const auto& pkt : resend) Send(PKT_VIDEO_FRAG, pkt, flags);
+    std::lock_guard<std::mutex> lk(stats_mtx_);
+    nack_rtx_sent_ += resend.size();
 }
 
 bool RemoteHost::EncodeCaptured(const CapturedFrame& cap, bool force_keyframe,
@@ -545,103 +486,86 @@ double RemoteHost::ChangedShare(const CapturedFrame& cap) {
 }
 
 void RemoteHost::SendEncodedFrame(
-    uint32_t frame_id, const std::vector<uint8_t>& annexb,
+    uint32_t frame_id, Bytes annexb,
     bool is_keyframe, uint32_t width, uint32_t height,
     uint64_t capture_ts_us, uint16_t encode_ms)
 {
-    const size_t max_chunk = kMaxUdpPayload - sizeof(VideoFragHeader);
-    uint16_t frag_count = static_cast<uint16_t>((annexb.size() + max_chunk - 1) / max_chunk);
+    constexpr size_t kMaxChunk = kMaxUdpPayload - sizeof(VideoFragHeader);
+    const auto frag_count = static_cast<uint16_t>((annexb.size() + kMaxChunk - 1) / kMaxChunk);
     if (frag_count == 0) return;
     rate_ctl_.OnFrameSent(frame_id, annexb.size(), NowMs());
 
-    SentFrameCache cache_entry;
-    cache_entry.frame_id = frame_id;
-    cache_entry.is_keyframe = is_keyframe;
+    SentFrameCache cache_entry{.frame_id = frame_id, .is_keyframe = is_keyframe};
     cache_entry.raw_frag_payloads.reserve(frag_count);
+    std::vector<Bytes> chunks;
+    chunks.reserve(frag_count);
 
-    std::vector<const uint8_t*> chunk_ptrs;
-    std::vector<uint16_t> chunk_lens;
-    chunk_ptrs.reserve(frag_count);
-    chunk_lens.reserve(frag_count);
-
-    uint8_t base_flags = is_keyframe ? FLAG_KEYFRAME : FLAG_NONE;
+    const uint8_t base_flags = is_keyframe ? FLAG_KEYFRAME : FLAG_NONE;
+    const auto codec_id = static_cast<uint16_t>(encoder_.CodecType() | (encoder_.IsFullRange() ? 0x0100u : 0u));
     const auto pace_start = std::chrono::steady_clock::now();
 
     for (uint16_t i = 0; i < frag_count; ++i) {
-        size_t offset = static_cast<size_t>(i) * max_chunk;
-        uint16_t clen = static_cast<uint16_t>(std::min(max_chunk, annexb.size() - offset));
+        const size_t offset = i * kMaxChunk;
+        const Bytes chunk = annexb.subspan(offset, std::min(kMaxChunk, annexb.size() - offset));
+        chunks.push_back(chunk);
 
-        VideoFragHeader fh{};
-        fh.frame_id = frame_id;
-        fh.frag_idx = i;
-        fh.frag_count = frag_count;
-        fh.width = static_cast<uint16_t>(width);
-        fh.height = static_cast<uint16_t>(height);
-        fh.frame_size = static_cast<uint32_t>(annexb.size());
-        fh.capture_ts_us = capture_ts_us;
-        fh.encode_ms = encode_ms;
-        fh.codec_id = static_cast<uint16_t>(encoder_.CodecType() | (encoder_.IsFullRange() ? 0x0100u : 0u));
-
-        std::vector<uint8_t> pkt(sizeof(VideoFragHeader) + clen);
-        std::memcpy(pkt.data(), &fh, sizeof(VideoFragHeader));
-        std::memcpy(pkt.data() + sizeof(VideoFragHeader), annexb.data() + offset, clen);
-
-        transport_->SendAppPacket(PKT_VIDEO_FRAG, base_flags, pkt.data(), static_cast<uint16_t>(pkt.size()), pkt_seq_.fetch_add(1));
+        std::vector<uint8_t> pkt;
+        pkt.reserve(sizeof(VideoFragHeader) + chunk.size());
+        Append(pkt, VideoFragHeader{
+            .frame_id = frame_id,
+            .frag_idx = i,
+            .frag_count = frag_count,
+            .width = static_cast<uint16_t>(width),
+            .height = static_cast<uint16_t>(height),
+            .frame_size = static_cast<uint32_t>(annexb.size()),
+            .capture_ts_us = capture_ts_us,
+            .encode_ms = encode_ms,
+            .codec_id = codec_id,
+        });
+        Append(pkt, chunk);
+        Send(PKT_VIDEO_FRAG, pkt, base_flags);
+        cache_entry.raw_frag_payloads.push_back(std::move(pkt));
 
         // Pace large frames at 2.5x the current rate (at least 30 Mbps): a burst overflows router queues
         if (frag_count > 16 && ((i + 1) & 7) == 0 && (i + 1) < frag_count) {
             const double kbps = std::max(30000.0, rate_ctl_.RateKbps() * 2.5);
             const auto due = pace_start + std::chrono::microseconds(
-                static_cast<int64_t>((offset + clen) * 8000.0 / kbps));
+                static_cast<int64_t>((offset + chunk.size()) * 8000.0 / kbps));
             if (due - std::chrono::steady_clock::now() > std::chrono::microseconds(1500)) {
                 std::this_thread::sleep_until(due);
             }
         }
-
-        cache_entry.raw_frag_payloads.push_back(std::move(pkt));
-        chunk_ptrs.push_back(annexb.data() + offset);
-        chunk_lens.push_back(clen);
     }
 
-    if (fec_enabled_.load() && frag_count >= 2) {
-        for (uint16_t start = 0; start < frag_count; start += kFecGroupSize) {
-            uint16_t cnt = static_cast<uint16_t>(std::min<uint32_t>(kFecGroupSize, frag_count - start));
-            if (cnt < 2) break;
-            std::vector<const uint8_t*> g_ptrs(chunk_ptrs.begin() + start, chunk_ptrs.begin() + start + cnt);
-            std::vector<uint16_t> g_lens(chunk_lens.begin() + start, chunk_lens.begin() + start + cnt);
-            auto parity = BuildXorFecParity(g_ptrs, g_lens, start);
+    if (fec_enabled_.load()) {
+        for (size_t start = 0; start + 1 < chunks.size(); start += kFecGroupSize) { // no parity for a single one
+            const auto group = std::span(chunks).subspan(start, std::min<size_t>(kFecGroupSize, chunks.size() - start));
+            const FecParityPacket parity = BuildXorFecParity(group, static_cast<uint16_t>(start));
 
-            if (sizeof(VideoFecHeader) + sizeof(uint16_t) + parity.parity_data.size() <= 1450) {
-                VideoFecHeader fech{};
-                fech.frame_id = frame_id;
-                fech.group_start_idx = start;
-                fech.group_count = cnt;
-                fech.frag_count = frag_count;
-                fech.max_frag_len = parity.max_frag_len;
-                fech.width = static_cast<uint16_t>(width);
-                fech.height = static_cast<uint16_t>(height);
-                fech.frame_size = static_cast<uint32_t>(annexb.size());
-                fech.capture_ts_us = capture_ts_us;
-                fech.encode_ms = encode_ms;
-                fech.codec_id = static_cast<uint16_t>(encoder_.CodecType() | (encoder_.IsFullRange() ? 0x0100u : 0u));
-
-                std::vector<uint8_t> fpkt(sizeof(VideoFecHeader) + sizeof(uint16_t) + parity.parity_data.size());
-                std::memcpy(fpkt.data(), &fech, sizeof(VideoFecHeader));
-                std::memcpy(fpkt.data() + sizeof(VideoFecHeader), &parity.xor_len, sizeof(uint16_t));
-                std::memcpy(fpkt.data() + sizeof(VideoFecHeader) + sizeof(uint16_t),
-                            parity.parity_data.data(), parity.parity_data.size());
-                transport_->SendAppPacket(PKT_VIDEO_FEC, base_flags, fpkt.data(), static_cast<uint16_t>(fpkt.size()), pkt_seq_.fetch_add(1));
-            }
+            std::vector<uint8_t> pkt;
+            pkt.reserve(sizeof(VideoFecHeader) + sizeof(parity.xor_len) + parity.parity_data.size());
+            Append(pkt, VideoFecHeader{
+                .frame_id = frame_id,
+                .group_start_idx = parity.group_start_idx,
+                .group_count = parity.group_count,
+                .frag_count = frag_count,
+                .max_frag_len = parity.max_frag_len,
+                .width = static_cast<uint16_t>(width),
+                .height = static_cast<uint16_t>(height),
+                .frame_size = static_cast<uint32_t>(annexb.size()),
+                .capture_ts_us = capture_ts_us,
+                .encode_ms = encode_ms,
+                .codec_id = codec_id,
+            });
+            Append(pkt, parity.xor_len);
+            Append(pkt, parity.parity_data);
+            if (pkt.size() <= 1450) Send(PKT_VIDEO_FEC, pkt, base_flags);
         }
     }
 
-    {
-        std::lock_guard<std::mutex> lk(cache_mtx_);
-        sent_cache_.push_back(std::move(cache_entry));
-        while (sent_cache_.size() > 64) {
-            sent_cache_.pop_front();
-        }
-    }
+    std::lock_guard<std::mutex> lk(cache_mtx_);
+    sent_cache_.push_back(std::move(cache_entry));
+    while (sent_cache_.size() > 64) sent_cache_.pop_front();
 }
 
 void RemoteHost::SendHostStatus(uint8_t state) {
@@ -652,7 +576,7 @@ void RemoteHost::SendHostStatus(uint8_t state) {
         pay.down_seconds = static_cast<uint16_t>(
             std::min<int64_t>(65535, (NowMs() - capture_down_since_ms_) / 1000));
     }
-    transport_->SendAppPacket(PKT_HOST_STATUS, FLAG_NONE, &pay, sizeof(pay), pkt_seq_.fetch_add(1));
+    Send(PKT_HOST_STATUS, BytesOf(pay));
 }
 
 // Brings capture up, and back up after any failure, for as long as the session lives. Returns true when the
@@ -718,10 +642,7 @@ bool RemoteHost::EnsureCapture() {
 
     Logf("Host", "Capture ready after %d attempt(s), %lld ms", capture_attempts_,
          static_cast<long long>(NowMs() - capture_down_since_ms_));
-    {
-        std::lock_guard<std::mutex> lk(cache_mtx_);
-        sent_cache_.clear();
-    }
+    ForgetSentFrames();
     capture_ready_.store(true);
     force_idr_.store(true);
     SendDisplayList();
@@ -768,6 +689,21 @@ void RemoteHost::StreamLoop() {
         applied_quality = quality;
         encoder_.SetDynamicRate(kbps, quality);
     };
+    // Returns how long encoding took in ms, or nothing if the encoder skipped the picture
+    auto send_picture = [&](const CapturedFrame& picture, bool force_keyframe) -> std::optional<uint16_t> {
+        const int64_t t0 = NowMs();
+        bool is_kf = false;
+        if (!EncodeCaptured(picture, force_keyframe, encoded, is_kf)) return std::nullopt;
+        const auto enc_ms = static_cast<uint16_t>(std::clamp<int64_t>(NowMs() - t0, 0, 65535));
+        SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), picture.capture_ts_us, enc_ms);
+        last_sent_ms = NowMs();
+        return enc_ms;
+    };
+    auto count_picture = [&](uint16_t enc_ms) {
+        stat_frames++;
+        stat_bytes += encoded.size();
+        stat_encode_ms_sum += enc_ms;
+    };
 
     while (running_.load()) {
         if (!EnsureCapture()) {
@@ -785,10 +721,7 @@ void RemoteHost::StreamLoop() {
             last_static_cap.Clear();
             cap.Clear();
             refine_passes_left = 0;
-            {
-                std::lock_guard<std::mutex> lk(cache_mtx_);
-                sent_cache_.clear();
-            }
+            ForgetSentFrames();
             ReinitEncoderForCurrentDisplay();
             applied_kbps = 0;
             SendDisplayList();
@@ -845,23 +778,13 @@ void RemoteHost::StreamLoop() {
 
             last_static_cap.Clear();
             refine_passes_left = 0;
-            {
-                std::lock_guard<std::mutex> lk(cache_mtx_);
-                sent_cache_.clear();
-            }
+            ForgetSentFrames();
             force_idr_.store(true);
 
             // Push an immediate IDR keyframe at the new resolution & quality even if screen is static!
             if (capturer_.Capture(cap, 200, true) && !cap.Empty()) {
                 last_static_cap = cap;
-                int64_t t0 = NowMs();
-                bool is_kf = false;
-                if (EncodeCaptured(cap, true, encoded, is_kf)) {
-                    uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
-                    SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
-                    last_sent_ms = NowMs();
-                    force_idr_.store(false);
-                }
+                if (send_picture(cap, true)) force_idr_.store(false);
             }
         }
 
@@ -905,10 +828,7 @@ void RemoteHost::StreamLoop() {
             cap.Clear();
             refine_passes_left = 0;
             applied_kbps = 0;
-            {
-                std::lock_guard<std::mutex> lk(cache_mtx_);
-                sent_cache_.clear();
-            }
+            ForgetSentFrames();
 
             if (capturer_.SwitchOutputById(sw_id, sw_disp >= 0 ? sw_disp : 0)) {
                 ReinitEncoderForCurrentDisplay();
@@ -925,18 +845,13 @@ void RemoteHost::StreamLoop() {
                 // Grab & push the first keyframe of the new display immediately (wait up to 250ms for fresh SCStream frame)
                 if (capturer_.Capture(cap, 250, true) && !cap.Empty()) {
                     last_static_cap = cap;
-                    int64_t t0 = NowMs();
-                    bool is_kf = false;
-                    if (EncodeCaptured(cap, true, encoded, is_kf)) {
-                        uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
-                        SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
-                        last_sent_ms = NowMs();
+                    if (const auto enc_ms = send_picture(cap, true)) {
                         force_idr_.store(false);
                         Logf("Host", "Sent immediate new-display keyframe frame_id=%u id=%u %ux%u bytes=%zu enc_ms=%u",
-                             frame_id - 1, capturer_.ActiveDisplayId(), encoder_.Width(), encoder_.Height(), encoded.size(), enc_ms);
+                             frame_id - 1, capturer_.ActiveDisplayId(), encoder_.Width(), encoder_.Height(), encoded.size(), *enc_ms);
                     }
                 } else {
-                    Logf("Host", "New-display first frame did not arrive within 120ms; will send IDR on next frame");
+                    Logf("Host", "New-display first frame did not arrive within 250ms; will send IDR on next frame");
                 }
             } else {
                 Logf("Host", "SwitchOutputById(id=%u, idx=%d) FAILED!", sw_id, sw_disp);
@@ -998,16 +913,8 @@ void RemoteHost::StreamLoop() {
             }
             apply_rate(live_kbps, cap.changed ? 64 : 88);
 
-            int64_t t0 = NowMs();
-            bool is_kf = false;
-            const bool encoded_ok = EncodeCaptured(cap, need_idr, encoded, is_kf);
-            if (encoded_ok) {
-                uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
-                SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), cap.capture_ts_us, enc_ms);
-                last_sent_ms = NowMs();
-                stat_frames++;
-                stat_bytes += encoded.size();
-                stat_encode_ms_sum += enc_ms;
+            if (const auto enc_ms = send_picture(cap, need_idr)) {
+                count_picture(*enc_ms);
                 if (cap.changed) {
                     if (perf_last_frame_ms != 0 && last_sent_ms - perf_last_frame_ms < 500) {
                         perf_gap_ms = std::max(perf_gap_ms, last_sent_ms - perf_last_frame_ms);
@@ -1021,18 +928,10 @@ void RemoteHost::StreamLoop() {
             force_idr_.store(true);
         } else if (refine_passes_left > 0 && !last_static_cap.Empty() && NowMs() >= next_refine_ms) {
             apply_rate(live_kbps, refine_passes_left > kMaxRefinePasses / 2 ? 88 : 96);
-            int64_t t0 = NowMs();
-            bool is_kf = false;
             refine_passes_left--;
-            next_refine_ms = t0 + 33;
-            if (EncodeCaptured(last_static_cap, false, encoded, is_kf)) {
-                uint16_t enc_ms = static_cast<uint16_t>(std::max<int64_t>(0, NowMs() - t0));
-                SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(),
-                                 last_static_cap.capture_ts_us, enc_ms);
-                last_sent_ms = NowMs();
-                stat_frames++;
-                stat_bytes += encoded.size();
-                stat_encode_ms_sum += enc_ms;
+            next_refine_ms = NowMs() + 33;
+            if (const auto enc_ms = send_picture(last_static_cap, false)) {
+                count_picture(*enc_ms);
                 converged_passes = (encoded.size() < 3000) ? converged_passes + 1 : 0;
                 if (converged_passes >= 2) refine_passes_left = 0;
             }
@@ -1058,8 +957,8 @@ void RemoteHost::StreamLoop() {
             hp.changed_permille = static_cast<uint16_t>(perf_share * 1000.0);
             hp.rate_kbps = rate_ctl_.RateKbps();
             hp.width = static_cast<uint16_t>(encoder_.Width());
-            std::strncpy(hp.host_version, kOpenRemoteVersion, sizeof(hp.host_version) - 1);
-            transport_->SendAppPacket(PKT_HOST_PERF, FLAG_NONE, &hp, sizeof(hp), pkt_seq_.fetch_add(1));
+            CopyText(hp.host_version, kOpenRemoteVersion);
+            Send(PKT_HOST_PERF, BytesOf(hp));
             perf_seq = cap.source_seq;
             perf_held_ms = perf_gap_ms = 0;
             perf_share = 0.0;

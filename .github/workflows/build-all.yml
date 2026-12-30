@@ -164,9 +164,24 @@ jobs:
           name: OpenRemote-macOS-arm64
           path: dist_macos/OpenRemote-macOS-arm64.dmg
 
+  build-server-linux:
+    name: Server for Linux (g++)
+    runs-on: ubuntu-22.04 # with g++ 11, the oldest one that has to do
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build the server
+        working-directory: server
+        run: g++ --version | head -1 && bash deploy_linux.sh
+
+      - name: Test the server
+        timeout-minutes: 2
+        run: python3 tests/server_test.py server/build/openremote_server
+
   publish-latest-release:
     name: Publish release of this version & update channel
-    needs: [ build-windows, build-macos-arm64 ]
+    needs: [ build-windows, build-macos-arm64, build-server-linux ]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

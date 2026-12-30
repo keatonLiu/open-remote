@@ -91,12 +91,9 @@ int main(int argc, char** argv) {
     }
 
     std::atomic<bool> fs_list_ok{false};
-    viewer.SetServiceCallback([&](uint8_t svc_id, uint8_t op, uint32_t stream_id, const uint8_t* data, size_t len) {
-        if (svc_id == SVC_FS && op == FS_LIST_RESP && stream_id == 77 && len > 10) {
-            std::string body(reinterpret_cast<const char*>(data), len);
-            if (body.find("\"items\"") != std::string::npos) {
-                fs_list_ok.store(true);
-            }
+    viewer.SetServiceCallback([&](uint8_t svc_id, uint8_t op, uint32_t stream_id, Bytes data) {
+        if (svc_id == SVC_FS && op == FS_LIST_RESP && stream_id == 77 && TextOf(data).contains("\"items\"")) {
+            fs_list_ok.store(true);
         }
     });
 

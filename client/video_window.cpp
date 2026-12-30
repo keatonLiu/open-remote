@@ -1456,8 +1456,8 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
         });
 
     viewer_.SetServiceCallback(
-        [this](uint8_t svc_id, uint8_t op, uint32_t stream_id, const uint8_t* data, size_t len) {
-            QByteArray payload(reinterpret_cast<const char*>(data), static_cast<qsizetype>(len));
+        [this](uint8_t svc_id, uint8_t op, uint32_t stream_id, Bytes data) {
+            QByteArray payload(reinterpret_cast<const char*>(data.data()), static_cast<qsizetype>(data.size()));
             QMetaObject::invokeMethod(this, [this, svc_id, op, stream_id, payload]() {
                 if (svc_id == SVC_FS && fs_dialog_) {
                     fs_dialog_->HandleServiceMessage(op, stream_id, payload);

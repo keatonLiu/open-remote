@@ -32,6 +32,10 @@
 
 namespace openremote {
 
+static Bytes BytesOf(const QByteArray& b) {
+    return {reinterpret_cast<const uint8_t*>(b.constData()), static_cast<size_t>(b.size())};
+}
+
 namespace {
 
 QString HumanSize(quint64 b) {
@@ -502,7 +506,7 @@ void FileTransferDialog::StartUpload() {
             }
             qint64 got = f.read(buf.data(), buf.size());
             if (got <= 0) break;
-            viewer_->SendServiceMessage(SVC_FS, FS_CHUNK, sid, buf.constData(), static_cast<size_t>(got));
+            viewer_->SendServiceMessage(SVC_FS, FS_CHUNK, sid, BytesOf(buf).first(static_cast<size_t>(got)));
             sent += static_cast<quint64>(got);
             qint64 now_ms = xfer_clock_.elapsed();
             if (now_ms - last_ui_ms >= 80 || sent == total) {
@@ -516,6 +520,11 @@ void FileTransferDialog::StartUpload() {
                         .arg(fname, FormatBytes(sent), FormatBytes(total)));
                 }, Qt::QueuedConnection);
             }
+        }
+        if (f.error() != QFileDevice::NoError) {
+            QMetaObject::invokeMethod(this, [this, sid]() {
+                FailTransfer(sid, QStringLiteral("读取本地文件时出错，远端的文件不完整"));
+            }, Qt::QueuedConnection);
         }
         f.close();
         if (!cancel_upload_.load() && viewer_ && viewer_->IsRunning()) {
@@ -605,7 +614,7 @@ void FileTransferDialog::HandleServiceMessage(uint8_t op, uint32_t stream_id, co
 
     if (op == FS_CHUNK && stream_id == active_dl_id_) {
         if (dl_file_ && dl_file_->isOpen()) {
-            dl_file_->write(payload);
+            if (dl_file_->write(payload) != payload.size()) return FailTransfer(stream_id, QStringLiteral("无法写入本地文件，磁盘可能已满"));
             dl_received_bytes_ += static_cast<quint64>(payload.size());
             int pct = dl_total_bytes_ > 0 ? static_cast<int>((dl_received_bytes_ * 100ull) / dl_total_bytes_) : 100;
             qint64 ms = std::max<qint64>(1, xfer_clock_.elapsed());
@@ -620,11 +629,9 @@ void FileTransferDialog::HandleServiceMessage(uint8_t op, uint32_t stream_id, co
 
     if (op == FS_DONE) {
         if (stream_id == active_dl_id_) {
-            if (dl_file_) {
-                dl_file_->flush();
-                dl_file_->close();
-                dl_file_.reset();
-            }
+            // A full disk may show only when the rest is written
+            if (dl_file_ && !dl_file_->flush()) return FailTransfer(stream_id, QStringLiteral("无法写入本地文件，磁盘可能已满"));
+            dl_file_.reset();
             active_dl_id_ = 0;
             upload_btn_->setEnabled(true);
             download_btn_->setEnabled(true);
@@ -647,23 +654,21 @@ void FileTransferDialog::HandleServiceMessage(uint8_t op, uint32_t stream_id, co
         return;
     }
 
-    if (op == FS_ERROR) {
-        QString err = QString::fromUtf8(payload);
-        if (stream_id == active_dl_id_) {
-            if (dl_file_) {
-                dl_file_->close();
-                dl_file_.reset();
-            }
-            active_dl_id_ = 0;
-        }
-        if (stream_id == active_upload_id_) {
-            cancel_upload_.store(true);
-            active_upload_id_ = 0;
-        }
-        upload_btn_->setEnabled(true);
-        download_btn_->setEnabled(true);
-        status_lbl_->setText(QStringLiteral("操作失败: %1").arg(err));
+    if (op == FS_ERROR) FailTransfer(stream_id, QString::fromUtf8(payload));
+}
+
+void FileTransferDialog::FailTransfer(uint32_t stream_id, const QString& why) {
+    if (stream_id == active_dl_id_) {
+        dl_file_.reset();
+        active_dl_id_ = 0;
     }
+    if (stream_id == active_upload_id_) {
+        cancel_upload_.store(true);
+        active_upload_id_ = 0;
+    }
+    upload_btn_->setEnabled(true);
+    download_btn_->setEnabled(true);
+    status_lbl_->setText(QStringLiteral("操作失败: %1").arg(why));
 }
 
 // ============================================================================
@@ -985,13 +990,12 @@ RemoteTerminalDialog::RemoteTerminalDialog(RemoteViewer* viewer, const QString& 
     term_edit_ = new TerminalViewEdit(this);
     connect(term_edit_, &TerminalViewEdit::inputBytesReady, this, [this](const QByteArray& b) {
         if (viewer_ && session_open_) {
-            viewer_->SendServiceMessage(SVC_TERM, TERM_DATA, term_id_, b.constData(), static_cast<size_t>(b.size()));
+            viewer_->SendServiceMessage(SVC_TERM, TERM_DATA, term_id_, BytesOf(b));
         }
     });
     connect(term_edit_, &TerminalViewEdit::terminalResized, this, [this](uint16_t cols, uint16_t rows) {
         if (viewer_ && session_open_) {
-            uint16_t sz[2] = {cols, rows};
-            viewer_->SendServiceMessage(SVC_TERM, TERM_RESIZE, term_id_, sz, sizeof(sz));
+            viewer_->SendServiceMessage(SVC_TERM, TERM_RESIZE, term_id_, BytesOf(TermSizePayload{.cols = cols, .rows = rows}));
         }
     });
     root->addWidget(term_edit_, 1);
@@ -1025,8 +1029,7 @@ void RemoteTerminalDialog::OpenShellSession() {
     term_edit_->ClearTerminal();
     state_lbl_->setText(QStringLiteral("● 已连接"));
     state_lbl_->setStyleSheet("color:#4ADE80; font-size:12px; background:transparent;");
-    uint16_t sz[2] = {100, 30};
-    viewer_->SendServiceMessage(SVC_TERM, TERM_OPEN, term_id_, sz, sizeof(sz));
+    viewer_->SendServiceMessage(SVC_TERM, TERM_OPEN, term_id_, BytesOf(TermSizePayload{.cols = 100, .rows = 30}));
     term_edit_->setFocus();
 }
 
@@ -1327,7 +1330,7 @@ void PortMappingDialog::OnNewLocalConnection(int rule_idx, QTcpSocket* sock) {
         if (!it->remote_ready) {
             it->pending_tx.append(data);
         } else if (viewer_ && viewer_->IsRunning()) {
-            viewer_->SendServiceMessage(SVC_TUNNEL, TUN_DATA, sid, data.constData(), static_cast<size_t>(data.size()));
+            viewer_->SendServiceMessage(SVC_TUNNEL, TUN_DATA, sid, BytesOf(data));
             if (it->rule_index >= 0 && it->rule_index < rules_.size()) {
                 rules_[it->rule_index].tx_bytes += static_cast<quint64>(data.size());
                 RefreshTableStats();
@@ -1373,7 +1376,7 @@ void PortMappingDialog::HandleServiceMessage(uint8_t op, uint32_t stream_id, con
             if (!it->pending_tx.isEmpty() && viewer_ && viewer_->IsRunning()) {
                 QByteArray tx = it->pending_tx;
                 it->pending_tx.clear();
-                viewer_->SendServiceMessage(SVC_TUNNEL, TUN_DATA, stream_id, tx.constData(), static_cast<size_t>(tx.size()));
+                viewer_->SendServiceMessage(SVC_TUNNEL, TUN_DATA, stream_id, BytesOf(tx));
                 if (it->rule_index >= 0 && it->rule_index < rules_.size()) {
                     rules_[it->rule_index].tx_bytes += static_cast<quint64>(tx.size());
                     RefreshTableStats();

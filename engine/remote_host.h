@@ -76,7 +76,12 @@ private:
     bool EnsureCapture();
     void SendHostStatus(uint8_t state);
     void StreamLoop();
-    void OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len);
+    void OnPacket(const UdpHeader& hdr, Bytes payload);
+    void ResendFragments(const VideoNackHeader& nack, Bytes indices);
+    void ForgetSentFrames();
+    bool Send(uint8_t type, Bytes payload, uint8_t flags = FLAG_NONE) { // one packet to the viewer
+        return transport_->SendAppPacket(type, flags, payload, pkt_seq_.fetch_add(1));
+    }
     bool ReinitEncoderForCurrentDisplay();
     bool EncodeCaptured(const CapturedFrame& cap, bool force_keyframe, std::vector<uint8_t>& out, bool& is_keyframe);
     void SendDisplayList();
@@ -85,7 +90,7 @@ private:
     void SendWallpaperPiece(int64_t now_ms);
     void PollAndSendCursorShape();
     void CursorLoop();
-    void SendEncodedFrame(uint32_t frame_id, const std::vector<uint8_t>& annexb,
+    void SendEncodedFrame(uint32_t frame_id, Bytes annexb,
                           bool is_keyframe, uint32_t width, uint32_t height,
                           uint64_t capture_ts_us, uint16_t encode_ms);
 

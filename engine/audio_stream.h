@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "audio_device.h"
+#include "bytes.h"
 #include "protocol.h"
 
 struct OpusEncoder;
@@ -17,7 +18,7 @@ struct OpusDecoder;
 
 namespace openremote {
 
-using AudioSendFn = std::function<void(uint8_t packet_type, const void* data, size_t len)>;
+using AudioSendFn = std::function<void(uint8_t packet_type, Bytes data)>;
 
 // PCM -> packets of 20 ms Opus. Every packet repeats the previous frame, so one lost packet costs nothing.
 // Sends nothing while it is silent.
@@ -44,14 +45,14 @@ public:
     AudioDecoderStream();
     ~AudioDecoderStream();
     void Reset();
-    void OnPacket(const uint8_t* data, size_t len); // network thread
-    void Read(float* out, size_t frames);           // audio thread
+    void OnPacket(Bytes data);            // network thread
+    void Read(float* out, size_t frames); // audio thread
     void SetVolume(float v) { volume_.store(v); }
     size_t BufferedMs() const;
     uint64_t Underruns() const { return underruns_.load(); }
 
 private:
-    void Decode(const uint8_t* data, int len); // data == nullptr conceals a lost frame
+    void Decode(Bytes data); // without data: conceals a lost frame
     void TrimExcess();
 
     OpusDecoder* dec_ = nullptr;
@@ -105,7 +106,7 @@ public:
     void Start(AudioSendFn send);
     void Stop();
     void Configure(bool enable, int volume_percent, bool mute_host); // any time, also before Start()
-    void OnFrame(const uint8_t* data, size_t len);
+    void OnFrame(Bytes data);
     void OnState(const AudioStatePayload& st) { host_state_.store(st.state); host_muted_.store(st.host_muted != 0); }
     // AudioHostState, or -1 while the host has not said anything (older versions never do)
     int HostState() const { return host_state_.load(); }

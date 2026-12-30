@@ -377,6 +377,11 @@ struct ReliableFrameHeader {
     uint32_t stream_id; // transfer_id / term_id / tunnel_conn_id
 };
 
+struct TermSizePayload { // TERM_OPEN, TERM_RESIZE
+    uint16_t cols;
+    uint16_t rows;
+};
+
 struct ReliableAckHeader {
     uint32_t ack_seq;   // highest contiguous msg_seq received (0 = none)
     uint32_t sack_mask; // bit i (0..31) set => ack_seq + 1 + i received
