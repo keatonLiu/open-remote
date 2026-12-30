@@ -11,8 +11,11 @@ struct PictureLimits {
     uint32_t view_w = 0, view_h = 0; // the viewer's picture area in pixels
 };
 
-// Up to here hardware encoders keep up with 60 fps in full size (an M4 Pro takes 25 ms for 3340x2160)
+// Displays with more pixels than this are scaled down to the viewer's window, except for the best preset
 constexpr uint32_t kFullSizePixels = 4500000;
+// Presets that allow this width get every pixel: an M4 Pro takes 17-21 ms for one, about 50 fps, and reducing the
+// picture here halves its colour resolution once more, which shows in coloured text
+constexpr uint32_t kEveryPixelWidth = 3840;
 
 // Size to capture a display in. Larger ones than kFullSizePixels are scaled exactly to the area the viewer shows them
 // in: scaled once, here, and then drawn pixel for pixel, text stays sharp. Nothing is ever scaled up.
@@ -24,7 +27,7 @@ inline void ComputeCaptureSize(uint32_t raw_w, uint32_t raw_h, const PictureLimi
     };
     const bool turned = lim.max_w > 0 && lim.max_h > 0 && (raw_h > raw_w) != (lim.max_h > lim.max_w);
     fit(turned ? lim.max_h : lim.max_w, turned ? lim.max_w : lim.max_h);
-    if (static_cast<uint64_t>(raw_w) * raw_h > kFullSizePixels) fit(lim.view_w, lim.view_h);
+    if (static_cast<uint64_t>(raw_w) * raw_h > kFullSizePixels && std::max(lim.max_w, lim.max_h) < kEveryPixelWidth) fit(lim.view_w, lim.view_h);
     // The encoder takes a width that is a multiple of 16 as it is; any other costs it an extra copy (4 ms at 4K).
     // Only when scaling anyway: a native-size picture must stay pixel for pixel.
     if (w != raw_w) w &= ~15u;

@@ -141,7 +141,7 @@ if(WIN32 OR APPLE)
         add_executable(OpenRemote WIN32
             ${CLIENT_COMMON_SRCS}
             engine/dxgi_capturer.cpp
-            engine/mf_h264_codec.cpp
+            engine/mf_h264_codec.cpp engine/nv12_scaler.cpp
             engine/input_injector.cpp
             engine/power_manager_win.cpp
             engine/privacy_screen_win.cpp
@@ -160,7 +160,7 @@ if(WIN32 OR APPLE)
             common/udp_transport.cpp
             engine/dxgi_capturer.cpp
             engine/host_services.cpp
-            engine/mf_h264_codec.cpp
+            engine/mf_h264_codec.cpp engine/nv12_scaler.cpp
             engine/input_injector.cpp
             engine/privacy_screen_win.cpp
             engine/remote_host.cpp
@@ -244,8 +244,12 @@ if(WIN32 OR APPLE)
         target_compile_definitions(rate_controller_test PRIVATE NOMINMAX)
 
         # Needs a real screen and GPU, so it is not run on CI
+        add_executable(picture_fit_test tests/picture_fit_test.cpp common/logger.cpp engine/mf_h264_codec.cpp engine/nv12_scaler.cpp)
+        target_include_directories(picture_fit_test PRIVATE common engine)
+        target_compile_definitions(picture_fit_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(picture_fit_test PRIVATE d3d11 dxgi user32 mfplat mfuuid wmcodecdspuuid ole32)
         add_executable(motion_session_test tests/motion_session_test.cpp common/logger.cpp common/udp_transport.cpp
-            engine/dxgi_capturer.cpp engine/host_services.cpp engine/mf_h264_codec.cpp engine/input_injector.cpp
+            engine/dxgi_capturer.cpp engine/host_services.cpp engine/mf_h264_codec.cpp engine/nv12_scaler.cpp engine/input_injector.cpp
             engine/privacy_screen_win.cpp engine/remote_host.cpp engine/remote_viewer.cpp)
         target_include_directories(motion_session_test PRIVATE common engine)
         target_compile_definitions(motion_session_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)

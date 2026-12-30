@@ -59,6 +59,7 @@ public:
 
     bool Initialize(uint32_t init_width = 1920, uint32_t init_height = 1080, uint8_t codec_type = 1);
     void ResetForStreamChange() {}
+    void SetViewSize(uint32_t, uint32_t) {} // the window scales
     void Shutdown();
 
     bool DecodeAnnexB(

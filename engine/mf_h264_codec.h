@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include "nv12_scaler.h"
 #include <d3d11.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -100,6 +102,9 @@ public:
         bool is_keyframe = false,
         bool is_full_range = false);
 
+    // The area pictures are shown in, in pixels (any thread). Bigger ones come out scaled to fit into it.
+    void SetViewSize(uint32_t w, uint32_t h) { view_size_.store(static_cast<uint64_t>(w) << 32 | h); }
+
     uint8_t CodecType() const { return codec_type_; }
     bool IsHardware() const { return is_hardware_; }
     static bool IsHevcDecoderAvailable();
@@ -113,6 +118,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d_ctx_;
     Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> dxgi_mgr_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_tex_;
+    Nv12Scaler scaler_;
+    std::atomic<uint64_t> view_size_{0};
     uint32_t staging_w_ = 0;
     uint32_t staging_h_ = 0;
     Microsoft::WRL::ComPtr<IMFTransform> mft_;

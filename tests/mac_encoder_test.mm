@@ -210,6 +210,7 @@ int main() {
         ok = Drag(1664, 1080, codec, 8000) && ok;
         ok = Drag(2080, 1344, codec, 15000) && ok;
         ok = Drag(2080, 1344, codec, 30000) && ok;
+        ok = Drag(3456, 2234, codec, 30000) && ok; // every pixel, the best preset
     }
     return ok ? 0 : 1;
 }

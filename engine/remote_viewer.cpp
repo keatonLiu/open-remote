@@ -296,9 +296,11 @@ void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
     double dec_ms = static_cast<double>(std::max<int64_t>(0, NowMs() - t0));
 
     if (decoded && out_w > 0 && out_h > 0) {
-        if (stats_.width != out_w || stats_.height != out_h || stats_.active_codec != active_codec) {
+        // What the host sent; the decoder may have fitted it to the window
+        const uint32_t pic_w = fa.width ? fa.width : out_w, pic_h = fa.height ? fa.height : out_h;
+        if (stats_.width != pic_w || stats_.height != pic_h || stats_.active_codec != active_codec) {
             Logf("Viewer", "Decoded stream changed: %ux%u -> %ux%u codec=%s (%s) frame_id=%u kf=%d",
-                 stats_.width, stats_.height, out_w, out_h,
+                 stats_.width, stats_.height, pic_w, pic_h,
                  active_codec == CODEC_H265 ? "H265" : "H264",
                  hw_dec ? "HW" : "SW",
                  fa.frame_id, fa.is_keyframe ? 1 : 0);
@@ -309,8 +311,8 @@ void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
         std::lock_guard<std::mutex> lk(stats_mtx_);
         stat_frames_++;
         stat_bytes_ += total_len;
-        stats_.width = out_w;
-        stats_.height = out_h;
+        stats_.width = pic_w;
+        stats_.height = pic_h;
         stats_.active_codec = active_codec;
         stats_.is_hw_decoder = hw_dec;
         stats_.encode_ms = fa.encode_ms;

@@ -756,6 +756,7 @@ MfH264Decoder::~MfH264Decoder() {
 }
 
 void MfH264Decoder::Shutdown() {
+    scaler_.Reset();
     if (mft_) {
         mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     }
@@ -1200,6 +1201,17 @@ bool MfH264Decoder::ExtractSampleToBgra(IMFSample* out_sample, std::vector<uint8
                 SUCCEEDED(dxgi_buf->GetSubresourceIndex(&subres))) {
                 D3D11_TEXTURE2D_DESC td{};
                 gpu_tex->GetDesc(&td);
+                const uint64_t view = view_size_.load();
+                const double fit = std::min(static_cast<double>(view >> 32) / vw, static_cast<double>(view & 0xFFFFFFFFu) / vh);
+                if (fit > 0.05 && fit < 1.0) {
+                    const uint32_t fw = std::max<uint32_t>(1, static_cast<uint32_t>(vw * fit + 0.5));
+                    const uint32_t fh = std::max<uint32_t>(1, static_cast<uint32_t>(vh * fit + 0.5));
+                    if (scaler_.Convert(d3d_dev_.Get(), d3d_ctx_.Get(), gpu_tex.Get(), subres, vw, vh, fw, fh, use_full_range, out_bgra)) {
+                        out_width = fw;
+                        out_height = fh;
+                        return true;
+                    }
+                }
                 if (!staging_tex_ || staging_w_ != td.Width || staging_h_ != td.Height) {
                     staging_tex_.Reset();
                     D3D11_TEXTURE2D_DESC sd{};

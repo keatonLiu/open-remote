@@ -75,6 +75,7 @@ public:
     void SetVirtualDisplay(bool enable, uint16_t width = 1920, uint16_t height = 1080);
     void SetPrivacyScreen(bool enable);
     void RequestKeyFrame();
+    void SetViewSize(uint32_t w, uint32_t h) { decoder_.SetViewSize(w, h); } // pixels the picture is shown in
 
     // Sound of the remote computer. Settings may be changed any time, also before Start()
     AudioReceiver& Audio() { return audio_; }

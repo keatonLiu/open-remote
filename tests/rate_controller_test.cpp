@@ -74,10 +74,10 @@ int main() {
         if (!ok) g_fail = 1;
     };
     const PictureLimits best{4096, 2304, 2560, 1344};
-    size("Retina display, maximized window", 3456, 2234, best, 2080, 1344);
-    size("Retina display, full screen", 3456, 2234, {4096, 2304, 2560, 1440}, 2224, 1440);
+    size("Retina display, best preset", 3456, 2234, best, 3456, 2234);
+    size("Retina display, 1440p preset, maximized window", 3456, 2234, {2560, 1440, 2560, 1344}, 2064, 1344);
     size("Retina display, 1080p preset", 3456, 2234, {1920, 1080, 2560, 1344}, 1664, 1080);
-    size("4K display upright", 2160, 3840, best, 752, 1344);
+    size("4K display upright, best preset", 2160, 3840, best, 2160, 3840);
     size("1440p display stays native", 2560, 1440, best, 2560, 1440);
     size("1440p display, small window", 2560, 1440, {4096, 2304, 1280, 720}, 2560, 1440);
     size("viewer without a size", 3456, 2234, {3840, 2160, 0, 0}, 3328, 2160);

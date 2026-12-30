@@ -926,7 +926,7 @@ QRectF VideoCanvasWidget::ComputeDrawRect() const {
         draw_h = height();
         draw_w = draw_h * aspect;
     }
-    // The host made it for this area, give or take the few pixels encoders round to: pixel for pixel it is sharpest
+    // Made for this area, give or take the few pixels encoders round to: pixel for pixel it is sharpest
     const double dpr = devicePixelRatioF();
     const double pic_w = frame_.width() / dpr, pic_h = frame_.height() / dpr;
     const bool exact = std::abs(draw_w - pic_w) * dpr <= 17 && std::abs(draw_h - pic_h) * dpr <= 17 &&
@@ -940,6 +940,10 @@ QRectF VideoCanvasWidget::ComputeDrawRect() const {
 void VideoCanvasWidget::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.fillRect(rect(), Qt::black);
+    if (viewer_) {
+        const QSize px = (QSizeF(size()) * devicePixelRatioF()).toSize();
+        viewer_->SetViewSize(static_cast<uint32_t>(px.width()), static_cast<uint32_t>(px.height()));
+    }
 
     QImage local;
     {
@@ -2279,7 +2283,6 @@ QSize VideoWindow::ViewPixels() const {
 }
 
 // The best preset gets every pixel of the host (up to what H.264 decoders take), others no more than the screen shows.
-// Displays that are too large for 60 fps come in the size of ViewPixels().
 QSize VideoWindow::MaxPictureSize() const {
     if (cur_bitrate_kbps_ > 18000) return QSize(4096, 2304);
     QSize preset(2560, 1440);
