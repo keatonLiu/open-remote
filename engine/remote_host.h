@@ -99,8 +99,6 @@ private:
     AudioSender audio_;
     std::thread cursor_thread_;                 // reading the cursor can take several ms: never between frames
     std::atomic<bool> cursor_resend_{false};
-    std::atomic<int64_t> last_drag_ms_{0};      // dragging or scrolling: somebody watches the motion closely
-    std::atomic<uint32_t> buttons_down_{0};
     PlatformH264Encoder encoder_;
     PlatformH264Encoder motion_encoder_; // reduced size, for motion the link cannot carry in full resolution
     uint32_t shrink_ = 1;                // 1 = full size, 2 = half, 3 = a third; stream thread only

@@ -165,8 +165,6 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
     }, cfg.allow_input);
     running_.store(true);
     cursor_resend_.store(true);
-    buttons_down_.store(0);
-    last_drag_ms_.store(0);
     stream_thread_ = std::thread(&RemoteHost::StreamLoop, this);
     cursor_thread_ = std::thread(&RemoteHost::CursorLoop, this);
     return true;
@@ -380,12 +378,6 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
             }
             InputEventPayload ev{};
             std::memcpy(&ev, payload, sizeof(ev));
-            const uint32_t bit = 1u << (ev.button & 7);
-            if (ev.event_type == INPUT_MOUSE_DOWN) buttons_down_.fetch_or(bit);
-            else if (ev.event_type == INPUT_MOUSE_UP) buttons_down_.fetch_and(~bit);
-            if (ev.event_type == INPUT_MOUSE_WHEEL || (ev.event_type == INPUT_MOUSE_MOVE && buttons_down_.load() != 0)) {
-                last_drag_ms_.store(NowMs());
-            }
             DisplayRect r{};
             {
                 std::lock_guard<std::mutex> lk(rect_mtx_);
@@ -785,12 +777,7 @@ void RemoteHost::StreamLoop() {
     constexpr uint32_t kMaxShrink = 3;
     int too_heavy = 0;
     int64_t last_big_change_ms = 0;
-
-    // The same when full-size frames really take longer to encode than the frame rate allows while someone drags or
-    // scrolls. Not for a video that merely plays: that would keep the text around it soft.
-    int motion_run = 0;
-    bool shrunk_for_drag = false;
-    double full_encode_ms = 0.0;
+    int64_t shrunk_at_ms = 0;
 
     // Numbers for PKT_HOST_PERF
     uint64_t perf_seq = 0;
@@ -1027,8 +1014,8 @@ void RemoteHost::StreamLoop() {
         }
 
         if (shrink_ > 1 && (loop_start - last_big_change_ms >= 250 ||
-                            (shrunk_for_drag && loop_start - last_drag_ms_.load() >= 1000))) {
-            set_shrink(1); // settled: now a full-size keyframe, refined by the passes below
+                            (rate_ctl_.Ample() && loop_start - shrunk_at_ms >= 1000))) {
+            set_shrink(1); // settled, or the link has recovered: now a full-size keyframe, refined by the passes below
             refine_passes_left = kMaxRefinePasses;
             converged_passes = 0;
         }
@@ -1052,16 +1039,7 @@ void RemoteHost::StreamLoop() {
                 const double share = ChangedShare(cap);
                 perf_share = std::max(perf_share, share);
                 perf_changed++;
-                if (share > 0.02) {
-                    motion_run = (NowMs() - last_big_change_ms < 200) ? motion_run + 1 : 1;
-                    last_big_change_ms = NowMs();
-                }
-                if (shrink_ == 1 && motion_run >= 2 && NowMs() - last_big_change_ms < 50 &&
-                    NowMs() - last_drag_ms_.load() < 500 && full_encode_ms > 1000.0 / fps) {
-                    set_shrink(2);
-                    shrunk_for_drag = shrink_ > 1;
-                    need_idr = force_idr_.exchange(false) || need_idr;
-                }
+                if (share > 0.02) last_big_change_ms = NowMs();
             }
             apply_rate(live_kbps, cap.changed ? 64 : 88);
 
@@ -1075,7 +1053,6 @@ void RemoteHost::StreamLoop() {
                 stat_frames++;
                 stat_bytes += encoded.size();
                 stat_encode_ms_sum += enc_ms;
-                if (shrink_ == 1 && !is_kf) full_encode_ms += (enc_ms - full_encode_ms) * 0.1;
                 if (cap.changed) {
                     if (perf_last_frame_ms != 0 && last_sent_ms - perf_last_frame_ms < 500) {
                         perf_gap_ms = std::max(perf_gap_ms, last_sent_ms - perf_last_frame_ms);
@@ -1089,9 +1066,11 @@ void RemoteHost::StreamLoop() {
                 const size_t budget = static_cast<size_t>(live_kbps) * 125 / std::min<uint32_t>(fps, 30);
                 if (!encoded_ok || encoded.size() > budget * 3 / 2) too_heavy++;
                 else if (too_heavy > 0) too_heavy--;
+                // Sharp motion is worth a few more bits. And a small change, however heavy, would be over at once.
+                if (rate_ctl_.Ample() || NowMs() - last_big_change_ms >= 250) too_heavy = 0;
                 if (too_heavy >= 4 && shrink_ < kMaxShrink) {
                     set_shrink(shrink_ + 1);
-                    shrunk_for_drag = false;
+                    shrunk_at_ms = NowMs();
                 }
             }
         } else if (need_idr) {

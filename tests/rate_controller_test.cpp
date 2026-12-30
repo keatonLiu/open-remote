@@ -7,7 +7,7 @@
 
 using openremote::LinkRateController;
 
-struct Result { double kbps; int64_t worst_ms; int held; int sent; };
+struct Result { double kbps; int64_t worst_ms; int held; int sent;  bool ample = false; };
 
 // Every frame costs what the current rate allows per 60th of a second (constant motion at `fps`).
 static Result Run(double link_kbps, uint32_t max_kbps, bool relay, bool acks, int seconds, int fps) {
@@ -40,6 +40,7 @@ static Result Run(double link_kbps, uint32_t max_kbps, bool relay, bool acks, in
         if (t > end - seconds * 500) { sum += ctl.RateKbps(); n++; }
     }
     r.kbps = n ? sum / n : 0;
+    r.ample = ctl.Ample();
     return r;
 }
 
@@ -52,14 +53,16 @@ static void Check(const char* name, const Result& r, bool ok) {
 
 int main() {
     Result r = Run(6000, 30000, true, true, 20, 60);
-    Check("6 Mbps relay, 30 Mbps wanted", r, r.kbps > 3000 && r.kbps < 8000 && r.worst_ms < 250);
+    Check("6 Mbps relay, 30 Mbps wanted", r, r.kbps > 3000 && r.kbps < 8000 && r.worst_ms < 250 && !r.ample);
     r = Run(6000, 30000, false, true, 20, 60);
-    Check("6 Mbps direct, 30 Mbps wanted", r, r.kbps > 3000 && r.kbps < 8000 && r.worst_ms < 250);
+    Check("6 Mbps direct, 30 Mbps wanted", r, r.kbps > 3000 && r.kbps < 8000 && r.worst_ms < 250 && !r.ample);
     r = Run(100000, 30000, true, true, 20, 60);
-    Check("100 Mbps relay, 60 fps", r, r.kbps > 28000 && r.worst_ms < 60);
+    Check("100 Mbps relay, 60 fps", r, r.kbps > 28000 && r.worst_ms < 60 && r.ample);
     r = Run(100000, 30000, true, true, 20, 22);
-    Check("100 Mbps relay, 22 fps", r, r.kbps > 25000 && r.worst_ms < 60);
+    Check("100 Mbps relay, 22 fps", r, r.kbps > 25000 && r.worst_ms < 60 && r.ample);
     r = Run(100000, 30000, false, false, 5, 60);
-    Check("old viewer without ACKs", r, r.kbps > 29000 && r.held == 0);
+    Check("old viewer without ACKs", r, r.kbps > 29000 && r.held == 0 && r.ample);
+    r = Run(100000, 4000, false, true, 5, 60);
+    Check("fast link, only 4 Mbps wanted", r, r.kbps > 3900 && !r.ample); // too little for sharp motion
     return g_fail;
 }

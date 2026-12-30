@@ -104,6 +104,12 @@ public:
         return static_cast<uint32_t>(rate_kbps_);
     }
 
+    // The link carries all that was asked for, and that is enough for full-size motion: no reason to blur anything
+    bool Ample() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return max_kbps_ >= 15000 && rate_kbps_ >= max_kbps_ * 0.9;
+    }
+
 private:
     static constexpr double kNoBase = 1e9;
     static constexpr int64_t kWindowMs = 500;
