@@ -28,6 +28,9 @@ struct HostSessionConfig {
     uint32_t target_bitrate_kbps = 8000;
     uint32_t max_width = 1920;
     uint32_t max_height = 1080;
+    uint32_t motion_width = 0;  // size for motion if the picture is larger, see QosConfigPayload
+    uint32_t motion_height = 0;
+    uint32_t motion_above_pixels = 4500000; // up to here encoders keep 60 fps in full size
     uint8_t  codec_type = CODEC_H264; // 1 = H.264, 2 = H.265 (HEVC)
     bool fec_enabled = true;
     bool allow_input = true;
@@ -101,7 +104,13 @@ private:
     std::atomic<bool> cursor_resend_{false};
     PlatformH264Encoder encoder_;
     PlatformH264Encoder motion_encoder_; // reduced size, for motion the link cannot carry in full resolution
-    uint32_t shrink_ = 1;                // 1 = full size, 2 = half, 3 = a third; stream thread only
+    // 1 = full size, 2 = the viewer's screen size (if that is smaller), 3 = half, 4 = a third; stream thread only
+    uint32_t shrink_ = 1;
+    uint32_t fit_w_ = 0, fit_h_ = 0;     // size of step 2, 0 = there is none
+    bool ReducedSize(uint32_t step, uint32_t& w, uint32_t& h) const;
+    std::atomic<uint32_t> motion_width_{0};
+    std::atomic<uint32_t> motion_height_{0};
+    uint32_t motion_above_pixels_ = 4500000;
     std::vector<uint8_t> change_samples_; // stream thread only
     // Share of the picture (0..1) that differs from the previous call, from a grid of sample points
     double ChangedShare(const CapturedFrame& cap);

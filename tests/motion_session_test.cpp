@@ -32,8 +32,10 @@ static void Pump(int ms) {
 }
 
 // "ample" as 2nd argument: plenty of bandwidth, so motion must stay in full size throughout.
+// "fit": also ample, but the picture is larger than the viewer's screen: screen size while moving, full when still.
 int main(int argc, char** argv) {
-    const bool ample = argc > 2 && std::strcmp(argv[2], "ample") == 0;
+    const bool fit = argc > 2 && std::strcmp(argv[2], "fit") == 0;
+    const bool ample = fit || (argc > 2 && std::strcmp(argv[2], "ample") == 0);
     const uint8_t codec = (argc > 1 && std::atoi(argv[1]) == 1) ? CODEC_H264 : CODEC_H265;
     UdpP2PTransport ht, vt;
     if (!ht.BindLocal(0) || !vt.BindLocal(0)) return 1;
@@ -55,6 +57,11 @@ int main(int argc, char** argv) {
     cfg.max_height = 2160;
     cfg.codec_type = codec;
     cfg.allow_input = false;
+    if (fit) {
+        cfg.motion_width = 1600;
+        cfg.motion_height = 900;
+        cfg.motion_above_pixels = 0;
+    }
     if (!host.Start(&ht, to_v, cfg) || !viewer.Start(&vt, to_h, [&](const uint8_t*, uint32_t w, uint32_t) {
             std::lock_guard<std::mutex> lk(mtx);
             seen.push_back({Ms(), w});
@@ -88,19 +95,20 @@ int main(int argc, char** argv) {
     host.Stop();
 
     uint32_t full = 0;
-    int frames = 0, reduced = 0;
+    int frames = 0, reduced = 0, fit_frames = 0;
     int64_t last = start, gap = 0, back = -1;
     for (const auto& f : seen) {
         full = std::max(full, f.w);
         if (f.t >= start + 500 && f.t <= stop) {
             if (frames++) gap = std::max(gap, f.t - last);
             if (f.w < full) reduced++;
+            if (f.w == 1600) fit_frames++;
             last = f.t;
         }
         if (f.t > stop && f.w == full && back < 0 && reduced) back = f.t - stop;
     }
     // An efficient encoder may cope in full size; if it was reduced, full size must come back soon
-    const bool ok = (!ample || reduced == 0) && frames > 100 && gap < 200 && seen.back().w == full && (!reduced || (back >= 0 && back < 1500));
+    const bool ok = (fit ? reduced == frames && fit_frames == frames : !ample || reduced == 0) && frames > 100 && gap < 200 && seen.back().w == full && (!reduced || (back >= 0 && back < 1500));
     std::printf("%s motion: %.1f fps, longest pause %lld ms, %d of %d frames reduced; full size (%u) back after %lld ms\n",
                 ok ? "ok  " : "FAIL", frames / 3.5, (long long)gap, reduced, frames, full, (long long)back);
     return ok ? 0 : 1;

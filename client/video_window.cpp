@@ -2260,21 +2260,24 @@ void VideoWindow::onLocalClipboardChanged() {
     viewer_.SendClipboard(txt.toUtf8().toStdString());
 }
 
-// The preset's size, but never more pixels than this screen can show: a 4K picture takes the host twice as long to
-// encode as its frame rate allows, only to be scaled down here.
+QSize VideoWindow::ScreenPixels() const {
+    const QScreen* s = screen();
+    if (!s) return QSize();
+    const QSizeF px = QSizeF(s->size()) * s->devicePixelRatio();
+    // The host turns the size around for a portrait display
+    const QSize out(qRound(std::max(px.width(), px.height())), qRound(std::min(px.width(), px.height())));
+    return out.width() < 1280 || out.height() < 720 ? QSize() : out;
+}
+
+// The best preset gets every pixel of the host (up to what H.264 decoders take): scaled once, here, to the window's
+// size, text stays much sharper than when the host scales it to the screen before. Others need no more than the screen.
 QSize VideoWindow::MaxPictureSize() const {
-    QSize preset(3840, 2160);
+    if (cur_bitrate_kbps_ > 18000) return QSize(4096, 2304);
+    QSize preset(2560, 1440);
     if (cur_bitrate_kbps_ <= 4500) preset = QSize(1280, 720);
     else if (cur_bitrate_kbps_ <= 9000) preset = QSize(1920, 1080);
-    else if (cur_bitrate_kbps_ <= 18000) preset = QSize(2560, 1440);
-    const QScreen* s = screen();
-    if (!s) return preset;
-    const QSizeF px = QSizeF(s->size()) * s->devicePixelRatio();
-    // The host turns the limit around for a portrait display
-    const int w = qRound(std::max(px.width(), px.height()));
-    const int h = qRound(std::min(px.width(), px.height()));
-    if (w < 1280 || h < 720) return preset;
-    return QSize(std::min(preset.width(), w), std::min(preset.height(), h));
+    const QSize screen_px = ScreenPixels();
+    return screen_px.isEmpty() ? preset : preset.boundedTo(screen_px);
 }
 
 void VideoWindow::onApplyQuality(int bitrate_kbps, int fps) {
@@ -2286,6 +2289,11 @@ void VideoWindow::onApplyQuality(int bitrate_kbps, int fps) {
     sent_max_size_ = MaxPictureSize();
     cfg.max_width = static_cast<uint16_t>(sent_max_size_.width());
     cfg.max_height = static_cast<uint16_t>(sent_max_size_.height());
+    sent_screen_size_ = ScreenPixels();
+    if (!sent_screen_size_.isEmpty()) {
+        cfg.motion_width = static_cast<uint16_t>(sent_screen_size_.width());
+        cfg.motion_height = static_cast<uint16_t>(sent_screen_size_.height());
+    }
     cfg.fec_enabled = 1;
     cfg.codec_type = cur_codec_;
     viewer_.SendQosConfig(cfg);
@@ -2388,7 +2396,8 @@ void VideoWindow::onStatsTick() {
     if (connected && !initial_qos_sent_) {
         initial_qos_sent_ = true;
         onApplyQuality(cur_bitrate_kbps_, cur_fps_);
-    } else if (connected && !(QGuiApplication::mouseButtons() & Qt::LeftButton) && MaxPictureSize() != sent_max_size_) {
+    } else if (connected && !(QGuiApplication::mouseButtons() & Qt::LeftButton) && 
+               (MaxPictureSize() != sent_max_size_ || ScreenPixels() != sent_screen_size_)) {
         onApplyQuality(cur_bitrate_kbps_, cur_fps_); // moved to another screen
     }
     if (connected && pending_action_ != PendingToolAction::None) {

@@ -330,9 +330,10 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
         const bool motion = hp.changed_permille >= 20;
         if (now - last_perf_log_ms_ >= (motion ? 900 : 10000)) {
             last_perf_log_ms_ = now;
-            Logf("Viewer", "HostPerf v%s capture=%ufps sent=%ufps enc=%.1fms held=%ums gap=%ums changed=%.1f%% rate=%ukbps size=1/%u",
+            Logf("Viewer", "HostPerf v%s capture=%ufps sent=%ufps enc=%.1fms held=%ums gap=%ums changed=%.1f%% rate=%ukbps size=%u%%",
                  hp.host_version, hp.capture_fps, hp.sent_fps, hp.encode_ms_x10 / 10.0, hp.held_ms, hp.longest_gap_ms,
-                 hp.changed_permille / 10.0, hp.rate_kbps, hp.shrink);
+                 hp.changed_permille / 10.0, hp.rate_kbps,
+                 hp.width_percent ? hp.width_percent : 100u / std::max<uint32_t>(1, hp.shrink));
         }
         return;
     }
