@@ -179,6 +179,7 @@ public:
     QString SessionId() const { return session_id_; }
     QString TargetId() const { return target_id_; }
     RemoteViewer* Viewer() { return &viewer_; }
+    void SetKeyMap(bool on) { tile_keymap_btn_->setChecked(on); } // see "键盘" in the settings
     bool IsLinkConnected() const { return link_connected_; }
     QString TargetAlias() const { return target_alias_; }
     bool IsViewOnly() const { return view_only_; }

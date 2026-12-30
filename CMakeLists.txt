@@ -133,6 +133,8 @@ if(WIN32 OR APPLE)
         client/update_reconnect.h
         client/remote_tools.cpp
         client/video_window.cpp
+        client/settings_widgets.h
+        client/settings_page.cpp
         client/main_window.cpp
         client/main.cpp
     )

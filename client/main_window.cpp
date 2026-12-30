@@ -20,6 +20,8 @@
 #include <functional>
 #endif
 
+#include <memory>
+#include <utility>
 #include <QApplication>
 #include <QClipboard>
 #include <QCoreApplication>
@@ -1080,9 +1082,7 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     host_transport_.BindLocal(0);
     viewer_transport_.BindLocal(0);
 
-    for (const auto& ip : UdpP2PTransport::EnumerateLanIPv4s()) {
-        lan_ips_.append(QString::fromStdString(ip));
-    }
+    lan_ips_ = CurrentLanIps();
 
     BuildUi();
     ApplyNativeWindowChrome(this);
@@ -1101,6 +1101,9 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
         if (isVisible() && !isMinimized()) QueryDeviceStatus();
     });
     status_timer_.start();
+    network_timer_.setInterval(4000);
+    connect(&network_timer_, &QTimer::timeout, this, &MainWindow::WatchNetwork);
+    network_timer_.start();
     connect(&signal_client_, &SignalClient::logMessage, this, &MainWindow::onAppendLog);
     connect(QApplication::clipboard(), &QClipboard::dataChanged, this, &MainWindow::onLocalClipboardChanged);
 
@@ -1146,33 +1149,60 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
         QTimer::singleShot(4500, this, [this]() { CheckForUpdates(true); });
     }
 #ifdef _WIN32
-    QTimer::singleShot(350, this, [this]() {
-        QString exePath = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
-        QProcess proc;
-        proc.start(QStringLiteral("netsh"),
-                   {QStringLiteral("advfirewall"), QStringLiteral("firewall"),
-                    QStringLiteral("show"), QStringLiteral("rule"),
-                    QStringLiteral("name=OpenRemote"), QStringLiteral("verbose")});
-        proc.waitForFinished(1500);
-        QString out = QString::fromLocal8Bit(proc.readAllStandardOutput());
-        if (proc.exitCode() == 0 && out.contains(exePath, Qt::CaseInsensitive)) {
-            return; // Rule already present for this exact executable path
-        }
-        onAppendLog(QStringLiteral("[防火墙] 检测到尚未添加 Windows 防火墙入站放行规则，正在自动请求放行以启用 UDP P2P..."));
-        QString args = QStringLiteral(
-            "/c netsh advfirewall firewall delete rule name=\"OpenRemote\" >nul 2>&1 & "
-            "netsh advfirewall firewall add rule name=\"OpenRemote\" dir=in action=allow program=\"%1\" enable=yes profile=any edge=yes")
-            .arg(exePath);
-        std::wstring wargs = args.toStdWString();
-        ShellExecuteW(nullptr, L"runas", L"cmd.exe", wargs.c_str(), nullptr, SW_HIDE);
-    });
+    QTimer::singleShot(350, this, &MainWindow::EnsureFirewallRule);
 #endif
 #ifdef __APPLE__
     QTimer::singleShot(280, this, [this]() { ShowMacPermissionOnboardingIfNeeded(this); });
 #endif
 }
 
+#ifdef _WIN32
+// Direct connections need an inbound rule. Looks for it at every start and adds it; Windows may ask for consent.
+void MainWindow::EnsureFirewallRule() {
+    struct Result { bool added = false, ok = true; };
+    auto result = std::make_shared<Result>(); // the window may be gone before Windows gets its answer
+    auto* t = QThread::create([result, exe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath())]() {
+        auto allowed = [&exe](bool& known) {
+            QProcess proc;
+            proc.start(QStringLiteral("netsh"), {QStringLiteral("advfirewall"), QStringLiteral("firewall"), QStringLiteral("show"),
+                                                 QStringLiteral("rule"), QStringLiteral("name=OpenRemote"), QStringLiteral("verbose")});
+            known = proc.waitForFinished(10000);
+            return known && proc.exitCode() == 0 && QString::fromLocal8Bit(proc.readAllStandardOutput()).contains(exe, Qt::CaseInsensitive);
+        };
+        bool known = false;
+        if (allowed(known) || !known) return;
+        const std::wstring args = QStringLiteral(
+            "/c netsh advfirewall firewall delete rule name=\"OpenRemote\" >nul 2>&1 & "
+            "netsh advfirewall firewall add rule name=\"OpenRemote\" dir=in action=allow program=\"%1\" enable=yes profile=any edge=yes")
+            .arg(exe).toStdWString();
+        SHELLEXECUTEINFOW ei{};
+        ei.cbSize = sizeof(ei);
+        ei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        ei.lpVerb = L"runas";
+        ei.lpFile = L"cmd.exe";
+        ei.lpParameters = args.c_str();
+        ei.nShow = SW_HIDE;
+        if (ShellExecuteExW(&ei) && ei.hProcess) {
+            WaitForSingleObject(ei.hProcess, 15000);
+            CloseHandle(ei.hProcess);
+        }
+        result->added = true;
+        result->ok = allowed(known);
+    });
+    connect(t, &QThread::finished, this, [this, result]() {
+        firewall_blocked_ = !result->ok;
+        if (result->added) {
+            onAppendLog(result->ok ? QStringLiteral("[防火墙] 已自动放行 OpenRemote") : QStringLiteral("[防火墙] 未能放行 OpenRemote，直连可能失败"));
+        }
+        RefreshNetworkStatus();
+    });
+    connect(t, &QThread::finished, t, &QObject::deleteLater);
+    t->start();
+}
+#endif
+
 MainWindow::~MainWindow() {
+    if (probe_thread_) probe_thread_->wait();
     PrepareQuit();
     if (video_window_) {
         video_window_->close();
@@ -1206,7 +1236,7 @@ void MainWindow::PrepareQuit() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    if (!really_quit_ && close_to_tray_chk_ && close_to_tray_chk_->isChecked() &&
+    if (!really_quit_ && close_action_combo_->currentData().toBool() &&
         tray_icon_ && QSystemTrayIcon::isSystemTrayAvailable()) {
         event->ignore();
         hide();
@@ -1391,6 +1421,18 @@ void MainWindow::CheckForUpdates(bool silent) {
         int remote_build = o.value("build").toInt(0);
         QString remote_commit = o.value("commit").toString();
         QString notes = o.value("notes").toString();
+        QStringList missed; // what changed since this version, newest first
+        for (const auto& v : o.value("changelog").toArray()) {
+            const QJsonObject e = v.toObject();
+            if (e.value("build").toInt() <= kOpenRemoteBuildNumber || missed.size() >= 24) continue;
+            missed << QStringLiteral("v1.2.%1").arg(e.value("build").toInt());
+            missed << e.value("notes").toString().split('\n', Qt::SkipEmptyParts);
+        }
+        if (kOpenRemoteBuildNumber > 0 && !missed.isEmpty()) {
+            if (missed.size() > 24) missed = missed.mid(0, 24) << QStringLiteral("…");
+            for (QString& l : missed) if (l.startsWith("- ")) l = QStringLiteral("• ") + l.mid(2);
+            notes = missed.size() > 1 && missed.filter(QRegularExpression("^v1")).size() == 1 ? missed.mid(1).join('\n') : missed.join('\n');
+        }
 #ifdef __APPLE__
         QString dl_url = o.value("macos_url").toString();
 #else
@@ -1421,7 +1463,7 @@ void MainWindow::CheckForUpdates(bool silent) {
             return;
         }
 
-        onAppendLog(QStringLiteral("[更新] 发现新版本 v%1 (%2): %3").arg(remote_ver, remote_commit, notes));
+        onAppendLog(QStringLiteral("[更新] 发现新版本 v%1 (%2)").arg(remote_ver, remote_commit));
 
         if (silent && !isVisible() && tray_icon_) {
             tray_icon_->showMessage(
@@ -1436,8 +1478,8 @@ void MainWindow::CheckForUpdates(bool silent) {
         box.setIcon(QMessageBox::Information);
         box.setText(QStringLiteral("检测到新版本 <b>v%1</b>（当前 v%2）")
             .arg(remote_ver, QString::fromLatin1(kOpenRemoteVersion)));
-        box.setInformativeText(QStringLiteral("提交：%1\n更新说明：%2\n\n是否立即下载并自动更新？")
-            .arg(remote_commit, notes.isEmpty() ? QStringLiteral("性能优化与问题修复") : notes));
+        box.setInformativeText(QStringLiteral("%1\n\n是否立即下载并自动更新？")
+            .arg(notes.isEmpty() ? QStringLiteral("性能优化与问题修复") : notes));
         QPushButton* btn_now = box.addButton(QStringLiteral("立即下载并更新"), QMessageBox::AcceptRole);
         QPushButton* btn_web = box.addButton(QStringLiteral("浏览器打开"), QMessageBox::ActionRole);
         box.addButton(QStringLiteral("稍后再说"), QMessageBox::RejectRole);
@@ -2349,213 +2391,8 @@ void MainWindow::BuildUi() {
     fav_lay->addWidget(fav_card, 1);
     pages_->addWidget(fav_page);
 
-    // ========== Page 3: Settings (Scrollable so inputs & buttons never squish vertically) ==========
-    auto* set_scroll = new QScrollArea(pages_);
-    set_scroll->setWidgetResizable(true);
-    set_scroll->setFrameShape(QFrame::NoFrame);
-    set_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    set_scroll->viewport()->setAutoFillBackground(false);
-
-    auto* set_page = new QWidget(set_scroll);
-    set_page->setProperty("page", true);
-    auto* set_lay = new QVBoxLayout(set_page);
-    set_lay->setContentsMargins(40, 24, 40, 24);
-    set_lay->setSpacing(16);
-
-    auto* set_card = new QFrame(set_page);
-    set_card->setProperty("class", "Card");
-    auto* sc_lay = new QVBoxLayout(set_card);
-    sc_lay->setContentsMargins(24, 22, 24, 22);
-    sc_lay->setSpacing(16);
-
-    auto* st_title = new QLabel(QStringLiteral("服务器与网络设置"), set_card);
-    st_title->setProperty("class", "CardTitle");
-    sc_lay->addWidget(st_title);
-
-    auto* form = new QFormLayout();
-    form->setHorizontalSpacing(14);
-    form->setVerticalSpacing(12);
-    form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-
-    server_host_edit_ = new QLineEdit(set_card);
-    server_host_edit_->setMinimumHeight(34);
-    form->addRow(QStringLiteral("服务器 IP / 域名:"), server_host_edit_);
-
-    signal_port_spin_ = new QSpinBox(set_card);
-    signal_port_spin_->setRange(1, 65535);
-    signal_port_spin_->setValue(kDefaultSignalPort);
-    signal_port_spin_->setMinimumHeight(34);
-    form->addRow(QStringLiteral("信令 TCP 端口:"), signal_port_spin_);
-
-    stun1_port_spin_ = new QSpinBox(set_card);
-    stun1_port_spin_->setRange(1, 65535);
-    stun1_port_spin_->setValue(kDefaultStunPort1);
-    stun1_port_spin_->setMinimumHeight(34);
-    form->addRow(QStringLiteral("STUN UDP 主端口:"), stun1_port_spin_);
-
-    stun2_port_spin_ = new QSpinBox(set_card);
-    stun2_port_spin_->setRange(1, 65535);
-    stun2_port_spin_->setValue(kDefaultStunPort2);
-    stun2_port_spin_->setMinimumHeight(34);
-    form->addRow(QStringLiteral("STUN UDP 副端口 (对称NAT检测):"), stun2_port_spin_);
-
-    relay_port_spin_ = new QSpinBox(set_card);
-    relay_port_spin_->setRange(1, 65535);
-    relay_port_spin_->setValue(kDefaultRelayPort);
-    relay_port_spin_->setMinimumHeight(34);
-    form->addRow(QStringLiteral("Relay 中继 UDP 端口:"), relay_port_spin_);
-
-    max_res_combo_ = new QComboBox(set_card);
-    max_res_combo_->addItem(QStringLiteral("原始 / 4K Retina (推荐蓝光)"), 0);
-    max_res_combo_->addItem(QStringLiteral("2560 x 1440 (2K)"), 1440);
-    max_res_combo_->addItem(QStringLiteral("1920 x 1080 (1080P)"), 1080);
-    max_res_combo_->setMinimumHeight(34);
-    form->addRow(QStringLiteral("被控端最大编码分辨率:"), max_res_combo_);
-
-    fec_chk_ = new QCheckBox(QStringLiteral("启用视频块级 FEC 前向纠错"), set_card);
-    fec_chk_->setChecked(true);
-    fec_chk_->setMinimumHeight(24);
-    form->addRow(QStringLiteral("弱网抗丢包:"), fec_chk_);
-
-    prevent_sleep_chk_ = new QCheckBox(QStringLiteral("阻止系统自动休眠（息屏时保持在线可被控，推荐）"), set_card);
-    prevent_sleep_chk_->setChecked(true);
-    prevent_sleep_chk_->setMinimumHeight(24);
-    prevent_sleep_chk_->setToolTip(QStringLiteral("允许显示器正常息屏节能，但阻止系统断网休眠与 macOS App Nap，来电时自动唤醒屏幕"));
-    connect(prevent_sleep_chk_, &QCheckBox::toggled, this, [this](bool) {
-        UpdatePowerAssertion();
-        SaveSettings();
-    });
-    form->addRow(QStringLiteral("电源保活:"), prevent_sleep_chk_);
-
-    privacy_set_chk_ = new QCheckBox(QStringLiteral("被远控时自动开启（本机显示器变黑，防旁观）"), set_card);
-    privacy_set_chk_->setMinimumHeight(24);
-    privacy_set_chk_->setToolTip(QStringLiteral("下次被连接时生效；连接中可在控制端的控制中心随时开关"));
-    connect(privacy_set_chk_, &QCheckBox::toggled, default_privacy_chk_, &QCheckBox::setChecked);
-    connect(default_privacy_chk_, &QCheckBox::toggled, this, [this](bool on) {
-        privacy_set_chk_->setChecked(on);
-        SaveSettings();
-    });
-    form->addRow(QStringLiteral("隐私屏:"), privacy_set_chk_);
-
-    lock_on_end_chk_ = new QCheckBox(QStringLiteral("远程连接断开后自动锁定本机屏幕"), set_card);
-    lock_on_end_chk_->setMinimumHeight(24);
-    connect(lock_on_end_chk_, &QCheckBox::toggled, this, [this](bool) { SaveSettings(); });
-    form->addRow(QStringLiteral("断开后锁屏:"), lock_on_end_chk_);
-#ifdef _WIN32
-    secure_service_chk_ = new QCheckBox(QStringLiteral("锁屏和管理员弹窗时也能远程操作"), set_card);
-    secure_service_chk_->setMinimumHeight(24);
-    connect(secure_service_chk_, &QCheckBox::clicked, this, &MainWindow::ChangeSecureService);
-    form->addRow(QStringLiteral("锁屏远控:"), secure_service_chk_);
-    auto* lock_hint = secure_service_hint_ = new QLabel(set_card);
-#else
-    auto* lock_hint = new QLabel(QStringLiteral("注意：锁屏后可能需要有人在本机解锁，才能再次远程操作。"), set_card);
-#endif
-    lock_hint->setProperty("class", "Muted");
-    lock_hint->setWordWrap(true);
-    form->addRow(QString(), lock_hint);
-#ifdef _WIN32
-    RefreshSecureService();
-#endif
-
-    close_to_tray_chk_ = new QCheckBox(QStringLiteral("点击关闭按钮 (✕) 时隐藏到系统托盘继续后台运行"), set_card);
-    close_to_tray_chk_->setChecked(true);
-    close_to_tray_chk_->setMinimumHeight(24);
-    connect(close_to_tray_chk_, &QCheckBox::toggled, this, [this](bool) { SaveSettings(); });
-    form->addRow(QStringLiteral("后台常驻:"), close_to_tray_chk_);
-
-    auto_start_chk_ = new QCheckBox(QStringLiteral("开机自动启动并后台静默常驻（推荐）"), set_card);
-    auto_start_chk_->setChecked(true);
-    auto_start_chk_->setMinimumHeight(24);
-    connect(auto_start_chk_, &QCheckBox::toggled, this, [this](bool on) {
-        ApplyAutoStart(on);
-        UpdateTrayStatus();
-        SaveSettings();
-    });
-    form->addRow(QStringLiteral("开机自启:"), auto_start_chk_);
-
-    auto_update_chk_ = new QCheckBox(QStringLiteral("启动时自动检查新版本"), set_card);
-    auto_update_chk_->setChecked(true);
-    auto_update_chk_->setMinimumHeight(24);
-    connect(auto_update_chk_, &QCheckBox::toggled, this, [this](bool) { SaveSettings(); });
-    form->addRow(QStringLiteral("自动检查更新:"), auto_update_chk_);
-
-    auto* ver_wrap = new QWidget(set_card);
-    ver_wrap->setStyleSheet("background:transparent;");
-    ver_wrap->setMinimumHeight(34);
-    auto* ver_row = new QHBoxLayout(ver_wrap);
-    ver_row->setContentsMargins(0, 0, 0, 0);
-    ver_row->setSpacing(12);
-    version_lbl_ = new QLabel(
-        QStringLiteral("OpenRemote v%1 (%2)")
-            .arg(QString::fromLatin1(kOpenRemoteVersion), QString::fromLatin1(kOpenRemoteGitCommit)),
-        ver_wrap);
-    version_lbl_->setStyleSheet("color:#4E5969; font-size:13px; font-weight:600; background:transparent;");
-    ver_row->addWidget(version_lbl_);
-    check_update_btn_ = new QPushButton(QStringLiteral("检查更新"), ver_wrap);
-    check_update_btn_->setProperty("class", "SecondaryBtn");
-    check_update_btn_->setMinimumHeight(32);
-    check_update_btn_->setMinimumWidth(92);
-    connect(check_update_btn_, &QPushButton::clicked, this, [this]() { CheckForUpdates(false); });
-    ver_row->addWidget(check_update_btn_);
-    ver_row->addStretch(1);
-    form->addRow(QStringLiteral("当前版本:"), ver_wrap);
-
-    sc_lay->addLayout(form);
-
-    auto* apply_row = new QHBoxLayout();
-    apply_row->setSpacing(10);
-    auto* apply_btn = new QPushButton(QStringLiteral("保存并重新探测 NAT / 重连"), set_card);
-    apply_btn->setProperty("class", "PrimaryBtn");
-    apply_btn->setMinimumHeight(34);
-    connect(apply_btn, &QPushButton::clicked, this, [this]() {
-        SaveSettings();
-        onProbeAndRegister();
-    });
-    apply_row->addWidget(apply_btn);
-
-    auto* open_log_btn = new QPushButton(QStringLiteral("查看链路日志"), set_card);
-    open_log_btn->setProperty("class", "SecondaryBtn");
-    open_log_btn->setMinimumHeight(34);
-    connect(open_log_btn, &QPushButton::clicked, this, [this]() { onSwitchPage(4); });
-    apply_row->addWidget(open_log_btn);
-
-#ifdef _WIN32
-    auto* fw_btn = new QPushButton(QStringLiteral("放行防火墙 (启用 P2P)"), set_card);
-    fw_btn->setProperty("class", "SecondaryBtn");
-    fw_btn->setMinimumHeight(34);
-    fw_btn->setToolTip(QStringLiteral("为 OpenRemote 添加 Windows 防火墙入站放行规则，避免对称 NAT 回退到中继"));
-    connect(fw_btn, &QPushButton::clicked, this, [this]() {
-        QString exePath = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
-        QString args = QStringLiteral(
-            "/c netsh advfirewall firewall delete rule name=\"OpenRemote\" >nul 2>&1 & "
-            "netsh advfirewall firewall add rule name=\"OpenRemote\" dir=in action=allow program=\"%1\" enable=yes profile=any edge=yes")
-            .arg(exePath);
-        std::wstring wargs = args.toStdWString();
-        HINSTANCE res = ShellExecuteW(nullptr, L"runas", L"cmd.exe", wargs.c_str(), nullptr, SW_HIDE);
-        if (reinterpret_cast<intptr_t>(res) > 32) {
-            QMessageBox::information(this, QStringLiteral("防火墙已放行"),
-                QStringLiteral("已为 OpenRemote 添加 Windows 防火墙入站规则。\n重新发起连接即可建立低延迟 UDP P2P 直连。"));
-        } else {
-            QMessageBox::warning(this, QStringLiteral("需要管理员权限"),
-                QStringLiteral("未能获取管理员权限，可手动在管理员终端运行：\nnetsh advfirewall firewall add rule name=\"OpenRemote\" dir=in action=allow program=\"%1\" enable=yes profile=any").arg(exePath));
-        }
-    });
-    apply_row->addWidget(fw_btn);
-#endif
-    apply_row->addStretch(1);
-    sc_lay->addLayout(apply_row);
-
-    endpoint_detail_lbl_ = new QLabel(QStringLiteral("等待 STUN 探测..."), set_card);
-    endpoint_detail_lbl_->setWordWrap(true);
-    endpoint_detail_lbl_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    endpoint_detail_lbl_->setStyleSheet("background-color:#F8FAFD; border:1px solid #E2E8F0; border-radius:8px; padding:12px; color:#475569; font-family:Consolas,'SF Mono',monospace;");
-    sc_lay->addWidget(endpoint_detail_lbl_);
-
-    set_lay->addWidget(set_card);
-    set_lay->addStretch(1);
-    set_scroll->setWidget(set_page);
-    pages_->addWidget(set_scroll);
+    // ========== Page 3: Settings ==========
+    pages_->addWidget(BuildSettingsPage());
 
     // ========== Page 4: Logs ==========
     auto* log_page = new QWidget(pages_);
@@ -2917,14 +2754,17 @@ void MainWindow::LoadSettings() {
     if (pwd.isEmpty()) pwd = GeneratePassword();
     password_edit_->setText(pwd);
 
-    server_host_edit_->setText(s.value("server_host", "39.106.176.56").toString());
-    signal_port_spin_->setValue(s.value("signal_port", kDefaultSignalPort).toInt());
-    stun1_port_spin_->setValue(s.value("stun1_port", kDefaultStunPort1).toInt());
-    stun2_port_spin_->setValue(s.value("stun2_port", kDefaultStunPort2).toInt());
-    relay_port_spin_->setValue(s.value("relay_port", kDefaultRelayPort).toInt());
+    // Not in the settings page; whoever runs a server of their own changes these stored values
+    server_host_ = s.value("server_host", "39.106.176.56").toString().trimmed();
+    signal_port_ = static_cast<uint16_t>(s.value("signal_port", kDefaultSignalPort).toInt());
+    stun1_port_ = static_cast<uint16_t>(s.value("stun1_port", kDefaultStunPort1).toInt());
+    stun2_port_ = static_cast<uint16_t>(s.value("stun2_port", kDefaultStunPort2).toInt());
     fec_chk_->setChecked(s.value("fec_enabled", true).toBool());
     prevent_sleep_chk_->setChecked(s.value("prevent_sleep", true).toBool());
-    close_to_tray_chk_->setChecked(s.value("close_to_tray", true).toBool());
+    close_action_combo_->setCurrentIndex(s.value("close_to_tray", true).toBool() ? 0 : 1);
+    allow_control_chk_->setChecked(s.value("allow_control", true).toBool());
+    allow_input_chk_->setChecked(s.value("allow_input", true).toBool());
+    key_map_chk_->setChecked(s.value("key_map", key_map_chk_->isChecked()).toBool());
     auto_start_chk_->setChecked(s.value("auto_start", true).toBool());
     auto_update_chk_->setChecked(s.value("auto_update", true).toBool());
     auto_clip_chk_->setChecked(s.value("auto_clipboard", true).toBool());
@@ -2969,14 +2809,12 @@ void MainWindow::SaveSettings() {
     QSettings s("OpenRemote", QString("Client_%1").arg(profile_name_));
     s.setValue("device_id", device_id_);
     s.setValue("password", password_edit_->text());
-    s.setValue("server_host", server_host_edit_->text().trimmed());
-    s.setValue("signal_port", signal_port_spin_->value());
-    s.setValue("stun1_port", stun1_port_spin_->value());
-    s.setValue("stun2_port", stun2_port_spin_->value());
-    s.setValue("relay_port", relay_port_spin_->value());
     s.setValue("fec_enabled", fec_chk_->isChecked());
     s.setValue("prevent_sleep", prevent_sleep_chk_->isChecked());
-    s.setValue("close_to_tray", close_to_tray_chk_->isChecked());
+    s.setValue("close_to_tray", close_action_combo_->currentData().toBool());
+    s.setValue("allow_control", allow_control_chk_->isChecked());
+    s.setValue("allow_input", allow_input_chk_->isChecked());
+    s.setValue("key_map", key_map_chk_->isChecked());
     s.setValue("auto_start", auto_start_chk_->isChecked());
     s.setValue("auto_update", auto_update_chk_->isChecked());
     s.setValue("auto_clipboard", auto_clip_chk_->isChecked());
@@ -3214,38 +3052,90 @@ void MainWindow::RebuildDeviceViews() {
     history_cards_layout_->addStretch(1);
 }
 
+// Finds out how this computer is reached from outside and tells the server. Runs at the start, after waking up, when
+// the network changes and again after a failure; nobody has to ask for it.
 void MainWindow::onProbeAndRegister() {
-    QString host = server_host_edit_->text().trimmed();
-    uint16_t sig_port = static_cast<uint16_t>(signal_port_spin_->value());
-    uint16_t stun1 = static_cast<uint16_t>(stun1_port_spin_->value());
-    uint16_t stun2 = static_cast<uint16_t>(stun2_port_spin_->value());
-
-    onAppendLog(QStringLiteral("[STUN] 正在向 %1:%2 / %3 探测公网映射与 NAT 类型...").arg(host).arg(stun1).arg(stun2));
-    nat_info_ = host_transport_.ProbeNat(host.toStdString(), stun1, stun2, 900);
-
-    QString nat_text = QString::fromStdString(nat_info_.nat_type);
-    if (nat_info_.ok) {
-        onAppendLog(QStringLiteral("[STUN] 成功! 公网映射=%1:%2 (端口2=%3) NAT=%4")
-            .arg(QString::fromStdString(nat_info_.public_ip))
-            .arg(nat_info_.public_port1).arg(nat_info_.public_port2).arg(nat_text));
-    } else {
-        onAppendLog(QStringLiteral("[STUN] 未收到回复（请检查服务端 UDP %1/%2）").arg(stun1).arg(stun2));
+    // Probing reads from the UDP socket that a session would be using, and would steal its packets
+    if (remote_host_.IsRunning() || probe_thread_) {
+        probe_wanted_ = true;
+        return;
     }
+    probe_wanted_ = false;
+    lan_ips_ = CurrentLanIps();
+    onAppendLog(QStringLiteral("[STUN] 正在向 %1:%2 / %3 探测公网映射与 NAT 类型...").arg(server_host_).arg(stun1_port_).arg(stun2_port_));
+    auto result = std::make_shared<NatProbeResult>();
+    probe_thread_ = QThread::create([this, result, host = server_host_.toStdString(), p1 = stun1_port_, p2 = stun2_port_]() {
+        *result = host_transport_.ProbeNat(host, p1, p2, 900);
+    });
+    connect(probe_thread_, &QThread::finished, this, [this, result]() {
+        probe_thread_->deleteLater();
+        probe_thread_ = nullptr;
+        if (!really_quit_) onProbed(*result);
+    });
+    probe_thread_->start();
+}
 
-    endpoint_detail_lbl_->setText(
-        QStringLiteral("本机 Host UDP 端口: %1\n本机 Viewer UDP 端口: %2\n公网映射 (STUN): %3:%4 (Port2: %5)\nNAT 类型: %6\n局域网候选 IP: %7")
-            .arg(host_transport_.LocalPort())
-            .arg(viewer_transport_.LocalPort())
+void MainWindow::onProbed(const NatProbeResult& result) {
+    nat_info_ = result;
+    const QString nat_text = QString::fromStdString(nat_info_.nat_type);
+    if (nat_info_.ok) {
+        probe_failures_ = 0;
+        onAppendLog(QStringLiteral("[STUN] 成功! 公网映射=%1:%2 (端口2=%3) NAT=%4 局域网=%5")
             .arg(QString::fromStdString(nat_info_.public_ip))
-            .arg(nat_info_.public_port1)
-            .arg(nat_info_.public_port2)
-            .arg(nat_text)
-            .arg(lan_ips_.join(", ")));
+            .arg(nat_info_.public_port1).arg(nat_info_.public_port2).arg(nat_text, lan_ips_.join(", ")));
+    } else {
+        // Again after 15 s, 30 s, 1 min ... at most 8 min
+        next_probe_ms_ = QDateTime::currentMSecsSinceEpoch() + (15000LL << std::min(probe_failures_++, 5));
+        onAppendLog(QStringLiteral("[STUN] 未收到回复（服务端 UDP %1/%2），稍后自动重试").arg(stun1_port_).arg(stun2_port_));
+    }
+    const QString pub_ip = QString::fromStdString(nat_info_.public_ip);
+    if (std::exchange(probe_again_, false) && signal_client_.IsConnected()) { // same network, only this was missing
+        signal_client_.UpdateEndpoint(lan_ips_, host_transport_.LocalPort(), pub_ip, nat_info_.public_port1, nat_text, password_edit_->text());
+    } else {
+        signal_client_.ConnectToServer(server_host_, signal_port_, device_id_, password_edit_->text(),
+                                       lan_ips_, host_transport_.LocalPort(), pub_ip, nat_info_.public_port1, nat_text);
+    }
+    RefreshNetworkStatus();
+}
 
-    signal_client_.ConnectToServer(
-        host, sig_port, device_id_, password_edit_->text(),
-        lan_ips_, host_transport_.LocalPort(),
-        QString::fromStdString(nat_info_.public_ip), nat_info_.public_port1, nat_text);
+QStringList MainWindow::CurrentLanIps() {
+    QStringList out;
+    for (const auto& ip : UdpP2PTransport::EnumerateLanIPv4s()) out.append(QString::fromStdString(ip));
+    return out;
+}
+
+// Another Wi-Fi, a cable, a VPN: the addresses other computers were told are wrong from then on
+void MainWindow::WatchNetwork() {
+    if (probe_thread_ || remote_host_.IsRunning()) return;
+    QStringList now = CurrentLanIps(), known = lan_ips_;
+    now.sort();
+    known.sort();
+    if (now != known) {
+        // Two looks in a row must agree, addresses come and go while a network is being set up
+        const bool settled = now == seen_lan_ips_;
+        seen_lan_ips_ = now;
+        if (!settled || now.isEmpty()) return;
+        onAppendLog(QStringLiteral("[网络] 网络已变化，自动重新探测"));
+        probe_failures_ = 0;
+        onProbeAndRegister();
+    } else if (probe_wanted_) {
+        onProbeAndRegister();
+    } else if (!nat_info_.ok && next_probe_ms_ != 0 && QDateTime::currentMSecsSinceEpoch() >= next_probe_ms_) {
+        probe_again_ = true;
+        onProbeAndRegister();
+    }
+}
+
+void MainWindow::RefreshNetworkStatus() {
+    QString s;
+    if (!signal_client_.IsConnected()) s = QStringLiteral("未连接到服务器，正在自动重试…");
+    else if (!nat_info_.ok) s = QStringLiteral("已连接。当前网络可能不支持直连，远程时会改用服务器中转；会自动重新检测");
+    else if (nat_info_.nat_type == "cone") s = QStringLiteral("已连接，支持与其他设备直连");
+    else s = QStringLiteral("已连接。当前网络限制较多，与部分设备会改用服务器中转");
+#ifdef _WIN32
+    if (firewall_blocked_) s += QStringLiteral("%1Windows 防火墙尚未放行，直连可能失败，下次启动时会再次请求放行").arg(s.endsWith(QChar(0x2026)) ? QString() : QStringLiteral("。"));
+#endif
+    endpoint_detail_lbl_->setText(s);
 }
 
 void MainWindow::QueryDeviceStatus() {
@@ -3284,6 +3174,7 @@ void MainWindow::onDeviceStatus(const QStringList& online, const QStringList& up
 
 void MainWindow::onSignalStateChanged(bool connected) {
     if (!connected) device_states_.clear(); // no longer known
+    RefreshNetworkStatus();
     RebuildDeviceViews();
     RefreshSelectedDeviceHero();
     UpdateTrayStatus();
@@ -3345,10 +3236,7 @@ void MainWindow::StopUpdateReconnect() {
 
 void MainWindow::RequestViewerSession(const QString& tid, const QString& tpwd) {
     pending_viewer_pwd_ = tpwd;
-    QString host = server_host_edit_->text().trimmed();
-    auto vnat = viewer_transport_.ProbeNat(host.toStdString(),
-                                           static_cast<uint16_t>(stun1_port_spin_->value()),
-                                           static_cast<uint16_t>(stun2_port_spin_->value()), 700);
+    auto vnat = viewer_transport_.ProbeNat(server_host_.toStdString(), stun1_port_, stun2_port_, 700);
     pending_viewer_session_id_ = QUuid::createUuid().toString(QUuid::WithoutBraces).left(12);
     pending_viewer_fps_ = init_fps_combo_->currentData().toInt();
     pending_viewer_bitrate_ = init_quality_combo_->currentData().toInt();
@@ -3432,6 +3320,7 @@ void MainWindow::onConnectAck(const ConnectAckInfo& info) {
         pending_viewer_bitrate_, pending_viewer_fps_,
         auto_clip_chk_->isChecked(), view_only);
     video_window_->setAttribute(Qt::WA_DeleteOnClose);
+    video_window_->SetKeyMap(key_map_chk_->isChecked());
     if (pend_act != PendingToolAction::None) {
         video_window_->SetPendingAction(pend_act, pend_lt, pend_la);
     }
@@ -3507,6 +3396,8 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
                                       QStringLiteral("被控端已关闭「允许被远控」开关"));
         return;
     }
+
+    if (probe_thread_) probe_thread_->wait(); // it is using the socket this session needs, for less than a second
 
     onAppendLog(QStringLiteral("[被控] 收到远控呼叫 from=%1 pub=%2:%3 nat=%4 relay_token=%5")
         .arg(info.peer_id, QString::fromStdString(info.candidates.pub_ip))
@@ -3606,11 +3497,11 @@ void MainWindow::RefreshSecureService() {
     secure_service_chk_->setChecked(st == SecureServiceState::Running);
     QString hint;
     switch (st) {
-    case SecureServiceState::Running: hint = QStringLiteral("系统服务已开启。"); break;
-    case SecureServiceState::Stopped: hint = QStringLiteral("系统服务已安装但没有运行，重新勾选可修复。"); break;
-    case SecureServiceState::OtherVersion: hint = QStringLiteral("系统服务需要更新，请重新勾选。"); break;
-    case SecureServiceState::OtherPath: hint = QStringLiteral("系统服务是为另一个位置的 OpenRemote 安装的，重新勾选可改为当前程序。"); break;
-    default: hint = QStringLiteral("未开启时，本机锁屏后无法继续远程操作，需有人在本机解锁。"); break;
+    case SecureServiceState::Running: hint = QStringLiteral("已开启，锁屏和管理员权限弹窗时也能继续操作"); break;
+    case SecureServiceState::Stopped: hint = QStringLiteral("系统服务没有运行，重新开启即可修复"); break;
+    case SecureServiceState::OtherVersion: hint = QStringLiteral("系统服务需要更新，请重新开启"); break;
+    case SecureServiceState::OtherPath: hint = QStringLiteral("系统服务属于另一个位置的 OpenRemote，重新开启可改为当前程序"); break;
+    default: hint = QStringLiteral("开启后，本机锁屏和出现管理员权限弹窗时也能继续远程操作"); break;
     }
     secure_service_hint_->setText(hint);
 }
@@ -3634,8 +3525,9 @@ void MainWindow::ChangeSecureService(bool install) {
     const std::wstring args = install ? QStringLiteral("--install \"%1\"").arg(QDir::toNativeSeparators(QCoreApplication::applicationFilePath())).toStdWString()
                                       : std::wstring(L"--uninstall");
     secure_service_chk_->setEnabled(false);
-    secure_service_hint_->setText(QStringLiteral("请在本机的管理员权限弹窗中确认…"));
-    auto* wait = QThread::create([this, exe, args, install]() {
+    secure_service_hint_->setText(QStringLiteral("正在处理，如出现管理员权限弹窗请确认…"));
+    auto code = std::make_shared<DWORD>(1);
+    auto* wait = QThread::create([code, exe, args]() {
         SHELLEXECUTEINFOW ei{};
         ei.cbSize = sizeof(ei);
         ei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
@@ -3643,19 +3535,18 @@ void MainWindow::ChangeSecureService(bool install) {
         ei.lpFile = exe.c_str();
         ei.lpParameters = args.c_str();
         ei.nShow = SW_HIDE;
-        DWORD code = 1;
         if (ShellExecuteExW(&ei) && ei.hProcess) {
             WaitForSingleObject(ei.hProcess, 60000);
-            GetExitCodeProcess(ei.hProcess, &code);
+            GetExitCodeProcess(ei.hProcess, code.get());
             CloseHandle(ei.hProcess);
             Sleep(500); // the service is starting
         }
-        QMetaObject::invokeMethod(this, [this, code, install]() {
-            secure_service_chk_->setEnabled(true);
-            RefreshSecureService();
-            onAppendLog(code != 0 ? QStringLiteral("[服务] 操作未完成（代码 %1）").arg(code)
-                        : install ? QStringLiteral("[服务] 锁屏远控已开启") : QStringLiteral("[服务] 锁屏远控已关闭，系统服务已卸载"));
-        }, Qt::QueuedConnection);
+    });
+    connect(wait, &QThread::finished, this, [this, code, install]() {
+        secure_service_chk_->setEnabled(true);
+        RefreshSecureService();
+        onAppendLog(*code != 0 ? QStringLiteral("[服务] 操作未完成（代码 %1）").arg(*code)
+                    : install  ? QStringLiteral("[服务] 锁屏远控已开启") : QStringLiteral("[服务] 锁屏远控已关闭，系统服务已卸载"));
     });
     connect(wait, &QThread::finished, wait, &QObject::deleteLater);
     wait->start();

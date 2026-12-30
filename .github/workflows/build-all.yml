@@ -7,7 +7,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }} # every version on main gets its release
 
 jobs:
   build-windows:
@@ -164,7 +164,7 @@ jobs:
           path: dist_macos/OpenRemote-macOS-arm64.dmg
 
   publish-latest-release:
-    name: Publish Rolling Latest Release (version.json + binaries)
+    name: Publish release of this version & update channel
     needs: [ build-windows, build-macos-arm64 ]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -181,42 +181,32 @@ jobs:
         with:
           path: release_assets
 
-      - name: Generate version.json & publish rolling latest release
+      - name: Publish the release, then tell installed programs about it
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           BUILD_NUM="$(git rev-list --count HEAD)"
+          TAG="v1.2.${BUILD_NUM}"
           mkdir -p release_out
           cp release_assets/OpenRemote-Windows-x86_64/OpenRemote-Windows-x86_64.zip release_out/
           cp release_assets/OpenRemote-macOS-arm64/OpenRemote-macOS-arm64.dmg release_out/
+          python3 .github/release_notes.py "$BUILD_NUM" "${COMMIT_SHA:0:7}" "$(git log -1 --pretty=%s)" release_out
+          ASSETS="release_out/OpenRemote-Windows-x86_64.zip release_out/OpenRemote-macOS-arm64.dmg"
 
-          SHORT_SHA="${COMMIT_SHA:0:7}"
-          COMMIT_MSG="$(git log -1 --pretty=%s)"
-          PUB_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          python3 - "$BUILD_NUM" "$SHORT_SHA" "$PUB_AT" "$COMMIT_MSG" <<'PY'
-          import json, sys
-          build_num = int(sys.argv[1])
-          short_sha, pub_at, msg = sys.argv[2], sys.argv[3], sys.argv[4]
-          data = {
-              "version": f"1.2.{build_num}",
-              "build": build_num,
-              "commit": short_sha,
-              "published_at": pub_at,
-              "notes": msg,
-              "windows_url": "https://github.com/keatonLiu/open-remote/releases/download/latest/OpenRemote-Windows-x86_64.zip",
-              "macos_url": "https://github.com/keatonLiu/open-remote/releases/download/latest/OpenRemote-macOS-arm64.dmg",
-          }
-          with open("release_out/version.json", "w", encoding="utf-8") as f:
-              json.dump(data, f, ensure_ascii=False, indent=2)
-          PY
-
-          if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest release_out/version.json release_out/OpenRemote-Windows-x86_64.zip release_out/OpenRemote-macOS-arm64.dmg --clobber
-            gh release edit latest --title "OpenRemote Latest (v1.2.${BUILD_NUM})" --notes "Build ${BUILD_NUM} (${SHORT_SHA}): ${COMMIT_MSG}" --target main
+          if gh release view "$TAG" >/dev/null 2>&1; then # the job was run again
+            gh release upload "$TAG" $ASSETS --clobber
+            gh release edit "$TAG" --title "OpenRemote $TAG" --notes-file release_out/notes.md --latest
           else
-            gh release create latest release_out/version.json release_out/OpenRemote-Windows-x86_64.zip release_out/OpenRemote-macOS-arm64.dmg \
-              --title "OpenRemote Latest (v1.2.${BUILD_NUM})" \
-              --notes "Build ${BUILD_NUM} (${SHORT_SHA}): ${COMMIT_MSG}" \
-              --target main
+            gh release create "$TAG" $ASSETS --title "OpenRemote $TAG" --notes-file release_out/notes.md --target "$COMMIT_SHA" --latest
           fi
+
+          # Installed programs look for version.json under the tag "latest"
+          CHANNEL_NOTES="供程序自动更新使用，内容与 $TAG 相同。更新内容请看 [$TAG](https://github.com/${GITHUB_REPOSITORY}/releases/tag/$TAG)。"
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest --title "自动更新通道" --notes "$CHANNEL_NOTES" --target main --latest=false
+          fi
+          gh release upload latest $ASSETS --clobber
+          gh release upload latest release_out/version.json --clobber
+          gh release edit latest --title "自动更新通道（$TAG）" --notes "$CHANNEL_NOTES" --latest=false

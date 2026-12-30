@@ -408,6 +408,49 @@ QFrame[class="Card"] {
     border-radius: 8px;
 }
 
+QFrame[class="SettingCard"] {
+    background-color: #FFFFFF;
+    border: 1px solid #E3E8EB;
+    border-radius: 4px;
+}
+
+QLabel[class="PageTitle"] {
+    color: #1F2329;
+    font-size: 24px;
+    font-weight: 700;
+    background: transparent;
+}
+
+QFrame[class="PageRule"] {
+    background-color: #E3E8EB;
+    border: none;
+}
+
+QLabel[class="SettingTitle"] {
+    color: #1F2329;
+    font-size: 14px;
+    background: transparent;
+}
+
+QLabel[class="SettingText"] {
+    color: #6B7178;
+    font-size: 12px;
+    background: transparent;
+}
+
+QLabel[class="SettingState"] {
+    color: #1F2329;
+    font-size: 14px;
+    background: transparent;
+}
+
+QFrame[class="SettingCard"] QComboBox {
+    background-color: #FFFFFF;
+    border-color: #DFE2E4;
+    border-radius: 4px;
+    padding: 3px 10px;
+}
+
 QFrame[class="SubCard"] {
     background-color: #FFFFFF;
     border: 1px solid #E3E8EB;

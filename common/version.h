@@ -19,6 +19,6 @@ inline constexpr const char* kOpenRemoteGitCommit = OPENREMOTE_GIT_COMMIT;
 inline constexpr const char* kOpenRemoteUpdateManifestUrl =
     "https://github.com/keatonLiu/open-remote/releases/download/latest/version.json";
 inline constexpr const char* kOpenRemoteReleasesPageUrl =
-    "https://github.com/keatonLiu/open-remote/releases/tag/latest";
+    "https://github.com/keatonLiu/open-remote/releases";
 
 } // namespace openremote

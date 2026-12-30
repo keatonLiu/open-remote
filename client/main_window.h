@@ -12,9 +12,9 @@
 #include <QNetworkAccessManager>
 #include <QPlainTextEdit>
 #include <QPushButton>
-#include <QSpinBox>
 #include <QStackedWidget>
 #include <QSystemTrayIcon>
+#include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QHash>
@@ -60,6 +60,7 @@ private slots:
     void onSwitchPage(int index);
     void onSelectSidebarDevice(const QString& dev_id);
     void onProbeAndRegister();
+    void WatchNetwork();
     void onConnectClicked();
     void onQuickConnectDevice(const QString& dev_id, const QString& pwd, const QString& alias,
                               bool view_only = false,
@@ -82,6 +83,14 @@ private slots:
 
 private:
     void BuildUi();
+    QWidget* BuildSettingsPage(); // settings_page.cpp
+    void onProbed(const NatProbeResult& result);
+    void RefreshNetworkStatus();
+    static QStringList CurrentLanIps();
+#ifdef _WIN32
+    void EnsureFirewallRule();
+    bool firewall_blocked_ = false;
+#endif
     void LoadSettings();
     void SaveSettings();
     void UpdatePowerAssertion();
@@ -117,6 +126,15 @@ private:
     QString device_id_;
     QString selected_device_id_; // "__SELF__" for local machine, or saved device_id
     QStringList lan_ips_;
+    QStringList seen_lan_ips_; // at the last look, if different
+    QString server_host_;
+    uint16_t signal_port_ = 0, stun1_port_ = 0, stun2_port_ = 0;
+    QThread* probe_thread_ = nullptr;
+    bool probe_wanted_ = false; // as soon as the socket is free
+    bool probe_again_ = false;  // a repeat after a failure, the connection to the server is fine
+    int probe_failures_ = 0;
+    qint64 next_probe_ms_ = 0;
+    QTimer network_timer_;
     NatProbeResult nat_info_;
     QVector<SavedDevice> saved_devices_;
 
@@ -182,7 +200,6 @@ private:
     QCheckBox* allow_input_chk_ = nullptr;
     QCheckBox* auto_clip_chk_ = nullptr;
     QCheckBox* default_privacy_chk_ = nullptr;
-    QCheckBox* privacy_set_chk_ = nullptr;      // the same switch on the settings page
     QCheckBox* lock_on_end_chk_ = nullptr;
 #ifdef _WIN32
     void RefreshSecureService();
@@ -206,18 +223,13 @@ private:
     QVBoxLayout* fav_cards_layout_ = nullptr;
 
     // Page 3: Settings
-    QLineEdit* server_host_edit_ = nullptr;
-    QSpinBox* signal_port_spin_ = nullptr;
-    QSpinBox* stun1_port_spin_ = nullptr;
-    QSpinBox* stun2_port_spin_ = nullptr;
-    QSpinBox* relay_port_spin_ = nullptr;
     QComboBox* max_res_combo_ = nullptr;
     QCheckBox* fec_chk_ = nullptr;
     QCheckBox* prevent_sleep_chk_ = nullptr;
-    QCheckBox* close_to_tray_chk_ = nullptr;
+    QComboBox* close_action_combo_ = nullptr; // data: true = keep running in the tray
+    QCheckBox* key_map_chk_ = nullptr;
     QCheckBox* auto_start_chk_ = nullptr;
     QCheckBox* auto_update_chk_ = nullptr;
-    QLabel* version_lbl_ = nullptr;
     QPushButton* check_update_btn_ = nullptr;
     QLabel* endpoint_detail_lbl_ = nullptr;
 
