@@ -117,7 +117,8 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
     pending_virtual_disp_cmd_.store(-1);
     pending_qos_update_.store(false);
     wallpaper_jpeg_ = cfg.wallpaper_jpeg;
-    wallpaper_sent_ = wallpaper_jpeg_.empty();
+    wallpaper_sent_ = 0;
+    wallpaper_from_ms_ = 0;
 
     capturer_.SetPictureLimits(Limits());
     capturer_.PrepareSession();
@@ -275,32 +276,14 @@ void RemoteHost::SendStreamMeta() {
     transport_->SendAppPacket(PKT_STREAM_META, FLAG_NONE, &meta, sizeof(meta), pkt_seq_.fetch_add(1));
 }
 
-void RemoteHost::SendWallpaperIfPending() {
-    if (wallpaper_sent_ || wallpaper_jpeg_.empty() || !transport_) return;
-    const size_t max_chunk = kMaxUdpPayload - sizeof(WallpaperChunkHeader);
-    uint16_t chunk_count = static_cast<uint16_t>((wallpaper_jpeg_.size() + max_chunk - 1) / max_chunk);
-    if (chunk_count == 0) {
-        wallpaper_sent_ = true;
-        return;
-    }
-    wallpaper_sent_ = true;
-    Logf("Host", "Sending desktop wallpaper JPEG (%zu bytes, %u chunks)", wallpaper_jpeg_.size(), chunk_count);
-    for (uint16_t i = 0; i < chunk_count; ++i) {
-        size_t off = static_cast<size_t>(i) * max_chunk;
-        uint16_t clen = static_cast<uint16_t>(std::min(max_chunk, wallpaper_jpeg_.size() - off));
-        std::vector<uint8_t> pkt(sizeof(WallpaperChunkHeader) + clen);
-        WallpaperChunkHeader wh{};
-        wh.total_size = static_cast<uint32_t>(wallpaper_jpeg_.size());
-        wh.chunk_idx = i;
-        wh.chunk_count = chunk_count;
-        std::memcpy(pkt.data(), &wh, sizeof(wh));
-        std::memcpy(pkt.data() + sizeof(wh), wallpaper_jpeg_.data() + off, clen);
-        transport_->SendAppPacket(PKT_WALLPAPER_CHUNK, FLAG_NONE, pkt.data(),
-                                  static_cast<uint16_t>(pkt.size()), pkt_seq_.fetch_add(1));
-        if (((i + 1) & 3) == 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-    }
+// A little per frame, about 2 Mbps, so that the stream does not notice
+void RemoteHost::SendWallpaperPiece(int64_t now_ms) {
+    if (wallpaper_from_ms_ == 0) wallpaper_from_ms_ = now_ms + 1500;
+    if (now_ms < wallpaper_from_ms_ || svc_channel_.InFlightCount() > 24) return;
+    const size_t n = std::min<size_t>(4 * 1100, wallpaper_jpeg_.size() - wallpaper_sent_);
+    if (!svc_channel_.Send(SVC_WALLPAPER, 0, static_cast<uint32_t>(wallpaper_jpeg_.size()), wallpaper_jpeg_.data() + wallpaper_sent_, n)) return;
+    wallpaper_sent_ += n;
+    if (wallpaper_sent_ == wallpaper_jpeg_.size()) Logf("Host", "Sent the wallpaper (%zu bytes)", wallpaper_sent_);
 }
 
 void RemoteHost::CursorLoop() {
@@ -974,10 +957,7 @@ void RemoteHost::StreamLoop() {
 
         int64_t loop_start = NowMs();
         svc_channel_.TickRetransmit();
-        if (!wallpaper_sent_ && (tr_stats.mode == LinkMode::P2P_LAN || tr_stats.mode == LinkMode::P2P_WAN ||
-                                 (tr_stats.mode == LinkMode::RELAY && last_meta_sync_ms > 0))) {
-            SendWallpaperIfPending();
-        }
+        if (wallpaper_sent_ < wallpaper_jpeg_.size()) SendWallpaperPiece(loop_start);
         if (loop_start - last_meta_sync_ms >= 3000) {
             last_meta_sync_ms = loop_start;
             SendDisplayList();

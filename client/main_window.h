@@ -116,7 +116,7 @@ private:
     void RebuildQuickLaunchPanel();
     void CopyWithFeedback(const QString& text, QPushButton* btn, const QString& done_text = QStringLiteral("✓ 已复制"));
     QString CoverImagePath(const QString& dev_id) const;
-    void SaveDeviceCover(const QString& dev_id, const QImage& img);
+    void SaveDeviceCover(const QString& dev_id, const QByteArray& jpeg);
     QString FormatDeviceId(const QString& raw) const;
     QString LookupAlias(const QString& dev_id) const;
     QString GenerateDeviceId() const;

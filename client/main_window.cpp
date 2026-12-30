@@ -20,6 +20,7 @@
 #include <functional>
 #endif
 
+#include <chrono>
 #include <memory>
 #include <utility>
 #include <QApplication>
@@ -61,6 +62,9 @@
 #include <QPointer>
 #include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QFileInfo>
+#include <QImageReader>
+#include <QSaveFile>
 #include <QScreen>
 #include <QScrollArea>
 #include <QSettings>
@@ -544,6 +548,39 @@ private:
 };
 
 // Screenshot-matched Hero Preview Backdrop:
+// Sent to the controlling side as the picture of this device
+constexpr QSize kWallpaperMax(1920, 1200);
+constexpr size_t kWallpaperBytes = 900 * 1024;
+
+#ifdef _WIN32
+std::vector<uint8_t> CaptureWallpaperJpeg() {
+    static QString made_from; // a session is about to start, decoding a 4K picture once is enough
+    static std::vector<uint8_t> made;
+    wchar_t path[MAX_PATH] = {};
+    if (!SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, path, 0) || !path[0]) return {};
+    const QString file = QString::fromWCharArray(path);
+    const QString source = file + QFileInfo(file).lastModified().toString(Qt::ISODateWithMs);
+    if (!made.empty() && source == made_from) return made;
+    made.clear();
+    made_from = source;
+    QImageReader reader(file);
+    reader.setAutoTransform(true);
+    reader.setDecideFormatFromContent(true); // Windows keeps it without a file extension
+    QImage img = reader.read();
+    if (img.isNull()) return {};
+    if (img.width() > kWallpaperMax.width() || img.height() > kWallpaperMax.height()) img = img.scaled(kWallpaperMax, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    for (int quality : {92, 85, 72, 55}) {
+        QByteArray ba;
+        QBuffer buf(&ba);
+        buf.open(QIODevice::WriteOnly);
+        if (!img.save(&buf, "JPEG", quality) || static_cast<size_t>(ba.size()) > kWallpaperBytes) continue;
+        made.assign(ba.cbegin(), ba.cend());
+        break;
+    }
+    return made;
+}
+#endif
+
 // Smooth 260ms OutCubic wallpaper zoom-in (1.00x -> 1.06x) on hover with zero pixel jitter!
 class HeroBackdropWidget : public QFrame {
 public:
@@ -561,6 +598,7 @@ public:
 
     void SetCoverPixmap(const QPixmap& pm) {
         cover_ = pm;
+        still_ = zoomed_ = QPixmap();
         update();
     }
 
@@ -607,15 +645,27 @@ protected:
         clip.closeSubpath();
         p.setClipPath(clip);
 
-        const qreal scale = 1.0 + 0.062 * zoom_t_;
+        const qreal scale = 1.0 + (kZoom - 1.0) * zoom_t_;
 
         if (!cover_.isNull()) {
-            // Sub-pixel QRectF aspect-fill + smooth centered zoom-in on hover (zero jitter!)
-            QSizeF base = QSizeF(cover_.size()).scaled(QSizeF(w, h), Qt::KeepAspectRatioByExpanding);
-            QSizeF zoomed = base * scale;
-            QRectF dst((w - zoomed.width()) * 0.5, (h - zoomed.height()) * 0.5,
-                       zoomed.width(), zoomed.height());
-            p.drawPixmap(dst, cover_, QRectF(cover_.rect()));
+            // Reduced once with a good filter for the size it is shown in, then drawn pixel for pixel. Only the 260 ms
+            // of zooming in between scale the larger one of the two, by a few percent.
+            const qreal dpr = devicePixelRatioF();
+            const QSize px = (QSizeF(w, h) * dpr).toSize();
+            if (still_.isNull() || made_for_ != px) {
+                made_for_ = px;
+                const QImage src = cover_.toImage();
+                auto fill = [&](qreal zoom) {
+                    const QSize want = QSizeF(px.width() * zoom, px.height() * zoom).toSize();
+                    const QImage all = src.scaled(want, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+                    return QPixmap::fromImage(all.copy((all.width() - want.width()) / 2, (all.height() - want.height()) / 2, want.width(), want.height()));
+                };
+                still_ = fill(1.0);
+                zoomed_ = fill(kZoom);
+            }
+            const QPixmap& pm = zoom_t_ > 0 ? zoomed_ : still_;
+            const QSizeF part = QSizeF(px) * (zoom_t_ > 0 ? kZoom / scale : 1.0); // of the pixmap that is visible
+            p.drawPixmap(QRectF(0, 0, w, h), pm, QRectF((pm.width() - part.width()) / 2, (pm.height() - part.height()) / 2, part.width(), part.height()));
 
             PaintBottomScrim(p);
             return;
@@ -663,7 +713,10 @@ private:
         zoom_anim_->start();
     }
 
+    static constexpr qreal kZoom = 1.062;
     QPixmap cover_;
+    QPixmap still_, zoomed_; // cover_ in pixels of the screen, at rest and at full zoom
+    QSize made_for_;
     double zoom_t_ = 0.0;
     QVariantAnimation* zoom_anim_ = nullptr;
     std::function<void()> on_click_;
@@ -1148,6 +1201,12 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     if (auto_update_chk_ && auto_update_chk_->isChecked()) {
         QTimer::singleShot(4500, this, [this]() { CheckForUpdates(true); });
     }
+    // A computer that is only ever controlled runs for weeks and would never hear of a new version
+    auto* update_timer = new QTimer(this);
+    connect(update_timer, &QTimer::timeout, this, [this]() {
+        if (auto_update_chk_->isChecked() && !video_window_ && !remote_host_.IsRunning() && !QApplication::activeModalWidget()) CheckForUpdates(true);
+    });
+    update_timer->start(std::chrono::hours(4));
 #ifdef _WIN32
     QTimer::singleShot(350, this, &MainWindow::EnsureFirewallRule);
 #endif
@@ -1693,15 +1752,13 @@ QString MainWindow::CoverImagePath(const QString& dev_id) const {
     return dir_path + "/" + safe_id + ".jpg";
 }
 
-void MainWindow::SaveDeviceCover(const QString& dev_id, const QImage& img) {
-    if (dev_id.isEmpty() || img.isNull()) return;
-    QImage scaled = (img.width() > 960)
-        ? img.scaledToWidth(960, Qt::SmoothTransformation)
-        : img;
-    scaled.save(CoverImagePath(dev_id), "JPEG", 84);
-    if (selected_device_id_ == dev_id) {
-        RefreshSelectedDeviceHero();
-    }
+void MainWindow::SaveDeviceCover(const QString& dev_id, const QByteArray& jpeg) {
+    if (dev_id.isEmpty() || QImage::fromData(jpeg, "JPEG").isNull()) return;
+    QSaveFile f(CoverImagePath(dev_id));
+    if (!f.open(QIODevice::WriteOnly)) return;
+    f.write(jpeg); // as it came, saving it anew would cost quality
+    f.commit();
+    if (selected_device_id_ == dev_id) RefreshSelectedDeviceHero();
 }
 
 void MainWindow::CopyWithFeedback(const QString& text, QPushButton* btn, const QString& done_text) {
@@ -3327,8 +3384,8 @@ void MainWindow::onConnectAck(const ConnectAckInfo& info) {
     connect(video_window_, &VideoWindow::launchResult, this, [this](bool ok, const QString& msg) {
         onAppendLog(QStringLiteral("[快速启动] %1: %2").arg(ok ? QStringLiteral("成功") : QStringLiteral("失败"), msg));
     });
-    connect(video_window_, &VideoWindow::coverCaptured, this, [this](const QString& tid, const QImage& snap) {
-        SaveDeviceCover(tid, snap);
+    connect(video_window_, &VideoWindow::coverCaptured, this, [this](const QString& tid, const QByteArray& jpeg) {
+        SaveDeviceCover(tid, jpeg);
     });
     connect(video_window_, &VideoWindow::qualityChanged, this, [this](int bitrate_kbps, int fps) {
         int qi = init_quality_combo_->findData(bitrate_kbps);
@@ -3431,24 +3488,9 @@ void MainWindow::onIncomingCall(const IncomingCallInfo& info) {
 
     // Extract actual OS desktop wallpaper (not open windows!) to send as cover image
 #ifdef __APPLE__
-    cfg.wallpaper_jpeg = CaptureMacDesktopWallpaperJpeg(960, 540);
+    cfg.wallpaper_jpeg = CaptureMacDesktopWallpaperJpeg(kWallpaperMax.width(), kWallpaperMax.height(), kWallpaperBytes);
 #elif defined(_WIN32)
-    {
-        wchar_t wp_path[MAX_PATH] = {};
-        if (SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, wp_path, 0) && wp_path[0]) {
-            QImage wp(QString::fromWCharArray(wp_path));
-            if (!wp.isNull()) {
-                QImage scaled = wp.scaled(960, 540, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-                QByteArray ba;
-                QBuffer buf(&ba);
-                buf.open(QIODevice::WriteOnly);
-                if (scaled.save(&buf, "JPEG", 78) && !ba.isEmpty() && ba.size() <= 220 * 1024) {
-                    cfg.wallpaper_jpeg.assign(reinterpret_cast<const uint8_t*>(ba.constData()),
-                                              reinterpret_cast<const uint8_t*>(ba.constData()) + ba.size());
-                }
-            }
-        }
-    }
+    cfg.wallpaper_jpeg = CaptureWallpaperJpeg();
 #endif
 
     // Wake sleeping display & hold display-awake assertion for the duration of the remote session

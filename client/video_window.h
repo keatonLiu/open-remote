@@ -14,6 +14,7 @@
 #include <QPushButton>
 #include <QSlider>
 #include <QTimer>
+#include <QSettings>
 #include <QVariantAnimation>
 #include <QWidget>
 
@@ -113,7 +114,9 @@ public:
     void UpdateFrameFromRaw(const uint8_t* bgra, uint32_t width, uint32_t height);
     void SetStatusText(const QString& text);
     void SetNotice(const QString& text); // banner over a frozen picture; empty hides it
+    void ClearNotice(const QString& text);
     QImage SnapshotFrame() const;
+    QRect WholePixels() const;
     void SetInputEnabled(bool enabled) { input_enabled_ = enabled; }
     bool IsInputEnabled() const { return input_enabled_; }
     void SetMacKeyMapEnabled(bool enabled) { mac_key_map_ = enabled; }
@@ -199,7 +202,7 @@ public:
 
 signals:
     void sessionClosed(const QString& session_id, const QString& target_id);
-    void coverCaptured(const QString& target_id, const QImage& cover_img);
+    void coverCaptured(const QString& target_id, const QByteArray& jpeg);
     void qualityChanged(int bitrate_kbps, int fps);
     void launchResult(bool ok, const QString& message);
     void hostRestarting();     // entered the update wait
@@ -210,6 +213,9 @@ protected:
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void changeEvent(QEvent* event) override;
+#ifdef _WIN32
+    bool nativeEvent(const QByteArray& type, void* message, qintptr* result) override;
+#endif
 
 private slots:
     void onStatsTick();
@@ -226,6 +232,19 @@ private:
     void BuildLatencyPopover();
     void BuildControlCenterPanel();
     void RepositionOverlays();
+    // The window takes the shape of the remote screen, so that the picture fills it without black bars
+    void ShapeWindow();
+    int MinimumShapeWidth() const;
+    double picture_aspect_ = 0; // width / height of the remote screen, 0 = not known yet
+    // Full screen: the bar is out of the way until the handle at the top is touched
+    void UpdateFullscreenBar();
+    void ShowFloatingBar(bool on);
+    bool bar_floating_ = false;
+    int bar_away_ticks_ = 0;
+    QTimer bar_timer_;
+    QPushButton* bar_handle_ = nullptr;
+    void ShowHint(const QString& text, int ms);
+    bool old_host_told_ = false;
     void RebuildDisplayButtons(const DisplayListPayload& list);
 
     QString session_id_;

@@ -38,7 +38,7 @@ enum PacketType : uint8_t {
     PKT_CURSOR_SHAPE    = 27, // Host -> Viewer: standard cursor shape / visibility for 0ms local hardware cursor
     PKT_STREAM_META     = 28, // Host -> Viewer: codec/capture/OS/version telemetry for network status popover
     PKT_VIRTUAL_DISPLAY = 29, // Viewer -> Host: create/remove macOS CGVirtualDisplay extended screen
-    PKT_WALLPAPER_CHUNK = 30, // Host -> Viewer: chunked JPEG of host desktop wallpaper for device cover card
+    PKT_WALLPAPER_CHUNK = 30, // Host -> Viewer: JPEG of the wallpaper from hosts up to v1.2.63, now SVC_WALLPAPER
     PKT_SVC_DATA        = 31, // Reliable multiplexed service frame (File Transfer / Terminal / Tunnel / Quick Launch)
     PKT_SVC_ACK         = 32, // Cumulative + SACK ack for PKT_SVC_DATA
     PKT_HOST_STATUS     = 33, // Host -> Viewer: why there is no picture yet (older viewers ignore it)
@@ -77,6 +77,7 @@ enum ServiceId : uint8_t {
     SVC_TERM   = 2,
     SVC_TUNNEL = 3,
     SVC_LAUNCH = 4,
+    SVC_WALLPAPER = 5, // Host -> Viewer: pieces of a JPEG in order, stream_id = its size (older viewers ignore it)
 };
 
 enum FsOp : uint8_t {

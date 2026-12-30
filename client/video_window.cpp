@@ -97,6 +97,37 @@ private:
 
 namespace {
 
+// Small grip at the middle of the upper edge in full screen. In the middle, because the corners of the remote
+// screen have menus and window buttons there.
+class BarHandle : public QPushButton {
+public:
+    explicit BarHandle(QWidget* parent) : QPushButton(parent) {
+        setFixedSize(72, 14);
+        setFocusPolicy(Qt::NoFocus);
+        setCursor(Qt::ArrowCursor);
+        rest_.setSingleShot(true);
+        rest_.setInterval(120);
+        connect(&rest_, &QTimer::timeout, this, &QPushButton::click);
+    }
+
+protected:
+    void enterEvent(QEnterEvent*) override { rest_.start(); update(); }
+    void leaveEvent(QEvent*) override { rest_.stop(); update(); }
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0, 0, 0, underMouse() ? 170 : 90));
+        p.drawRoundedRect(QRectF(0, -8, width(), height() + 8), 7, 7);
+        p.setPen(QPen(QColor(255, 255, 255, 230), 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        const double x = width() / 2.0;
+        p.drawPolyline(QPolygonF() << QPointF(x - 5, 4.5) << QPointF(x, 8.5) << QPointF(x + 5, 4.5));
+    }
+
+private:
+    QTimer rest_;
+};
+
 #ifdef _WIN32
 // Low-level Windows keyboard hook:
 // Intercepts Win/Win+*, Ctrl/Ctrl+* (bypassing Windows IME & Qt focus/Tab stealing!),
@@ -888,6 +919,10 @@ void VideoCanvasWidget::SetNotice(const QString& text) {
     update();
 }
 
+void VideoCanvasWidget::ClearNotice(const QString& text) {
+    if (notice_ == text) SetNotice(QString()); // unless another one has taken its place
+}
+
 void VideoCanvasWidget::UpdateFrameFromRaw(const uint8_t* bgra, uint32_t width, uint32_t height) {
     if (!bgra || width == 0 || height == 0) return;
     // Fill a spare buffer nobody is painting from, then swap it in: only the swap needs the lock
@@ -915,6 +950,15 @@ QImage VideoCanvasWidget::SnapshotFrame() const {
     return frame_.isNull() ? QImage() : frame_.copy();
 }
 
+// The pixels of the window that lie completely inside the canvas. At 125 % it can start and end in the middle of one:
+// a picture made half a pixel too large would have to be scaled again, which blurs all of it.
+QRect VideoCanvasWidget::WholePixels() const {
+    const double dpr = devicePixelRatioF();
+    const QPointF o = QPointF(mapTo(window(), QPoint(0, 0))) * dpr;
+    const int x = static_cast<int>(std::ceil(o.x() - 0.01)), y = static_cast<int>(std::ceil(o.y() - 0.01));
+    return QRect(x, y, static_cast<int>(std::floor(o.x() + width() * dpr + 0.01)) - x, static_cast<int>(std::floor(o.y() + height() * dpr + 0.01)) - y);
+}
+
 QRectF VideoCanvasWidget::ComputeDrawRect() const {
     if (frame_.isNull() || frame_.width() == 0 || frame_.height() == 0) {
         return rect();
@@ -928,20 +972,20 @@ QRectF VideoCanvasWidget::ComputeDrawRect() const {
     }
     // Made for this area, give or take the few pixels encoders round to: pixel for pixel it is sharpest
     const double dpr = devicePixelRatioF();
-    const double pic_w = frame_.width() / dpr, pic_h = frame_.height() / dpr;
-    const bool exact = std::abs(draw_w - pic_w) * dpr <= 17 && std::abs(draw_h - pic_h) * dpr <= 17 &&
-                       pic_w <= width() + 0.01 && pic_h <= height() + 0.01;
+    const QRect px = WholePixels();
+    const bool exact = std::abs(draw_w * dpr - frame_.width()) <= 17 && std::abs(draw_h * dpr - frame_.height()) <= 17 &&
+                       frame_.width() <= px.width() && frame_.height() <= px.height();
     if (!exact) return QRectF((width() - draw_w) * 0.5, (height() - draw_h) * 0.5, draw_w, draw_h);
-    const QPointF origin = mapTo(window(), QPoint(0, 0)); // whole pixels count from the window's corner
-    auto snap = [dpr](double v, double base) { return std::floor((base + v) * dpr + 0.5) / dpr - base; };
-    return QRectF(snap((width() - pic_w) * 0.5, origin.x()), snap((height() - pic_h) * 0.5, origin.y()), pic_w, pic_h);
+    const QPointF origin = mapTo(window(), QPoint(0, 0));
+    return QRectF((px.left() + (px.width() - frame_.width()) / 2) / dpr - origin.x(),
+                  (px.top() + (px.height() - frame_.height()) / 2) / dpr - origin.y(), frame_.width() / dpr, frame_.height() / dpr);
 }
 
 void VideoCanvasWidget::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.fillRect(rect(), Qt::black);
     if (viewer_) {
-        const QSize px = (QSizeF(size()) * devicePixelRatioF()).toSize();
+        const QSize px = WholePixels().size();
         viewer_->SetViewSize(static_cast<uint32_t>(px.width()), static_cast<uint32_t>(px.height()));
     }
 
@@ -1285,6 +1329,7 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
         } else {
             cur_codec_ = CODEC_H264;
         }
+        picture_aspect_ = st.value("picture_aspect/" + target_id_, 0.0).toDouble();
         audio_on_ = st.value("audio_play", true).toBool();
         audio_volume_ = std::clamp(st.value("audio_volume", 100).toInt(), 0, 100);
         audio_mute_host_ = st.value("audio_mute_host", false).toBool();
@@ -1320,8 +1365,22 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
     size_grip_->setFixedSize(16, 16);
     size_grip_->setStyleSheet("background:transparent;");
 
+    bar_handle_ = new BarHandle(canvas_);
+    bar_handle_->hide();
+    connect(bar_handle_, &QPushButton::clicked, this, [this]() { ShowFloatingBar(true); });
+    bar_timer_.setInterval(150);
+    connect(&bar_timer_, &QTimer::timeout, this, [this]() {
+        const bool used = hub_bar_->rect().adjusted(0, 0, 0, 10).contains(hub_bar_->mapFromGlobal(QCursor::pos())) ||
+                          (cc_panel_ && cc_panel_->isVisible()) || (latency_popover_ && latency_popover_->isVisible()) ||
+                          (QGuiApplication::mouseButtons() & Qt::LeftButton);
+        bar_away_ticks_ = used ? 0 : bar_away_ticks_ + 1;
+        if (bar_away_ticks_ >= 4) ShowFloatingBar(false);
+    });
+
     BuildLatencyPopover();
     BuildControlCenterPanel();
+    shell_lay->activate();
+    ShapeWindow();
     RepositionOverlays();
     ApplyNativeWindowChrome(this);
     AnimateWindowReveal(this);
@@ -1382,15 +1441,18 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
             QMetaObject::invokeMethod(this, [this, sm]() {
                 stream_meta_ = sm;
                 has_stream_meta_ = true;
+                const QString theirs = QString::fromUtf8(sm.host_version, static_cast<qsizetype>(strnlen(sm.host_version, sizeof(sm.host_version))));
+                const int build = theirs.section('.', 2, 2).toInt();
+                if (!old_host_told_ && build > 0 && build < kOpenRemoteBuildNumber) {
+                    ShowHint(QStringLiteral("远端的 OpenRemote 是旧版本 v%1，更新到 v%2 后画面更清晰流畅").arg(theirs, QString::fromLatin1(kOpenRemoteVersion)), 8000);
+                }
+                old_host_told_ = true;
             }, Qt::QueuedConnection);
         },
         [this](const std::vector<uint8_t>& jpeg_bytes) {
-            QImage wp;
-            if (wp.loadFromData(jpeg_bytes.data(), static_cast<int>(jpeg_bytes.size()), "JPEG") && !wp.isNull()) {
-                QMetaObject::invokeMethod(this, [this, wp]() {
-                    emit coverCaptured(target_id_, wp);
-                }, Qt::QueuedConnection);
-            }
+            QMetaObject::invokeMethod(this, [this, jpeg = QByteArray(reinterpret_cast<const char*>(jpeg_bytes.data()), static_cast<qsizetype>(jpeg_bytes.size()))]() {
+                emit coverCaptured(target_id_, jpeg);
+            }, Qt::QueuedConnection);
         });
 
     viewer_.SetServiceCallback(
@@ -1979,7 +2041,11 @@ void VideoWindow::BuildControlCenterPanel() {
 void VideoWindow::RepositionOverlays() {
     if (!canvas_) return;
     int margin_r = 14;
-    int pop_y = 8;
+    int pop_y = bar_floating_ ? hub_bar_->height() + 8 : 8; // the bar lies on the canvas in full screen
+    if (bar_floating_) {
+        hub_bar_->setGeometry(0, 0, canvas_->width(), hub_bar_->height());
+        bar_handle_->move((canvas_->width() - bar_handle_->width()) / 2, 0);
+    }
 
     if (screen_tab_bar_ && hub_bar_) {
         // Reserve ~355px for right-side toolbar + drag space so screen tabs never crowd right controls
@@ -2061,6 +2127,16 @@ void VideoWindow::RebuildDisplayButtons(const DisplayListPayload& list) {
     }
     last_display_list_ = list;
     has_display_list_ = true;
+
+    if (resolved_active < list.count && list.displays[resolved_active].height > 0) {
+        const auto& d = list.displays[resolved_active];
+        const double aspect = static_cast<double>(d.width) / d.height;
+        if (std::abs(aspect - picture_aspect_) > 0.002) {
+            picture_aspect_ = aspect;
+            QSettings("OpenRemote", "OpenRemote").setValue("picture_aspect/" + target_id_, aspect); // next time from the start
+            ShapeWindow();
+        }
+    }
 
     Logf("UI", "RebuildDisplayButtons count=%u active_idx=%u active_id=%u flags=0x%x",
          list.count, resolved_active, list.active_display_id, list.flags);
@@ -2150,6 +2226,8 @@ void VideoWindow::changeEvent(QEvent* event) {
     if (event->type() == QEvent::ActivationChange && !isActiveWindow()) {
         if (canvas_) canvas_->ReleaseGrabbedModifiers();
     } else if (event->type() == QEvent::WindowStateChange && win_max_btn_) {
+        UpdateFullscreenBar();
+        QTimer::singleShot(0, this, &VideoWindow::ShapeWindow); // the remote screen may have changed meanwhile
         bool maxed = isMaximized() || isFullScreen();
         win_max_btn_->setIcon(MakeTopBarIcon(
             maxed ? TopIconKind::WinRestore : TopIconKind::WinMax,
@@ -2289,7 +2367,7 @@ QSize VideoWindow::ScreenPixels() const {
 
 // The area the picture is shown in, in pixels. Tiny windows ask for a bit more, they are scaled anyway.
 QSize VideoWindow::ViewPixels() const {
-    return (QSizeF(canvas_->size()) * canvas_->devicePixelRatioF()).toSize().expandedTo(QSize(1280, 720));
+    return canvas_->WholePixels().size().expandedTo(QSize(1280, 720));
 }
 
 // The best preset gets every pixel of the host (up to what H.264 decoders take), others no more than the screen shows.
@@ -2321,13 +2399,99 @@ void VideoWindow::onApplyQuality(int bitrate_kbps, int fps) {
 }
 
 void VideoWindow::onToggleFullscreen() {
-    if (isFullScreen()) {
-        showNormal();
-        if (tile_fullscreen_btn_) tile_fullscreen_btn_->setText(QStringLiteral("⛶ 全屏显示"));
-    } else {
-        showFullScreen();
-        if (tile_fullscreen_btn_) tile_fullscreen_btn_->setText(QStringLiteral("⛶ 退出全屏"));
+    if (isFullScreen()) showNormal();
+    else showFullScreen();
+}
+
+int VideoWindow::MinimumShapeWidth() const {
+    return std::max(860, minimumSizeHint().width()); // below that the bar gets crowded; narrow screens keep their bars
+}
+
+void VideoWindow::ShapeWindow() {
+    if (picture_aspect_ <= 0 || isFullScreen() || isMaximized() || isMinimized() || bar_floating_) return;
+    const QScreen* s = screen();
+    if (!s) return;
+    const QRect room = s->availableGeometry();
+    const int bar = hub_bar_->height();
+    int h = std::min(height() - bar, room.height() - bar);
+    int w = std::max(MinimumShapeWidth(), qRound(h * picture_aspect_));
+    if (w > room.width()) {
+        w = room.width();
+        h = std::min(h, qRound(w / picture_aspect_));
     }
+    if (std::abs(w - width()) <= 1 && std::abs(h + bar - height()) <= 1) return;
+    QRect r(geometry().center().x() - w / 2, geometry().top(), w, h + bar);
+    if (isVisible()) { // where it opens is up to the system
+        r.moveLeft(std::clamp(r.left(), room.left(), room.right() + 1 - r.width()));
+        r.moveTop(std::clamp(r.top(), room.top(), room.bottom() + 1 - r.height()));
+        setGeometry(r);
+    } else {
+        resize(r.size());
+    }
+}
+
+#ifdef _WIN32
+// Keeps the shape while an edge or a corner is dragged
+bool VideoWindow::nativeEvent(const QByteArray& type, void* message, qintptr* result) {
+    const auto* msg = static_cast<const MSG*>(message);
+    if (msg->message == WM_SIZING && picture_aspect_ > 0 && !isFullScreen() && !isMaximized()) {
+        auto* r = reinterpret_cast<RECT*>(msg->lParam);
+        const double dpr = devicePixelRatioF(), bar = hub_bar_->height() * dpr;
+        const auto edge = msg->wParam;
+        const bool left = edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT;
+        const bool top = edge == WMSZ_TOP || edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT;
+        double w = r->right - r->left, h = std::max(1.0, r->bottom - r->top - bar);
+        const bool by_width = edge == WMSZ_LEFT || edge == WMSZ_RIGHT || (edge != WMSZ_TOP && edge != WMSZ_BOTTOM && w / h > picture_aspect_);
+        const double min_w = MinimumShapeWidth() * dpr;
+        if (by_width) h = std::max(w, min_w) / picture_aspect_;
+        w = std::max(h * picture_aspect_, min_w);
+        if (left) r->left = r->right - std::lround(w); else r->right = r->left + std::lround(w);
+        if (top) r->top = r->bottom - std::lround(h + bar); else r->bottom = r->top + std::lround(h + bar);
+        *result = TRUE;
+        return true;
+    }
+    return QMainWindow::nativeEvent(type, message, result);
+}
+#endif
+
+void VideoWindow::UpdateFullscreenBar() {
+    const bool full = isFullScreen();
+    if (tile_fullscreen_btn_) tile_fullscreen_btn_->setText(full ? QStringLiteral("⛶ 退出全屏") : QStringLiteral("⛶ 全屏显示"));
+    if (full == bar_floating_ || isMinimized()) return;
+    bar_floating_ = full;
+    auto* lay = static_cast<QVBoxLayout*>(centralWidget()->layout());
+    if (full) {
+        lay->removeWidget(hub_bar_);
+        ShowFloatingBar(false);
+        ShowHint(QStringLiteral("鼠标移到屏幕顶部中间，可以显示工具栏"), 3500);
+    } else {
+        bar_timer_.stop();
+        bar_handle_->hide();
+        lay->insertWidget(0, hub_bar_);
+        hub_bar_->show();
+    }
+    size_grip_->setVisible(!full);
+    RepositionOverlays();
+}
+
+void VideoWindow::ShowFloatingBar(bool on) {
+    if (!bar_floating_) return;
+    bar_away_ticks_ = 0;
+    hub_bar_->setVisible(on);
+    bar_handle_->setVisible(!on);
+    if (on) {
+        RepositionOverlays();
+        hub_bar_->raise();
+        bar_timer_.start();
+    } else {
+        bar_timer_.stop();
+    }
+}
+
+void VideoWindow::ShowHint(const QString& text, int ms) {
+    if (!canvas_ || update_overlay_ || update_notice_clock_.isValid()) return;
+    canvas_->SetNotice(text);
+    QTimer::singleShot(ms, this, [this, text]() { canvas_->ClearNotice(text); });
 }
 
 void VideoWindow::ApplyHostUpdate(const HostUpdatePayload& update) {

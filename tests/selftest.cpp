@@ -58,6 +58,9 @@ int main(int argc, char** argv) {
     cfg.max_height = 720;
     cfg.fec_enabled = true;
     cfg.allow_input = false;
+    cfg.wallpaper_jpeg.resize(300 * 1024 + 7);
+    for (size_t i = 0; i < cfg.wallpaper_jpeg.size(); ++i) cfg.wallpaper_jpeg[i] = static_cast<uint8_t>(i * 31 + (i >> 9));
+    std::atomic<int> wallpapers{0};
 
     if (!host.Start(&host_tr, host_sees_viewer, cfg,
             [&](const std::string& txt) {
@@ -79,7 +82,9 @@ int main(int argc, char** argv) {
             },
             [&](const DisplayListPayload& dl) {
                 display_count.store(dl.count);
-            })) {
+            },
+            nullptr, nullptr, nullptr,
+            [&](const std::vector<uint8_t>& jpeg) { wallpapers.fetch_add(jpeg == cfg.wallpaper_jpeg ? 1 : 100); })) {
         std::cerr << "[FAIL] RemoteViewer::Start failed\n";
         host.Stop();
         return 4;
@@ -111,6 +116,7 @@ int main(int argc, char** argv) {
     viewer.SendServiceString(SVC_FS, FS_LIST_REQ, 77, "");
     std::this_thread::sleep_for(std::chrono::milliseconds(1800));
 
+    for (int i = 0; i < 100 && wallpapers.load() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     auto vst = viewer.GetStats();
     std::cout << "[RESULT] mode=" << static_cast<int>(vst.transport.mode)
               << " rtt=" << vst.transport.rtt_ms << "ms"
@@ -120,13 +126,14 @@ int main(int argc, char** argv) {
               << " displays=" << display_count.load()
               << " clip_v2h=" << clip_host_got.load()
               << " clip_h2v=" << clip_viewer_got.load()
-              << " fs_svc=" << fs_list_ok.load() << "\n";
+              << " fs_svc=" << fs_list_ok.load()
+              << " wallpaper=" << wallpapers.load() << "\n";
 
     viewer.Stop();
     host.Stop();
 
     bool p2p_ok = (vst.transport.mode == LinkMode::P2P_LAN || vst.transport.mode == LinkMode::P2P_WAN);
-    if (!p2p_ok || decoded_frames.load() < 5 || display_count.load() < 1 || !clip_host_got.load() || !clip_viewer_got.load() || !fs_list_ok.load()) {
+    if (!p2p_ok || decoded_frames.load() < 5 || display_count.load() < 1 || !clip_host_got.load() || !clip_viewer_got.load() || !fs_list_ok.load() || wallpapers.load() != 1) {
         std::cerr << "[FAIL] Verification criteria not met\n";
         return 5;
     }

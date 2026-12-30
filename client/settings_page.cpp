@@ -12,7 +12,7 @@
 
 namespace openremote {
 
-// Sections as in UU Remote: general, security, keyboard, network
+// Sections: general, security, keyboard, network
 QWidget* MainWindow::BuildSettingsPage() {
     auto* page = new QWidget(pages_);
     page->setProperty("page", true);

@@ -75,8 +75,18 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
         dropped_frames_ = 0;
     }
 
+    wp_jpeg_.clear();
     svc_channel_.Reset(transport_, [this](uint8_t svc_id, uint8_t op, uint32_t stream_id,
                                           const uint8_t* data, size_t len) {
+        if (svc_id == SVC_WALLPAPER) {
+            if (wp_jpeg_.size() + len > stream_id || stream_id > 4 * 1024 * 1024) return;
+            wp_jpeg_.insert(wp_jpeg_.end(), data, data + len);
+            if (wp_jpeg_.size() == stream_id && on_wallpaper_) {
+                Logf("Viewer", "Received the wallpaper (%zu bytes)", wp_jpeg_.size());
+                on_wallpaper_(wp_jpeg_);
+            }
+            return;
+        }
         ServiceCallback cb;
         {
             std::lock_guard<std::mutex> lk(svc_cb_mtx_);
@@ -436,14 +446,14 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t
                 wp_chunks_.assign(wh.chunk_count, {});
                 wp_mask_.assign(wh.chunk_count, false);
             }
-            if (!wp_mask_[wh.chunk_idx]) {
+            if (wh.chunk_idx < wp_mask_.size() && !wp_mask_[wh.chunk_idx]) { // empty once complete
                 const uint8_t* chunk = payload + sizeof(WallpaperChunkHeader);
                 size_t clen = len - sizeof(WallpaperChunkHeader);
                 wp_chunks_[wh.chunk_idx].assign(chunk, chunk + clen);
                 wp_mask_[wh.chunk_idx] = true;
                 wp_received_++;
             }
-            if (wp_received_ == wp_chunk_count_) {
+            if (wp_received_ == wp_chunk_count_ && !wp_chunks_.empty()) {
                 complete_jpeg.reserve(wp_total_size_);
                 for (const auto& c : wp_chunks_) {
                     complete_jpeg.insert(complete_jpeg.end(), c.begin(), c.end());

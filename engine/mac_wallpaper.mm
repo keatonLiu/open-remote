@@ -10,7 +10,10 @@
 
 namespace openremote {
 
-std::vector<uint8_t> CaptureMacDesktopWallpaperJpeg(int max_w, int max_h) {
+std::vector<uint8_t> CaptureMacDesktopWallpaperJpeg(int max_w, int max_h, size_t max_bytes) {
+    // Decoding a 6K picture takes a while and a session is about to start: once is enough
+    static NSString* made_from = nil;
+    static std::vector<uint8_t> made;
     std::vector<uint8_t> out;
     @autoreleasepool {
         NSScreen* screen = [NSScreen mainScreen];
@@ -39,6 +42,11 @@ std::vector<uint8_t> CaptureMacDesktopWallpaperJpeg(int max_w, int max_h) {
                     }
                 }
             }
+            NSDate* changed = [[NSFileManager defaultManager] attributesOfItemAtPath:url.path error:nil].fileModificationDate;
+            NSString* source = [NSString stringWithFormat:@"%@ %f", url.path, changed.timeIntervalSince1970];
+            if (!made.empty() && [source isEqualToString:made_from]) return made;
+            made.clear();
+            made_from = [source copy];
             img = [[NSImage alloc] initWithContentsOfURL:url];
             if (url.path) {
                 Logf("Wallpaper", "macOS desktopImageURL=%s loaded=%d",
@@ -51,8 +59,11 @@ std::vector<uint8_t> CaptureMacDesktopWallpaperJpeg(int max_w, int max_h) {
             return out;
         }
 
-        double sw = img.size.width;
+        double sw = img.size.width; // points, fewer than the pixels of a Retina picture
         double sh = img.size.height;
+        for (NSImageRep* r in img.representations) {
+            if (r.pixelsWide > sw) { sw = r.pixelsWide; sh = r.pixelsHigh; }
+        }
         double scale = std::min(1.0, std::min(static_cast<double>(max_w) / sw, static_cast<double>(max_h) / sh));
         int dw = std::max(64, static_cast<int>(std::round(sw * scale)));
         int dh = std::max(64, static_cast<int>(std::round(sh * scale)));
@@ -77,12 +88,14 @@ std::vector<uint8_t> CaptureMacDesktopWallpaperJpeg(int max_w, int max_h) {
         [img drawInRect:NSMakeRect(0, 0, dw, dh) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1.0];
         [NSGraphicsContext restoreGraphicsState];
 
-        NSData* jpg = [rep representationUsingType:NSBitmapImageFileTypeJPEG
-                                        properties:@{NSImageCompressionFactor: @0.78}];
-        if (jpg && jpg.length > 0 && jpg.length <= 220 * 1024) {
-            out.resize(jpg.length);
-            std::memcpy(out.data(), jpg.bytes, jpg.length);
+        for (NSNumber* quality in @[@0.9, @0.8, @0.65, @0.5]) {
+            NSData* jpg = [rep representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: quality}];
+            if (!jpg || jpg.length == 0 || jpg.length > max_bytes) continue;
+            const uint8_t* bytes = static_cast<const uint8_t*>(jpg.bytes);
+            out.assign(bytes, bytes + jpg.length);
+            made = out;
             Logf("Wallpaper", "Captured macOS desktop wallpaper %dx%d -> %zu bytes JPEG", dw, dh, out.size());
+            break;
         }
     }
     return out;

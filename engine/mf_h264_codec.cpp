@@ -1204,8 +1204,12 @@ bool MfH264Decoder::ExtractSampleToBgra(IMFSample* out_sample, std::vector<uint8
                 const uint64_t view = view_size_.load();
                 const double fit = std::min(static_cast<double>(view >> 32) / vw, static_cast<double>(view & 0xFFFFFFFFu) / vh);
                 if (fit > 0.05 && fit < 1.0) {
-                    const uint32_t fw = std::max<uint32_t>(1, static_cast<uint32_t>(vw * fit + 0.5));
-                    const uint32_t fh = std::max<uint32_t>(1, static_cast<uint32_t>(vh * fit + 0.5));
+                    uint32_t fw = std::max<uint32_t>(1, static_cast<uint32_t>(vw * fit + 0.5));
+                    uint32_t fh = std::max<uint32_t>(1, static_cast<uint32_t>(vh * fit + 0.5));
+                    // The window has the picture's shape but for rounding: fill it, a bar of a pixel or two would show
+                    const uint32_t view_w = static_cast<uint32_t>(view >> 32), view_h = static_cast<uint32_t>(view);
+                    if (view_w - fw <= 3) fw = view_w;
+                    if (view_h - fh <= 3) fh = view_h;
                     if (scaler_.Convert(d3d_dev_.Get(), d3d_ctx_.Get(), gpu_tex.Get(), subres, vw, vh, fw, fh, use_full_range, out_bgra)) {
                         out_width = fw;
                         out_height = fh;

@@ -133,7 +133,8 @@ private:
     ServiceCallback on_svc_;
     ReliableChannel svc_channel_;
 
-    std::mutex wp_mtx_;
+    std::vector<uint8_t> wp_jpeg_; // as far as received
+    std::mutex wp_mtx_; // the rest: from older hosts
     uint32_t wp_total_size_ = 0;
     uint16_t wp_chunk_count_ = 0;
     uint16_t wp_received_ = 0;
