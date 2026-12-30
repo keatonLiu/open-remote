@@ -11,6 +11,7 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -102,6 +103,16 @@ public:
         bool is_keyframe = false,
         bool is_full_range = false);
 
+    // The same in two steps, so that the next picture can be decoded while the GPU still finishes this one. Begin()
+    // always on the same thread, Finish() on any other, in the same order.
+    struct Pending {
+        std::shared_ptr<Nv12Scaler::Result> on_gpu;
+        std::vector<uint8_t> bgra; // if it did not go through the GPU
+        uint32_t width = 0, height = 0;
+    };
+    bool Begin(const uint8_t* data, size_t len, Pending& out, bool is_keyframe, bool is_full_range);
+    static bool Finish(Pending& picture, std::vector<uint8_t>& out_bgra);
+
     // The area pictures are shown in, in pixels (any thread). Bigger ones come out scaled to fit into it.
     void SetViewSize(uint32_t w, uint32_t h) { view_size_.store(static_cast<uint64_t>(w) << 32 | h); }
 
@@ -111,8 +122,7 @@ public:
 
 private:
     bool ConfigureOutputType();
-    bool ExtractSampleToBgra(IMFSample* out_sample, std::vector<uint8_t>& out_bgra,
-                             uint32_t& out_width, uint32_t& out_height, bool use_full_range);
+    bool ExtractSample(IMFSample* out_sample, Pending& out, bool use_full_range);
 
     Microsoft::WRL::ComPtr<ID3D11Device> d3d_dev_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d_ctx_;

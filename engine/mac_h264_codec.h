@@ -69,6 +69,19 @@ public:
         bool is_keyframe = false,
         bool is_full_range = true);
 
+    // The same in two steps, see MfH264Decoder. This one has everything done after the first.
+    struct Pending {
+        std::vector<uint8_t> bgra;
+        uint32_t width = 0, height = 0;
+    };
+    bool Begin(const uint8_t* data, size_t len, Pending& out, bool is_keyframe, bool is_full_range) {
+        return DecodeAnnexB(data, len, out.bgra, out.width, out.height, is_keyframe, is_full_range);
+    }
+    static bool Finish(Pending& picture, std::vector<uint8_t>& out_bgra) {
+        out_bgra.swap(picture.bgra);
+        return !out_bgra.empty();
+    }
+
     uint8_t CodecType() const { return codec_type_; }
     bool IsHardware() const { return true; }
     static bool IsHevcDecoderAvailable() { return true; }

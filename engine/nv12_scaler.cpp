@@ -62,6 +62,8 @@ bool Nv12Scaler::Prepare(ID3D11Device* dev, const D3D11_TEXTURE2D_DESC& src, uin
     if (dev != dev_) {
         Reset();
         dev_ = dev;
+        Ptr<ID3D11Device5> dev5; // Windows 10 1703 and later
+        if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev5)))) dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
     }
     if (failed_) return false;
     failed_ = true; // until everything below worked
@@ -98,7 +100,7 @@ bool Nv12Scaler::Prepare(ID3D11Device* dev, const D3D11_TEXTURE2D_DESC& src, uin
         if (FAILED(dev->CreateShaderResourceView(src_.Get(), &vd, &uv_))) return false;
     }
     if (!dst_ || dst_w_ != dst_w || dst_h_ != dst_h) {
-        rtv_.Reset(); dst_.Reset(); read_.Reset();
+        rtv_.Reset(); dst_.Reset(); results_.clear();
         D3D11_TEXTURE2D_DESC td{};
         td.Width = dst_w_ = dst_w;
         td.Height = dst_h_ = dst_h;
@@ -106,21 +108,36 @@ bool Nv12Scaler::Prepare(ID3D11Device* dev, const D3D11_TEXTURE2D_DESC& src, uin
         td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         td.BindFlags = D3D11_BIND_RENDER_TARGET;
         if (FAILED(dev->CreateTexture2D(&td, nullptr, &dst_)) || FAILED(dev->CreateRenderTargetView(dst_.Get(), nullptr, &rtv_))) return false;
-        td.BindFlags = 0;
-        td.Usage = D3D11_USAGE_STAGING;
-        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(dev->CreateTexture2D(&td, nullptr, &read_))) return false;
     }
     failed_ = false;
     return true;
 }
 
-bool Nv12Scaler::Convert(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, UINT subresource,
-                         uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h, bool full_range, std::vector<uint8_t>& out_bgra) {
+std::shared_ptr<Nv12Scaler::Result> Nv12Scaler::Start(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, UINT subresource,
+                                                      uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h, bool full_range) {
     D3D11_TEXTURE2D_DESC td{};
     tex->GetDesc(&td);
-    if (td.Format != DXGI_FORMAT_NV12 || src_w > td.Width || src_h > td.Height || dst_w == 0 || dst_h == 0) return false;
-    if (!Prepare(dev, td, dst_w, dst_h)) return false;
+    if (td.Format != DXGI_FORMAT_NV12 || src_w > td.Width || src_h > td.Height || dst_w == 0 || dst_h == 0) return nullptr;
+    if (!Prepare(dev, td, dst_w, dst_h)) return nullptr;
+
+    std::shared_ptr<Result> r;
+    for (const auto& known : results_) if (known.use_count() == 1) r = known; // only this list has it
+    if (!r) {
+        r = std::make_shared<Result>();
+        D3D11_TEXTURE2D_DESC rd{};
+        rd.Width = r->width = dst_w;
+        rd.Height = r->height = dst_h;
+        rd.MipLevels = rd.ArraySize = rd.SampleDesc.Count = 1;
+        rd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        rd.Usage = D3D11_USAGE_STAGING;
+        rd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(dev->CreateTexture2D(&rd, nullptr, &r->tex))) return nullptr;
+        r->ctx = ctx;
+        r->fence = fence_;
+        if (HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr)) r->done_event.reset(e, CloseHandle);
+        results_.push_back(r);
+    }
+
     ctx->CopySubresourceRegion(src_.Get(), 0, 0, 0, 0, tex, subresource, nullptr);
     const Constants c{{float(src_w), float(src_h)}, {float(dst_w), float(dst_h)}, {float(td.Width), float(td.Height)}, full_range ? 1.f : 0.f, 0.f};
     ctx->UpdateSubresource(cb_.Get(), 0, nullptr, &c, 0, 0);
@@ -138,13 +155,26 @@ bool Nv12Scaler::Convert(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Text
     ctx->Draw(3, 0);
     ID3D11ShaderResourceView* none[] = {nullptr, nullptr};
     ctx->PSSetShaderResources(0, 2, none); // or it cannot be copied to again
-    ctx->CopyResource(read_.Get(), dst_.Get());
+    ctx->CopyResource(r->tex.Get(), dst_.Get());
+    Ptr<ID3D11DeviceContext4> ctx4;
+    r->fence_value = 0;
+    if (fence_ && SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&ctx4))) && SUCCEEDED(ctx4->Signal(fence_.Get(), fence_value_ + 1))) r->fence_value = ++fence_value_;
+    ctx->Flush();
+    return r;
+}
+
+bool Nv12Scaler::Result::Read(std::vector<uint8_t>& out_bgra) const {
+    // Waiting in Map() would keep everybody else from using the GPU, the decoder above all
+    if (fence_value != 0 && done_event && fence->GetCompletedValue() < fence_value &&
+        SUCCEEDED(fence->SetEventOnCompletion(fence_value, done_event.get()))) {
+        WaitForSingleObject(done_event.get(), 1000);
+    }
     D3D11_MAPPED_SUBRESOURCE m{};
-    if (FAILED(ctx->Map(read_.Get(), 0, D3D11_MAP_READ, 0, &m)) || !m.pData) return false;
-    const size_t row = static_cast<size_t>(dst_w) * 4;
-    out_bgra.resize(row * dst_h);
-    for (uint32_t y = 0; y < dst_h; ++y) std::memcpy(out_bgra.data() + y * row, static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch, row);
-    ctx->Unmap(read_.Get(), 0);
+    if (FAILED(ctx->Map(tex.Get(), 0, D3D11_MAP_READ, 0, &m)) || !m.pData) return false;
+    const size_t row = static_cast<size_t>(width) * 4;
+    out_bgra.resize(row * height);
+    for (uint32_t y = 0; y < height; ++y) std::memcpy(out_bgra.data() + y * row, static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch, row);
+    ctx->Unmap(tex.Get(), 0);
     return true;
 }
 

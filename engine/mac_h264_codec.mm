@@ -5,6 +5,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <dispatch/dispatch.h>
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <chrono>
@@ -174,8 +175,9 @@ bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, u
     codec_type_ = (codec_type == 2) ? 2 : 1;
     impl_->is_hevc = (codec_type_ == 2);
 
-    // Low-latency rate control sizes every single frame to the bitrate: a sudden change is encoded coarser
-    // instead of bigger, and the following frames sharpen it. Not every Mac offers it for every codec.
+    // "Low latency" rate control is the slower one here: measured on an M4 Pro with a 3456x2234 desktop sliding by, it
+    // takes 23 ms a picture (40 a second at most, and 13 at 8 Mbps, where it skips the rest). The normal one with the
+    // frame rate hint below takes 10 ms. So it is only the fallback.
     auto create = [&](bool hevc, bool low_latency) {
         const void* keys[] = {kVTVideoEncoderSpecification_EnableLowLatencyRateControl};
         const void* vals[] = {kCFBooleanTrue};
@@ -196,8 +198,8 @@ bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, u
         return true;
     };
     const bool want_hevc = impl_->is_hevc;
-    if (!create(want_hevc, true) && !create(want_hevc, false) &&
-        !(want_hevc && (create(false, true) || create(false, false)))) {
+    if (!create(want_hevc, false) && !create(want_hevc, true) &&
+        !(want_hevc && (create(false, false) || create(false, true)))) {
         return false;
     }
 
@@ -222,7 +224,8 @@ bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, u
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_MaxFrameDelayCount, delayRef);
     CFRelease(delayRef);
 
-    int32_t gop = static_cast<int32_t>(fps_ * 4);
+    // Only when asked for (first picture, lost data): a key picture every few seconds is a hitch every few seconds
+    int32_t gop = 10000000;
     CFNumberRef gopRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &gop);
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopRef);
     CFRelease(gopRef);
@@ -231,6 +234,15 @@ bool MacH264Encoder::Initialize(uint32_t width, uint32_t height, uint32_t fps, u
     CFNumberRef fpsRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps_i);
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsRef);
     CFRelease(fpsRef);
+
+    // macOS 15: as if up to 144 pictures a second were to come. The encoder then runs at the speed for that instead of
+    // just fast enough for the average, and each picture is ready sooner.
+    if (const auto* key = static_cast<const CFStringRef*>(dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_MaximumRealTimeFrameRate"))) {
+        int32_t max_fps = 144;
+        CFNumberRef maxRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &max_fps);
+        VTSessionSetProperty(impl_->session, *key, maxRef);
+        CFRelease(maxRef);
+    }
 
     SetDynamicRate(bitrate_kbps_, 0);
     VTCompressionSessionPrepareToEncodeFrames(impl_->session);
@@ -241,18 +253,22 @@ void MacH264Encoder::UpdateBitrate(uint32_t bitrate_kbps) {
     SetDynamicRate(bitrate_kbps, 0);
 }
 
-void MacH264Encoder::SetDynamicRate(uint32_t bitrate_kbps, uint32_t /*quality_0_100*/) {
+void MacH264Encoder::SetDynamicRate(uint32_t bitrate_kbps, uint32_t quality_0_100) {
     bitrate_kbps_ = std::clamp<uint32_t>(bitrate_kbps, 500, 80000);
     if (!impl_ || !impl_->session) return;
 
-    int32_t bps = static_cast<int32_t>(bitrate_kbps_ * 1000u);
+    // Once the picture stands still (see RemoteHost::StreamLoop) the encoder may spend more on each pass, or a page of
+    // text stays soft for a second. The host leaves so much time between the passes that the link carries them.
+    const bool still = quality_0_100 >= 88;
+    const double real_bps = bitrate_kbps_ * 1000.0;
+    int32_t bps = static_cast<int32_t>(real_bps * (still ? 4.0 : 1.0));
     CFNumberRef bpsRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bps);
     VTSessionSetProperty(impl_->session, kVTCompressionPropertyKey_AverageBitRate, bpsRef);
     CFRelease(bpsRef);
 
-    // At most 1.3x the average within any quarter second, so one big change cannot clog the link
-    double window_sec = 0.25;
-    double bytes_per_window = (static_cast<double>(bps) / 8.0) * window_sec * 1.3;
+    // A second, not less: with a shorter window the encoder skips pictures after a big change
+    double window_sec = 1.0;
+    double bytes_per_window = (real_bps / 8.0) * window_sec * 1.5 * (still ? 8.0 : 1.0);
     CFNumberRef bytesRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &bytes_per_window);
     CFNumberRef secRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &window_sec);
     const void* lims[2] = {bytesRef, secRef};

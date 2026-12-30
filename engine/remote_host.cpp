@@ -160,15 +160,21 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
     running_.store(true);
     cursor_resend_.store(true);
     stream_thread_ = std::thread(&RemoteHost::StreamLoop, this);
+    send_thread_ = std::thread(&RemoteHost::SendLoop, this);
     cursor_thread_ = std::thread(&RemoteHost::CursorLoop, this);
     return true;
 }
 
 void RemoteHost::Stop() {
-    running_.store(false);
+    {
+        std::lock_guard lk(cache_mtx_); // or the thread about to wait would miss it
+        running_.store(false);
+    }
+    outgoing_cv_.notify_all();
     if (stream_thread_.joinable()) {
         stream_thread_.join();
     }
+    if (send_thread_.joinable()) send_thread_.join();
     if (cursor_thread_.joinable()) cursor_thread_.join();
     audio_.Stop(); // before the transport it sends through; also gives the speakers back
     // Always release held buttons/modifiers, stop remote services, restore physical monitor, and remove virtual display
@@ -195,10 +201,25 @@ void RemoteHost::Stop() {
     ForgetSentFrames();
 }
 
-// Fragments of another picture size or display must not be sent again
+// Pictures of another size or display must not be sent any more, or again. A key picture has to follow.
 void RemoteHost::ForgetSentFrames() {
     std::lock_guard<std::mutex> lk(cache_mtx_);
     sent_cache_.clear();
+    outgoing_.clear();
+    ++send_epoch_;
+}
+
+void RemoteHost::SendLoop() {
+    std::unique_lock lk(cache_mtx_);
+    while (true) {
+        outgoing_cv_.wait(lk, [this] { return !running_.load() || !outgoing_.empty(); });
+        if (!running_.load()) return;
+        const OutgoingFrame f = std::move(outgoing_.front());
+        outgoing_.pop_front();
+        lk.unlock();
+        SendEncodedFrame(f);
+        lk.lock();
+    }
 }
 
 void RemoteHost::SetPrivacyScreen(bool enable) {
@@ -491,23 +512,19 @@ double RemoteHost::ChangedShare(const CapturedFrame& cap) {
     return (comparable && cols * rows > 0) ? static_cast<double>(changed) / static_cast<double>(cols * rows) : 1.0;
 }
 
-void RemoteHost::SendEncodedFrame(
-    uint32_t frame_id, Bytes annexb,
-    bool is_keyframe, uint32_t width, uint32_t height,
-    uint64_t capture_ts_us, uint16_t encode_ms)
-{
+void RemoteHost::SendEncodedFrame(const OutgoingFrame& f) {
+    const Bytes annexb = f.annexb;
     constexpr size_t kMaxChunk = kMaxUdpPayload - sizeof(VideoFragHeader);
     const auto frag_count = static_cast<uint16_t>((annexb.size() + kMaxChunk - 1) / kMaxChunk);
     if (frag_count == 0) return;
-    rate_ctl_.OnFrameSent(frame_id, annexb.size(), NowMs());
+    rate_ctl_.OnFrameSent(f.frame_id, annexb.size(), NowMs());
 
-    SentFrameCache cache_entry{.frame_id = frame_id, .is_keyframe = is_keyframe};
+    SentFrameCache cache_entry{.frame_id = f.frame_id, .is_keyframe = f.is_keyframe};
     cache_entry.raw_frag_payloads.reserve(frag_count);
     std::vector<Bytes> chunks;
     chunks.reserve(frag_count);
 
-    const uint8_t base_flags = is_keyframe ? FLAG_KEYFRAME : FLAG_NONE;
-    const auto codec_id = static_cast<uint16_t>(encoder_.CodecType() | (encoder_.IsFullRange() ? 0x0100u : 0u));
+    const uint8_t base_flags = f.is_keyframe ? FLAG_KEYFRAME : FLAG_NONE;
     const auto pace_start = std::chrono::steady_clock::now();
 
     for (uint16_t i = 0; i < frag_count; ++i) {
@@ -518,15 +535,15 @@ void RemoteHost::SendEncodedFrame(
         std::vector<uint8_t> pkt;
         pkt.reserve(sizeof(VideoFragHeader) + chunk.size());
         Append(pkt, VideoFragHeader{
-            .frame_id = frame_id,
+            .frame_id = f.frame_id,
             .frag_idx = i,
             .frag_count = frag_count,
-            .width = static_cast<uint16_t>(width),
-            .height = static_cast<uint16_t>(height),
+            .width = static_cast<uint16_t>(f.width),
+            .height = static_cast<uint16_t>(f.height),
             .frame_size = static_cast<uint32_t>(annexb.size()),
-            .capture_ts_us = capture_ts_us,
-            .encode_ms = encode_ms,
-            .codec_id = codec_id,
+            .capture_ts_us = f.capture_ts_us,
+            .encode_ms = f.encode_ms,
+            .codec_id = f.codec_id,
         });
         Append(pkt, chunk);
         Send(PKT_VIDEO_FRAG, pkt, base_flags);
@@ -551,17 +568,17 @@ void RemoteHost::SendEncodedFrame(
             std::vector<uint8_t> pkt;
             pkt.reserve(sizeof(VideoFecHeader) + sizeof(parity.xor_len) + parity.parity_data.size());
             Append(pkt, VideoFecHeader{
-                .frame_id = frame_id,
+                .frame_id = f.frame_id,
                 .group_start_idx = parity.group_start_idx,
                 .group_count = parity.group_count,
                 .frag_count = frag_count,
                 .max_frag_len = parity.max_frag_len,
-                .width = static_cast<uint16_t>(width),
-                .height = static_cast<uint16_t>(height),
+                .width = static_cast<uint16_t>(f.width),
+                .height = static_cast<uint16_t>(f.height),
                 .frame_size = static_cast<uint32_t>(annexb.size()),
-                .capture_ts_us = capture_ts_us,
-                .encode_ms = encode_ms,
-                .codec_id = codec_id,
+                .capture_ts_us = f.capture_ts_us,
+                .encode_ms = f.encode_ms,
+                .codec_id = f.codec_id,
             });
             Append(pkt, parity.xor_len);
             Append(pkt, parity.parity_data);
@@ -570,6 +587,7 @@ void RemoteHost::SendEncodedFrame(
     }
 
     std::lock_guard<std::mutex> lk(cache_mtx_);
+    if (f.epoch != send_epoch_) return;
     sent_cache_.push_back(std::move(cache_entry));
     while (sent_cache_.size() > 64) sent_cache_.pop_front();
 }
@@ -701,7 +719,21 @@ void RemoteHost::StreamLoop() {
         bool is_kf = false;
         if (!EncodeCaptured(picture, force_keyframe, encoded, is_kf)) return std::nullopt;
         const auto enc_ms = static_cast<uint16_t>(std::clamp<int64_t>(NowMs() - t0, 0, 65535));
-        SendEncodedFrame(frame_id++, encoded, is_kf, encoder_.Width(), encoder_.Height(), picture.capture_ts_us, enc_ms);
+        {
+            std::lock_guard lk(cache_mtx_);
+            outgoing_.push_back({
+                .frame_id = frame_id++,
+                .width = encoder_.Width(),
+                .height = encoder_.Height(),
+                .epoch = send_epoch_,
+                .annexb = encoded,
+                .is_keyframe = is_kf,
+                .capture_ts_us = picture.capture_ts_us,
+                .encode_ms = enc_ms,
+                .codec_id = static_cast<uint16_t>(encoder_.CodecType() | (encoder_.IsFullRange() ? 0x0100u : 0u)),
+            });
+        }
+        outgoing_cv_.notify_all();
         last_sent_ms = NowMs();
         return enc_ms;
     };
@@ -894,7 +926,12 @@ void RemoteHost::StreamLoop() {
 
         const uint32_t live_kbps = std::min(base_kbps, rate_ctl_.RateKbps());
 
-        if (rate_ctl_.ShouldHold(loop_start)) {
+        bool still_sending;
+        {
+            std::lock_guard lk(cache_mtx_);
+            still_sending = !outgoing_.empty(); // one on its way out and one waiting is enough
+        }
+        if (still_sending || rate_ctl_.ShouldHold(loop_start)) {
             // The link is still busy with earlier frames; the capturer keeps the newest picture for us
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             perf_held_ms += NowMs() - loop_start;
@@ -940,6 +977,8 @@ void RemoteHost::StreamLoop() {
             next_refine_ms = NowMs() + 33;
             if (const auto enc_ms = send_picture(last_static_cap, false)) {
                 count_picture(*enc_ms);
+                // No faster than the link carries it
+                next_refine_ms = std::max(next_refine_ms, NowMs() + static_cast<int64_t>(encoded.size() * 8 / std::max<uint32_t>(1, live_kbps)));
                 converged_passes = (encoded.size() < 3000) ? converged_passes + 1 : 0;
                 if (converged_passes >= 2) refine_passes_left = 0;
             }

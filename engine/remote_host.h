@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -91,9 +92,17 @@ private:
     void SendWallpaperPiece(int64_t now_ms);
     void PollAndSendCursorShape();
     void CursorLoop();
-    void SendEncodedFrame(uint32_t frame_id, Bytes annexb,
-                          bool is_keyframe, uint32_t width, uint32_t height,
-                          uint64_t capture_ts_us, uint16_t encode_ms);
+    // Encoded pictures leave on a thread of their own: a big one is spread over some milliseconds so that it does not
+    // flood a router, and the next one is encoded meanwhile
+    struct OutgoingFrame {
+        uint32_t frame_id = 0, width = 0, height = 0, epoch = 0;
+        std::vector<uint8_t> annexb;
+        bool is_keyframe = false;
+        uint64_t capture_ts_us = 0;
+        uint16_t encode_ms = 0, codec_id = 0;
+    };
+    void SendLoop();
+    void SendEncodedFrame(const OutgoingFrame& f);
 
     struct SentFrameCache {
         uint32_t frame_id = 0;
@@ -167,6 +176,10 @@ private:
 
     std::mutex cache_mtx_;
     std::deque<SentFrameCache> sent_cache_;
+    uint32_t send_epoch_ = 0; // a new one whenever pictures from before are of no use any more
+    std::deque<OutgoingFrame> outgoing_; // also cache_mtx_
+    std::condition_variable outgoing_cv_;
+    std::thread send_thread_;
 
     std::mutex input_dedup_mtx_;
     uint32_t recent_input_seqs_[32]{};

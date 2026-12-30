@@ -1,7 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -123,7 +126,23 @@ private:
     FrameAssembly* AssemblyFor(const UdpHeader& hdr, const Header& h); // rx_mtx_ held
     void TryFecRecovery(FrameAssembly& fa);
     std::vector<FrameAssembly> TakeReadyFrames(); // rx_mtx_ held
-    void DeliverCompleteFrame(const FrameAssembly& fa);
+    // Network thread -> decode thread -> show thread. The network never waits for the decoder, and the decoder starts
+    // the next picture while the graphics card finishes the last one: together they keep up with 60 a second where
+    // one after the other would not.
+    struct Decoded {
+        PlatformH264Decoder::Pending picture;
+        uint32_t frame_id = 0, width = 0, height = 0; // as sent by the host
+        uint16_t encode_ms = 0;
+        uint8_t codec = 0;
+        bool hw = false, is_keyframe = false;
+        size_t bytes = 0;
+        std::chrono::steady_clock::time_point started;
+    };
+    void Enqueue(std::vector<FrameAssembly> frames);
+    void DecodeLoop();
+    void ShowLoop();
+    bool Decode(const FrameAssembly& fa, Decoded& out);
+    void Show(Decoded& d);
     void WatchdogLoop();
 
     UdpP2PTransport* transport_ = nullptr;
@@ -161,8 +180,13 @@ private:
     bool got_first_keyframe_ = false;
     int64_t last_idr_req_ms_ = 0;
 
-    std::mutex dec_mtx_;
-    std::vector<uint8_t> decode_bgra_;
+    std::mutex work_mtx_;
+    std::condition_variable work_cv_;
+    std::deque<FrameAssembly> to_decode_;
+    std::deque<Decoded> to_show_;
+    std::thread decode_thread_;
+    std::thread show_thread_;
+    std::vector<uint8_t> shown_bgra_; // show thread
     uint16_t last_in_w_ = 0;
     uint16_t last_in_h_ = 0;
     int64_t last_stats_log_ms_ = 0;

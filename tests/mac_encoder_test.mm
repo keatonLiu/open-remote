@@ -84,6 +84,7 @@ bool Run(uint8_t codec, uint32_t kbps) {
     double enc_sum = 0;
     auto tick = std::chrono::steady_clock::now();
     auto wait = [&](int ms) { tick += std::chrono::milliseconds(ms); std::this_thread::sleep_until(tick); tick = std::max(tick, std::chrono::steady_clock::now()); };
+    enc->SetDynamicRate(kbps, 64); // as RemoteHost does while the picture changes, and 88 when it stands still
     for (int i = 0; i < 45; ++i) {
         wait(16);
         Draw(pb, 1 + i / 2, luma); // a completely new page every second frame
@@ -99,19 +100,24 @@ bool Run(uint8_t codec, uint32_t kbps) {
         return false;
     }
     const double soft = Psnr(luma, bgra);
-    int passes = 0;
-    for (; passes < 30; ++passes) { wait(33); if (encode(false)) last_size = out.size(); }
+    int passes = 0, clear = 0;
+    enc->SetDynamicRate(kbps, 88);
+    for (; passes < 30; ++passes) {
+        wait(33);
+        if (encode(false)) last_size = out.size();
+        if (clear == 0 && Psnr(luma, bgra) >= 30.0) clear = passes + 1;
+    }
     const double sharp = Psnr(luma, bgra);
     CVPixelBufferRelease(pb);
 
     const double motion_kbps = motion_frames ? motion_bytes * 8.0 * 60 / motion_frames / 1000 : 0;
     // At a low rate complete new 4K pages are expected to skip frames
-    const bool ok = sharp > 30.0 && sharp > soft && (motion_frames >= 30 || kbps < 30000);
+    const bool ok = sharp > 36.0 && clear > 0 && clear <= 20 && (motion_frames >= 40 || kbps < 30000);
     std::printf("%s %-10s motion %d of 44 frames codec=%u llrc=%d target=%u kbps: motion %.0f kbps (at 60 fps) largest=%zu KB keyframe=%zu KB "
-                "encode=%.1f ms skipped=%d | sharpness %.1f dB -> %.1f dB after %d passes, last pass %zu KB\n",
+                "encode=%.1f ms skipped=%d | sharpness %.1f dB -> %.1f dB after %d passes (30 dB after %d), last pass %zu KB\n",
                 ok ? "ok  " : "FAIL", "new pages", motion_frames, enc->CodecType(), enc->LowLatencyRateControl(), kbps, motion_kbps,
                 max_motion / 1024, first_kf / 1024, motion_frames ? enc_sum / motion_frames : 0, skipped, soft, sharp,
-                passes, last_size / 1024);
+                passes, clear, last_size / 1024);
     return ok;
 }
 
@@ -161,28 +167,36 @@ bool Drag(uint32_t w, uint32_t h, uint8_t codec, uint32_t kbps) {
     };
     auto tick = std::chrono::steady_clock::now();
     bool kf = false;
+    double enc_ms = 0;
     auto send = [&](int k, bool idr, int ms) {
         tick += std::chrono::milliseconds(ms);
         std::this_thread::sleep_until(tick);
         tick = std::max(tick, std::chrono::steady_clock::now());
-        return enc.EncodePixelBuffer(pbs[k], idr, out, kf) && dec.DecodeAnnexB(out.data(), out.size(), bgra, dw, dh, kf, true) && dw == w;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool sent = enc.EncodePixelBuffer(pbs[k], idr, out, kf);
+        enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return sent && dec.DecodeAnnexB(out.data(), out.size(), bgra, dw, dh, kf, true) && dw == w;
     };
     for (int i = 0; i < 30; ++i) send(0, i == 0, 33); // sharp to begin with
     if (dw != w) { std::printf("FAIL drag: nothing decoded\n"); return false; }
-    std::vector<double> still, moving;
+    std::vector<double> still, moving, took;
     size_t bytes = 0;
+    enc.SetDynamicRate(kbps, 64);
     int skipped = 0;
     constexpr int kSent = 120;
     int k = 0;
     for (int i = 1; i <= kSent; ++i) {
         k = i % kFrames;
-        if (!send(k, false, 16)) { skipped++; continue; }
+        const bool shown = send(k, false, 16);
+        took.push_back(enc_ms);
+        if (!shown) { skipped++; continue; }
         bytes += out.size();
         if (i < 20) continue;
         still.push_back(psnr(k, w * 3 / 4, w - 16, 16, h - 16));
         const uint32_t wx = 40 + (k < kFrames / 2 ? k : kFrames - k) * 12;
         moving.push_back(psnr(k, wx + 16, wx + ww - 16, wy + 16, wy + wh - 16));
     }
+    enc.SetDynamicRate(kbps, 88);
     int passes = 0;
     double after = 0;
     for (; passes < 30 && after < 32; ++passes) if (send(k, false, 33)) after = psnr(k, 16, w - 16, 16, h - 16);
@@ -190,9 +204,11 @@ bool Drag(uint32_t w, uint32_t h, uint8_t codec, uint32_t kbps) {
     std::sort(still.begin(), still.end());
     std::sort(moving.begin(), moving.end());
     const double st = still.empty() ? 0 : still[still.size() / 10], mv = moving.empty() ? 0 : moving[moving.size() / 2];
-    const bool ok = st > 28 && skipped <= kSent / 5 && after >= 28;
-    std::printf("%s drag %ux%u codec=%u %u kbps: %d of %d frames skipped, %.0f kbps used | still text %.1f dB (worst %.1f), "
-                "moving text %.1f dB, whole picture %.1f dB after %d passes\n", ok ? "ok  " : "FAIL", w, h, codec, kbps, skipped, kSent,
+    std::sort(took.begin(), took.end());
+    const double med = took[took.size() / 2]; // 60 pictures a second need less than 16 ms; some room for a busy Mac
+    const bool ok = st > 28 && skipped <= kSent / 5 && after >= 28 && (enc.CodecType() != 2 || med < 20);
+    std::printf("%s drag %ux%u codec=%u %u kbps: encode %.1f ms (95%% %.1f), %d of %d frames skipped, %.0f kbps used | still text %.1f dB (worst %.1f), "
+                "moving text %.1f dB, whole picture %.1f dB after %d passes\n", ok ? "ok  " : "FAIL", w, h, codec, kbps, med, took[took.size() * 95 / 100], skipped, kSent,
                 bytes * 8.0 * 60 / kSent / 1000, st, still.empty() ? 0 : still[0], mv, after, passes);
     return ok;
 }

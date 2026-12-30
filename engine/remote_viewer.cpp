@@ -47,6 +47,9 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
     if (!decoder_.Initialize(1920, 1080)) {
         return false;
     }
+    last_in_w_ = last_in_h_ = 0;
+    to_decode_.clear();
+    to_show_.clear();
 
     {
         std::lock_guard<std::mutex> lk(rx_mtx_);
@@ -103,21 +106,30 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
     });
     running_.store(true);
     watchdog_thread_ = std::thread(&RemoteViewer::WatchdogLoop, this);
+    decode_thread_ = std::thread(&RemoteViewer::DecodeLoop, this);
+    show_thread_ = std::thread(&RemoteViewer::ShowLoop, this);
     return true;
 }
 
 void RemoteViewer::Stop() {
-    running_.store(false);
+    {
+        std::lock_guard lk(work_mtx_); // or a thread about to wait would miss it
+        running_.store(false);
+    }
+    work_cv_.notify_all();
     audio_.Stop();
     svc_channel_.Clear();
     if (watchdog_thread_.joinable()) {
         watchdog_thread_.join();
     }
+    if (decode_thread_.joinable()) decode_thread_.join();
+    if (show_thread_.joinable()) show_thread_.join();
     if (transport_) {
         transport_->StopSession();
         transport_ = nullptr;
     }
-    std::lock_guard<std::mutex> lk(dec_mtx_);
+    to_decode_.clear();
+    to_show_.clear();
     decoder_.Shutdown();
 }
 
@@ -231,21 +243,60 @@ std::vector<RemoteViewer::FrameAssembly> RemoteViewer::TakeReadyFrames() {
     return ready;
 }
 
-void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
-    if (transport_) {
+void RemoteViewer::Enqueue(std::vector<FrameAssembly> frames) {
+    if (frames.empty()) return;
+    {
+        std::lock_guard lk(work_mtx_);
+        for (auto& f : frames) to_decode_.push_back(std::move(f));
+    }
+    work_cv_.notify_all();
+}
+
+void RemoteViewer::DecodeLoop() {
+    std::unique_lock lk(work_mtx_);
+    while (true) {
+        work_cv_.wait(lk, [this] { return !running_.load() || (!to_decode_.empty() && to_show_.size() < 2); });
+        if (!running_.load()) return;
+        const FrameAssembly fa = std::move(to_decode_.front());
+        to_decode_.pop_front();
+        lk.unlock();
+        // Only now, not when it arrived: the host sends less if the decoder falls behind
         Send(PKT_VIDEO_ACK, BytesOf(VideoAckPayload{.frame_id = fa.frame_id}));
+        Decoded d;
+        const bool ok = Decode(fa, d);
+        lk.lock();
+        if (!ok) continue;
+        to_show_.push_back(std::move(d));
+        work_cv_.notify_all();
     }
+}
+
+void RemoteViewer::ShowLoop() {
+    std::unique_lock lk(work_mtx_);
+    while (true) {
+        work_cv_.wait(lk, [this] { return !running_.load() || !to_show_.empty(); });
+        if (!running_.load()) return;
+        Decoded d = std::move(to_show_.front());
+        to_show_.pop_front();
+        lk.unlock();
+        work_cv_.notify_all();
+        Show(d);
+        lk.lock();
+    }
+}
+
+bool RemoteViewer::Decode(const FrameAssembly& fa, Decoded& out) {
     if (!got_first_keyframe_ && !fa.is_keyframe) {
-        int64_t now = NowMs();
-        if (now - last_idr_req_ms_ > 500) {
+        {
+            const int64_t now = NowMs();
+            std::lock_guard<std::mutex> lk(rx_mtx_);
+            if (now - last_idr_req_ms_ <= 500) return false;
             last_idr_req_ms_ = now;
-            RequestKeyFrame();
         }
-        return;
+        RequestKeyFrame();
+        return false;
     }
-    if (fa.is_keyframe) {
-        got_first_keyframe_ = true;
-    }
+    if (fa.is_keyframe) got_first_keyframe_ = true;
 
     size_t total_len = 0;
     for (const auto& f : fa.frags) total_len += f.size();
@@ -253,65 +304,59 @@ void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
     annexb.reserve(total_len);
     for (const auto& f : fa.frags) Append(annexb, f);
 
-    uint32_t out_w = 0, out_h = 0;
-    int64_t t0 = NowMs();
-    bool decoded = false;
-    uint8_t active_codec = CODEC_H264;
-    bool hw_dec = false;
-    {
-        std::lock_guard<std::mutex> lk(dec_mtx_);
-        uint8_t incoming_codec = (fa.codec_id == CODEC_H265) ? CODEC_H265 : CODEC_H264;
-        if (incoming_codec != decoder_.CodecType()) {
-            uint32_t init_w = fa.width ? fa.width : 1920;
-            uint32_t init_h = fa.height ? fa.height : 1080;
-            Logf("Viewer", "Switching decoder codec %u -> %u (%ux%u)",
-                 decoder_.CodecType(), incoming_codec, init_w, init_h);
-            decoder_.Initialize(init_w, init_h, incoming_codec);
-            last_in_w_ = fa.width;
-            last_in_h_ = fa.height;
-            if (!fa.is_keyframe) {
-                RequestKeyFrame();
-                return;
-            }
-        } else if (fa.width > 0 && fa.height > 0 && (fa.width != last_in_w_ || fa.height != last_in_h_)) {
-            if (last_in_w_ != 0) {
-                decoder_.ResetForStreamChange();
-            }
-            last_in_w_ = fa.width;
-            last_in_h_ = fa.height;
+    out.started = std::chrono::steady_clock::now();
+    const uint8_t incoming_codec = (fa.codec_id == CODEC_H265) ? CODEC_H265 : CODEC_H264;
+    if (incoming_codec != decoder_.CodecType()) {
+        const uint32_t init_w = fa.width ? fa.width : 1920;
+        const uint32_t init_h = fa.height ? fa.height : 1080;
+        Logf("Viewer", "Switching decoder codec %u -> %u (%ux%u)", decoder_.CodecType(), incoming_codec, init_w, init_h);
+        decoder_.Initialize(init_w, init_h, incoming_codec);
+        last_in_w_ = fa.width;
+        last_in_h_ = fa.height;
+        if (!fa.is_keyframe) {
+            RequestKeyFrame();
+            return false;
         }
-        decoded = decoder_.DecodeAnnexB(annexb.data(), annexb.size(), decode_bgra_, out_w, out_h,
-                                        fa.is_keyframe, fa.is_full_range);
-        active_codec = decoder_.CodecType();
-        hw_dec = decoder_.IsHardware();
+    } else if (fa.width > 0 && fa.height > 0 && (fa.width != last_in_w_ || fa.height != last_in_h_)) {
+        if (last_in_w_ != 0) decoder_.ResetForStreamChange();
+        last_in_w_ = fa.width;
+        last_in_h_ = fa.height;
     }
-    double dec_ms = static_cast<double>(std::max<int64_t>(0, NowMs() - t0));
+    if (!decoder_.Begin(annexb.data(), annexb.size(), out.picture, fa.is_keyframe, fa.is_full_range)) return false;
+    out.frame_id = fa.frame_id;
+    out.width = fa.width;
+    out.height = fa.height;
+    out.encode_ms = fa.encode_ms;
+    out.codec = decoder_.CodecType();
+    out.hw = decoder_.IsHardware();
+    out.is_keyframe = fa.is_keyframe;
+    out.bytes = total_len;
+    return true;
+}
 
-    if (decoded && out_w > 0 && out_h > 0) {
-        // What the host sent; the decoder may have fitted it to the window
-        const uint32_t pic_w = fa.width ? fa.width : out_w, pic_h = fa.height ? fa.height : out_h;
-        if (stats_.width != pic_w || stats_.height != pic_h || stats_.active_codec != active_codec) {
-            Logf("Viewer", "Decoded stream changed: %ux%u -> %ux%u codec=%s (%s) frame_id=%u kf=%d",
-                 stats_.width, stats_.height, pic_w, pic_h,
-                 active_codec == CODEC_H265 ? "H265" : "H264",
-                 hw_dec ? "HW" : "SW",
-                 fa.frame_id, fa.is_keyframe ? 1 : 0);
-        }
-        if (on_frame_) {
-            on_frame_(decode_bgra_.data(), out_w, out_h);
-        }
-        std::lock_guard<std::mutex> lk(stats_mtx_);
-        stat_frames_++;
-        stat_bytes_ += total_len;
-        stats_.width = pic_w;
-        stats_.height = pic_h;
-        stats_.active_codec = active_codec;
-        stats_.is_hw_decoder = hw_dec;
-        stats_.encode_ms = fa.encode_ms;
-        stats_.decode_ms = dec_ms;
-        double half_rtt = transport_ ? (transport_->GetStats().rtt_ms * 0.5) : 0.0;
-        stats_.frame_delay_ms = fa.encode_ms + half_rtt + dec_ms;
+void RemoteViewer::Show(Decoded& d) {
+    const uint32_t out_w = d.picture.width, out_h = d.picture.height; // the decoder may have fitted it to the window
+    if (!PlatformH264Decoder::Finish(d.picture, shown_bgra_) || out_w == 0 || out_h == 0) return;
+    const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d.started).count();
+    const uint32_t pic_w = d.width ? d.width : out_w, pic_h = d.height ? d.height : out_h;
+    if (on_frame_) on_frame_(shown_bgra_.data(), out_w, out_h);
+
+    const double half_rtt = transport_->GetStats().rtt_ms * 0.5;
+    std::lock_guard<std::mutex> lk(stats_mtx_);
+    if (stats_.width != pic_w || stats_.height != pic_h || stats_.active_codec != d.codec) {
+        Logf("Viewer", "Decoded stream changed: %ux%u -> %ux%u codec=%s (%s) frame_id=%u kf=%d",
+             stats_.width, stats_.height, pic_w, pic_h, d.codec == CODEC_H265 ? "H265" : "H264", d.hw ? "HW" : "SW",
+             d.frame_id, d.is_keyframe ? 1 : 0);
     }
+    stat_frames_++;
+    stat_bytes_ += d.bytes;
+    stats_.width = pic_w;
+    stats_.height = pic_h;
+    stats_.active_codec = d.codec;
+    stats_.is_hw_decoder = d.hw;
+    stats_.encode_ms = d.encode_ms;
+    stats_.decode_ms = dec_ms;
+    stats_.frame_delay_ms = d.encode_ms + half_rtt + dec_ms;
 }
 
 void RemoteViewer::OnPacket(const UdpHeader& hdr, Bytes payload) {
@@ -468,7 +513,7 @@ void RemoteViewer::OnVideoFrag(const UdpHeader& hdr, const VideoFragHeader& fh, 
         if (!fa->fec_packets.empty()) TryFecRecovery(*fa);
         if (fa->Complete()) ready = TakeReadyFrames();
     }
-    for (const auto& f : ready) DeliverCompleteFrame(f);
+    Enqueue(std::move(ready));
 }
 
 void RemoteViewer::OnVideoFec(const UdpHeader& hdr, const VideoFecHeader& fh, Bytes data) {
@@ -493,7 +538,7 @@ void RemoteViewer::OnVideoFec(const UdpHeader& hdr, const VideoFecHeader& fh, By
         TryFecRecovery(*fa);
         if (fa->Complete()) ready = TakeReadyFrames();
     }
-    for (const auto& f : ready) DeliverCompleteFrame(f);
+    Enqueue(std::move(ready));
 }
 
 void RemoteViewer::WatchdogLoop() {

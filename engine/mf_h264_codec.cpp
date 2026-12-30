@@ -12,6 +12,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "mfplat.lib")
@@ -484,8 +485,12 @@ bool MfH264Encoder::ConfigureTypes(uint32_t width, uint32_t height, uint32_t fps
         v.ulVal = 0; // Zero B-frames -> minimal encoding delay
         codec_api_->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
 
-        v.ulVal = fps * 4; // 4-second GOP to avoid frequent heavy IDR bursts
-        codec_api_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+        // Key pictures only when asked for (first picture, lost data): each one is a hitch
+        v.ulVal = std::min<ULONG>(60000u, fps * 600);
+        if (FAILED(codec_api_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v))) {
+            v.ulVal = fps * 4;
+            codec_api_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+        }
 
         v.ulVal = 55; // Balanced quality & speed for crisp desktop text
         codec_api_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
@@ -1184,9 +1189,12 @@ bool MaybeRewriteAnnexBSps(const uint8_t* data, size_t len, bool full_range, std
     return true;
 }
 
-bool MfH264Decoder::ExtractSampleToBgra(IMFSample* out_sample, std::vector<uint8_t>& out_bgra,
-                                        uint32_t& out_width, uint32_t& out_height, bool use_full_range) {
+bool MfH264Decoder::ExtractSample(IMFSample* out_sample, Pending& out, bool use_full_range) {
     if (!out_sample || width_ == 0 || height_ == 0) return false;
+    std::vector<uint8_t>& out_bgra = out.bgra;
+    uint32_t& out_width = out.width;
+    uint32_t& out_height = out.height;
+    out.on_gpu.reset();
     const uint32_t vw = (vis_width_ > 0 && vis_width_ <= width_) ? vis_width_ : width_;
     const uint32_t vh = (vis_height_ > 0 && vis_height_ <= height_) ? vis_height_ : height_;
 
@@ -1202,15 +1210,16 @@ bool MfH264Decoder::ExtractSampleToBgra(IMFSample* out_sample, std::vector<uint8
                 D3D11_TEXTURE2D_DESC td{};
                 gpu_tex->GetDesc(&td);
                 const uint64_t view = view_size_.load();
-                const double fit = std::min(static_cast<double>(view >> 32) / vw, static_cast<double>(view & 0xFFFFFFFFu) / vh);
-                if (fit > 0.05 && fit < 1.0) {
+                const double fit = std::min(1.0, std::min(static_cast<double>(view >> 32) / vw, static_cast<double>(view & 0xFFFFFFFFu) / vh));
+                if (fit > 0.05) {
                     uint32_t fw = std::max<uint32_t>(1, static_cast<uint32_t>(vw * fit + 0.5));
                     uint32_t fh = std::max<uint32_t>(1, static_cast<uint32_t>(vh * fit + 0.5));
                     // The window has the picture's shape but for rounding: fill it, a bar of a pixel or two would show
                     const uint32_t view_w = static_cast<uint32_t>(view >> 32), view_h = static_cast<uint32_t>(view);
-                    if (view_w - fw <= 3) fw = view_w;
-                    if (view_h - fh <= 3) fh = view_h;
-                    if (scaler_.Convert(d3d_dev_.Get(), d3d_ctx_.Get(), gpu_tex.Get(), subres, vw, vh, fw, fh, use_full_range, out_bgra)) {
+                    if (fit < 1.0 && view_w - fw <= 3) fw = view_w;
+                    if (fit < 1.0 && view_h - fh <= 3) fh = view_h;
+                    out.on_gpu = scaler_.Start(d3d_dev_.Get(), d3d_ctx_.Get(), gpu_tex.Get(), subres, vw, vh, fw, fh, use_full_range);
+                    if (out.on_gpu) {
                         out_width = fw;
                         out_height = fh;
                         return true;
@@ -1297,6 +1306,21 @@ bool MfH264Decoder::DecodeAnnexB(
     bool is_keyframe,
     bool is_full_range)
 {
+    Pending picture;
+    picture.bgra.swap(out_bgra); // its memory is used again
+    if (!Begin(data, len, picture, is_keyframe, is_full_range)) return false;
+    out_width = picture.width;
+    out_height = picture.height;
+    return Finish(picture, out_bgra);
+}
+
+bool MfH264Decoder::Finish(Pending& picture, std::vector<uint8_t>& out_bgra) {
+    if (const auto on_gpu = std::exchange(picture.on_gpu, nullptr)) return on_gpu->Read(out_bgra);
+    out_bgra.swap(picture.bgra);
+    return !out_bgra.empty();
+}
+
+bool MfH264Decoder::Begin(const uint8_t* data, size_t len, Pending& out, bool is_keyframe, bool is_full_range) {
     if (!mft_ || !data || len == 0) return false;
 
     std::vector<uint8_t> rewritten;
@@ -1358,7 +1382,7 @@ bool MfH264Decoder::DecodeAnnexB(
 
             IMFSample* out_sample = odb.pSample;
             if (out_sample) {
-                if (ExtractSampleToBgra(out_sample, out_bgra, out_width, out_height, use_full_range)) {
+                if (ExtractSample(out_sample, out, use_full_range)) {
                     got_any = true;
                 }
                 if (output_provides_samples_) out_sample->Release();
