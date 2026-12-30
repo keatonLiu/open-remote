@@ -670,6 +670,28 @@ private:
     QVariantAnimation* anim_ = nullptr;
 };
 
+// A name of any length: takes the room it needs if there is that much, and never makes the page wider than the window
+class NameLabel : public QLabel {
+public:
+    using QLabel::QLabel;
+    QSize minimumSizeHint() const override { return {48, QLabel::minimumSizeHint().height()}; }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setPen(palette().color(foregroundRole()));
+        p.setFont(font());
+        p.drawText(rect(), Qt::AlignLeft | Qt::AlignVCenter, fontMetrics().elidedText(text(), Qt::ElideRight, width()));
+    }
+    bool event(QEvent* e) override {
+        if (e->type() == QEvent::ToolTip && toolTip().isEmpty() && fontMetrics().horizontalAdvance(text()) > width()) {
+            QToolTip::showText(static_cast<QHelpEvent*>(e)->globalPos(), text(), this);
+            return true;
+        }
+        return QLabel::event(e);
+    }
+};
+
 // Quick Launch Circular Tile Button (+ 添加 / Saved App Shortcut) with smooth shadow lift on hover
 class QuickLaunchTileButton : public QPushButton {
 public:
@@ -778,6 +800,48 @@ private:
     bool is_add_ = false;
     double t_ = 0.0;
     QVariantAnimation* anim_ = nullptr;
+};
+
+// Tiles from left to right, in as many rows as it takes. A single one stands in the middle.
+class TileRows : public QWidget {
+public:
+    static constexpr int kGap = 14;
+    explicit TileRows(QWidget* parent) : QWidget(parent) { setMinimumWidth(120); }
+
+    void SetTiles(const QList<QWidget*>& tiles) {
+        for (QWidget* old : tiles_) {
+            old->hide();
+            old->deleteLater(); // may be the one that was just clicked
+        }
+        tiles_ = tiles;
+        for (QWidget* t : tiles_) t->show();
+        Arrange();
+    }
+    std::function<void(int)> on_height; // whenever the rows need another height
+
+protected:
+    void resizeEvent(QResizeEvent*) override { Arrange(); }
+
+private:
+    void Arrange() {
+        if (tiles_.isEmpty()) return;
+        const QSize tile = tiles_.first()->size();
+        const int per_row = std::max(1, (width() + kGap) / (tile.width() + kGap));
+        const int rows = (static_cast<int>(tiles_.size()) + per_row - 1) / per_row;
+        const int needed = rows * tile.height() + (rows - 1) * kGap;
+        const int top = std::max(0, (height() - needed) / 2);
+        const int left = tiles_.size() == 1 ? (width() - tile.width()) / 2 : 0;
+        for (int i = 0; i < tiles_.size(); ++i) {
+            tiles_[i]->move(left + i % per_row * (tile.width() + kGap), top + i / per_row * (tile.height() + kGap));
+        }
+        if (needed != needed_) {
+            needed_ = needed;
+            setMinimumHeight(needed);
+            if (on_height) on_height(needed);
+        }
+    }
+    QList<QWidget*> tiles_;
+    int needed_ = 0;
 };
 
 #ifdef __APPLE__
@@ -1819,7 +1883,7 @@ void MainWindow::BuildUi() {
     hero_status_pill_ = new StatusPill(hero_page);
     title_row->addWidget(hero_status_pill_, 0, Qt::AlignVCenter);
 
-    hero_device_name_ = new QLabel(QSysInfo::machineHostName(), hero_page);
+    hero_device_name_ = new NameLabel(QSysInfo::machineHostName(), hero_page);
     hero_device_name_->setStyleSheet("color:#161717; font-size:24px; font-weight:600; background:transparent;");
     title_row->addWidget(hero_device_name_);
 
@@ -2051,12 +2115,14 @@ void MainWindow::BuildUi() {
 
     auto* ql_box = new QFrame(quick_launch_section_);
     ql_box->setMinimumHeight(108);
-    quick_launch_section_->setMaximumHeight(200);
     ql_box->setStyleSheet(
         "QFrame { background-color:transparent; border:1.5px dashed #E0E5E8; border-radius:6px; }");
-    quick_launch_row_ = new QHBoxLayout(ql_box);
-    quick_launch_row_->setContentsMargins(20, 12, 20, 12);
-    quick_launch_row_->setSpacing(14);
+    auto* ql_lay = new QHBoxLayout(ql_box);
+    ql_lay->setContentsMargins(20, 12, 20, 12);
+    auto* tiles = new TileRows(ql_box);
+    tiles->on_height = [this](int needed) { quick_launch_section_->setMaximumHeight(108 + needed); };
+    ql_lay->addWidget(tiles);
+    quick_launch_tiles_ = tiles;
     ql_outer->addWidget(ql_box, 1);
     hp_lay->addWidget(quick_launch_section_, 1);
 
@@ -2103,9 +2169,10 @@ void MainWindow::BuildUi() {
     cred_row->addWidget(pwd_cap);
 
     password_edit_ = new QLineEdit(self_cred_panel_);
-    password_edit_->setFixedWidth(168);
+    password_edit_->setMinimumWidth(96); // with the smallest window
+    password_edit_->setMaximumWidth(168);
     password_edit_->setToolTip(QStringLiteral("8-16 位，同时包含字母和数字；字母区分大小写"));
-    cred_row->addWidget(password_edit_);
+    cred_row->addWidget(password_edit_, 1);
 
     auto* copy_pwd_btn = make_icon_btn("copy", QStringLiteral("复制密码"));
     connect(copy_pwd_btn, &QPushButton::clicked, this, [this, copy_pwd_btn]() {
@@ -2117,16 +2184,6 @@ void MainWindow::BuildUi() {
     connect(rand_pwd_btn, &QPushButton::clicked, this, [this]() { SetPassword(GeneratePassword()); });
     cred_row->addWidget(rand_pwd_btn);
 
-    // Not changed without asking: every computer that has saved the old one would be locked out
-    weak_password_btn_ = new QPushButton(QStringLiteral("密码较弱，点此更换"), self_cred_panel_);
-    weak_password_btn_->setFlat(true);
-    weak_password_btn_->setCursor(Qt::PointingHandCursor);
-    weak_password_btn_->setStyleSheet("color:#D97706; font-size:12px; border:none; background:transparent; padding:0 4px;");
-    weak_password_btn_->setToolTip(QStringLiteral("换成 8 位字母数字组合。更换后，保存过旧密码的设备需要重新输入一次"));
-    weak_password_btn_->setVisible(false);
-    connect(weak_password_btn_, &QPushButton::clicked, this, [this]() { SetPassword(GeneratePassword()); });
-    cred_row->addWidget(weak_password_btn_);
-
     auto* copy_both_btn = new QPushButton(QStringLiteral("复制ID+密码"), self_cred_panel_);
     copy_both_btn->setProperty("class", "PrimaryBtn");
     copy_both_btn->setStyleSheet("padding:5px 12px; font-size:12px;");
@@ -2134,7 +2191,7 @@ void MainWindow::BuildUi() {
         QString combined = QStringLiteral("设备ID: %1  密码: %2").arg(device_id_, password_);
         CopyWithFeedback(combined, copy_both_btn, QStringLiteral("✓ 已复制"));
     });
-    cred_row->addStretch(1);
+    cred_row->addStretch(0); // the password field comes first
     cred_row->addWidget(copy_both_btn);
     scp->addLayout(cred_row);
 
@@ -2152,7 +2209,7 @@ void MainWindow::BuildUi() {
     });
 
     auto* tog_row = new QHBoxLayout();
-    tog_row->setSpacing(18);
+    tog_row->setSpacing(10);
     allow_control_chk_ = new QCheckBox(QStringLiteral("允许被远控"), self_cred_panel_);
     allow_control_chk_->setChecked(true);
     connect(allow_control_chk_, &QCheckBox::toggled, this, [this](bool) { UpdatePowerAssertion(); });
@@ -2169,6 +2226,17 @@ void MainWindow::BuildUi() {
     tog_row->addWidget(auto_clip_chk_);
     tog_row->addWidget(default_privacy_chk_);
     tog_row->addStretch(1);
+
+    // Not changed without asking: every computer that has saved the old one would be locked out
+    weak_password_btn_ = new QPushButton(QStringLiteral("弱密码，点此更换"), self_cred_panel_);
+    weak_password_btn_->setMinimumWidth(60); // rather this one cut off than the whole page, whatever the font
+    weak_password_btn_->setFlat(true);
+    weak_password_btn_->setCursor(Qt::PointingHandCursor);
+    weak_password_btn_->setStyleSheet("color:#D97706; font-size:12px; border:none; background:transparent; padding:0;");
+    weak_password_btn_->setToolTip(QStringLiteral("换成 8 位字母数字组合。更换后，保存过旧密码的设备需要重新输入一次"));
+    weak_password_btn_->setVisible(false);
+    connect(weak_password_btn_, &QPushButton::clicked, this, [this]() { SetPassword(GeneratePassword()); });
+    tog_row->addWidget(weak_password_btn_); // here, because the row above has no room for it in a small window
     scp->addLayout(tog_row);
 
     hp_lay->addWidget(self_cred_panel_);
@@ -2498,22 +2566,15 @@ void MainWindow::SaveQuickLaunchItems(const QString& dev_id, const QList<QuickLa
 }
 
 void MainWindow::RebuildQuickLaunchPanel() {
-    if (!quick_launch_row_) return;
-    while (QLayoutItem* item = quick_launch_row_->takeAt(0)) {
-        if (QWidget* w = item->widget()) w->deleteLater();
-        delete item;
-    }
+    if (!quick_launch_tiles_) return;
+    QList<QWidget*> tiles;
 
     QString key = selected_device_id_.isEmpty() ? QString::fromLatin1(kSelfDeviceKey) : selected_device_id_;
     auto items = LoadQuickLaunchItems(key);
 
-    if (items.isEmpty()) {
-        quick_launch_row_->addStretch(1);
-    }
-
     for (int i = 0; i < items.size(); ++i) {
         const auto& it = items[i];
-        auto* btn = new QuickLaunchTileButton(it.name, false, quick_launch_row_->parentWidget());
+        auto* btn = new QuickLaunchTileButton(it.name, false, quick_launch_tiles_);
         btn->setToolTip(it.args.isEmpty()
             ? QStringLiteral("启动 %1 (%2)\n右键可移除").arg(it.name, it.target)
             : QStringLiteral("启动 %1 (%2 %3)\n右键可移除").arg(it.name, it.target, it.args));
@@ -2546,15 +2607,14 @@ void MainWindow::RebuildQuickLaunchPanel() {
             });
             m.exec(btn->mapToGlobal(pt));
         });
-        quick_launch_row_->addWidget(btn);
+        tiles.push_back(btn);
     }
 
-    auto* add_btn = new QuickLaunchTileButton(QStringLiteral("添加"), true, quick_launch_row_->parentWidget());
+    auto* add_btn = new QuickLaunchTileButton(QStringLiteral("添加"), true, quick_launch_tiles_);
     add_btn->setToolTip(QStringLiteral("添加常用远程应用到快速启动"));
     connect(add_btn, &QPushButton::clicked, this, &MainWindow::onAddQuickLaunchItem);
-    quick_launch_row_->addWidget(add_btn);
-
-    quick_launch_row_->addStretch(1);
+    tiles.push_back(add_btn);
+    static_cast<TileRows*>(quick_launch_tiles_)->SetTiles(tiles);
 }
 
 void MainWindow::onAddQuickLaunchItem() {

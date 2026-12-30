@@ -209,7 +209,7 @@ private:
     QPushButton* hero_tunnel_btn_ = nullptr;
     QPushButton* hero_grid_btn_ = nullptr;
     QWidget* quick_launch_section_ = nullptr;
-    QHBoxLayout* quick_launch_row_ = nullptr;
+    QWidget* quick_launch_tiles_ = nullptr;
     QWidget* self_cred_panel_ = nullptr;
     QLabel* device_id_lbl_ = nullptr;
     QLineEdit* password_edit_ = nullptr;
