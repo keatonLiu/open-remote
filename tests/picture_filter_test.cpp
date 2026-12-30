@@ -40,6 +40,12 @@ int main() {
     const QImage larger = FillSharp(halves, QSize(1500, 1200), 1.06);
     Check("also enlarges", larger.size() == QSize(1500, 1200) && qRed(larger.pixel(100, 100)) == 200 && qBlue(larger.pixel(1400, 100)) == 200);
 
+    // The picture under the mouse grows out of one that has all of what was visible before
+    const QImage zoomed = FillSharp(halves, QSize(500, 200), 1.05), with_rest = FillSharp(halves, QSize(500, 200), 1.05, QSize(13, 5));
+    Check("the same picture with more around it", with_rest.size() == QSize(526, 210) && with_rest.copy(13, 5, 500, 200) == zoomed);
+    const QImage tight = FillSharp(flat, QSize(797, 449), 1.05, QSize(20, 12)); // a little beyond the edge of the picture
+    Check("no foreign color at its edge", tight.pixel(0, 0) == qRgb(12, 130, 251) && tight.pixel(836, 472) == qRgb(12, 130, 251));
+
     QImage fine(1920, 1080, QImage::Format_RGB32); // like foliage or water: detail in every size
     uint32_t s = 1;
     for (int y = 0; y < 1080; ++y)

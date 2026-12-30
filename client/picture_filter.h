@@ -87,12 +87,14 @@ inline QImage ScaleSharp(const QImage& picture, const QRectF& part, const QSize&
     return result;
 }
 
-// The middle of the picture, as much as fits the shape of `to`; `zoom` 1.06 shows it 6 % larger
-inline QImage FillSharp(const QImage& picture, const QSize& to, double zoom = 1.0) {
+// The middle of the picture, as much as fits the shape of `to`; `zoom` 1.05 shows it 5 % larger. `around` adds that many
+// pixels on each side in the same scale, for a picture that is to be moved or made smaller afterwards.
+inline QImage FillSharp(const QImage& picture, const QSize& to, double zoom = 1.0, const QSize& around = QSize(0, 0)) {
     if (picture.isNull() || to.isEmpty()) return {};
     const double scale = std::max(static_cast<double>(to.width()) / picture.width(), static_cast<double>(to.height()) / picture.height()) * zoom;
-    const QSizeF part(to.width() / scale, to.height() / scale);
-    return ScaleSharp(picture, QRectF(QPointF((picture.width() - part.width()) / 2, (picture.height() - part.height()) / 2), part), to);
+    const QSize all = to + around * 2;
+    const QSizeF part(all.width() / scale, all.height() / scale);
+    return ScaleSharp(picture, QRectF(QPointF((picture.width() - part.width()) / 2, (picture.height() - part.height()) / 2), part), all);
 }
 
 } // namespace openremote

@@ -475,9 +475,8 @@ QFrame#InfoBanner {
 }
 
 QFrame#HeroCard {
-    background-color: #FFFFFF;
-    border: 1px solid #DFE2E4;
-    border-radius: 4px;
+    background: transparent;
+    border: none;
 }
 
 QLabel[class="CardTitle"] {

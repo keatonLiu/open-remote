@@ -397,19 +397,72 @@ std::vector<uint8_t> CaptureWallpaperJpeg() {
 }
 #endif
 
-// Smooth 260ms OutCubic wallpaper zoom-in (1.00x -> 1.06x) on hover with zero pixel jitter!
+// The part of the hero card a widget covers, in whole pixels of the screen. The card has no frame of its own: the picture
+// and the bar below it reach to the edge and the outline is drawn on top of them. At 125 % a frame around them would leave
+// half a pixel of the white card visible along the picture.
+class HeroCardPart {
+public:
+    HeroCardPart(QPainter& p, const QWidget* w, bool top) : p_(p) {
+        const QTransform to_screen = p.deviceTransform();
+        const QPoint first = to_screen.map(QPointF(0, 0)).toPoint();
+        const QPoint last = to_screen.map(QPointF(w->width(), w->height())).toPoint();
+        size_ = QSize(last.x() - first.x(), last.y() - first.y());
+        p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+        scale_ = UseScreenPixels(p, QPointF(0, 0));
+        line_ = std::max(1.0, std::floor(scale_));
+        // Only the outer corners are round. The straight side lies outside, so no line shows there.
+        const qreal beyond = 16 * scale_;
+        const QRectF all = QRectF(QPointF(0, 0), QSizeF(size_)).adjusted(0, top ? 0 : -beyond, 0, top ? beyond : 0);
+        const qreal round = 4 * scale_;
+        outline_.addRoundedRect(all.adjusted(line_ / 2, line_ / 2, -line_ / 2, -line_ / 2), round - line_ / 2, round - line_ / 2);
+        p.setClipPath(outline_); // the middle of the line, which covers the edge of what is painted before it
+    }
+
+    QSize Size() const { return size_; }
+    qreal Scale() const { return scale_; }
+
+    void DrawOutline() {
+        p_.setClipping(false);
+        p_.setBrush(Qt::NoBrush);
+        p_.setPen(QPen(QColor(0xDF, 0xE2, 0xE4), line_));
+        p_.drawPath(outline_);
+    }
+
+private:
+    QPainter& p_;
+    QSize size_;
+    qreal scale_ = 1, line_ = 1;
+    QPainterPath outline_;
+};
+
+class HeroBarWidget : public QWidget {
+public:
+    using QWidget::QWidget;
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        HeroCardPart card(p, this, false);
+        p.fillRect(QRect(QPoint(0, 0), card.Size()), Qt::white);
+        card.DrawOutline();
+    }
+};
+
+// The picture of a device. It grows by 5 % within 80 ms while the mouse is over it.
 class HeroBackdropWidget : public QFrame {
 public:
     explicit HeroBackdropWidget(QWidget* parent = nullptr) : QFrame(parent) {
         setFixedHeight(240);
         setCursor(Qt::PointingHandCursor);
         zoom_anim_ = new QVariantAnimation(this);
-        zoom_anim_->setDuration(260);
-        zoom_anim_->setEasingCurve(QEasingCurve::OutCubic);
+        zoom_anim_->setDuration(80);
         connect(zoom_anim_, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) {
             zoom_t_ = v.toDouble();
             update();
         });
+        prepare_.setSingleShot(true);
+        prepare_.setInterval(200);
+        connect(&prepare_, &QTimer::timeout, this, [this] { PrepareZoomed(); });
     }
 
     void SetCover(const QString& file) {
@@ -427,6 +480,7 @@ public:
 
 protected:
     void enterEvent(QEnterEvent* e) override {
+        PrepareZoomed(); // before the clock of the animation runs
         AnimateZoom(1.0);
         QFrame::enterEvent(e);
     }
@@ -447,64 +501,46 @@ protected:
 
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing, true);
-        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-
-        // Clean single-path clip: rounded top corners only, flush square bottom edge
-        QPainterPath clip;
-        const qreal r = 3.0;
-        const qreal w = static_cast<qreal>(width());
-        const qreal h = static_cast<qreal>(height());
-        clip.moveTo(0.0, h);
-        clip.lineTo(0.0, r);
-        clip.arcTo(QRectF(0.0, 0.0, r * 2.0, r * 2.0), 180.0, -90.0);
-        clip.lineTo(w - r, 0.0);
-        clip.arcTo(QRectF(w - r * 2.0, 0.0, r * 2.0, r * 2.0), 90.0, -90.0);
-        clip.lineTo(w, h);
-        clip.closeSubpath();
-        p.setClipPath(clip);
-
-        const qreal scale = 1.0 + (kZoom - 1.0) * zoom_t_;
+        HeroCardPart card(p, this, true);
+        const QSize px = card.Size();
+        const qreal zoom = 1.0 + (kZoom - 1.0) * zoom_t_;
 
         if (!cover_.isNull()) {
-            // Reduced once with a good filter for the size it is shown in, then drawn pixel for pixel. Only the 260 ms
-            // of zooming in between scale the larger one of the two, by a few percent.
-            const QTransform to_screen = p.deviceTransform();
-            const QPoint first = to_screen.map(QPointF(0, 0)).toPoint();
-            const QPoint last = to_screen.map(QPointF(w, h)).toPoint();
-            const QSize px(last.x() - first.x(), last.y() - first.y());
+            // Reduced with a good filter for the size it is shown in and drawn pixel for pixel, at rest as well as fully
+            // zoomed. In between the larger one is reduced by a few percent.
             if (made_for_ != px) {
                 made_for_ = px;
                 still_ = zoomed_ = QPixmap();
             }
-            const bool zooming = zoom_t_ > 0;
-            QPixmap& pm = zooming ? zoomed_ : still_;
-            if (pm.isNull()) pm = QPixmap::fromImage(FillSharp(cover_, px, zooming ? kZoom : 1.0));
-            const QSizeF part = QSizeF(px) * (zooming ? kZoom / scale : 1.0); // of the pixmap that is visible
-            p.save();
-            UseScreenPixels(p, QPointF(0, 0));
-            if (zoom_t_ > 0 && zoom_t_ < 1) {
-                p.drawPixmap(QRectF(QPointF(0, 0), QSizeF(px)), pm, QRectF(QPointF((px.width() - part.width()) / 2, (px.height() - part.height()) / 2), part));
+            if (zoom_t_ > 0) {
+                PrepareZoomed();
+                const QSizeF size = QSizeF(zoomed_.size()) * (zoom / kZoom); // never smaller than px
+                p.drawPixmap(QRectF(QPointF((px.width() - size.width()) / 2, (px.height() - size.height()) / 2), size), zoomed_, QRectF(zoomed_.rect()));
             } else {
-                p.drawPixmap(0, 0, pm);
+                if (still_.isNull()) {
+                    still_ = QPixmap::fromImage(FillSharp(cover_, px));
+                    prepare_.start();
+                }
+                p.drawPixmap(0, 0, still_);
             }
-            p.restore();
-
-            PaintBottomScrim(p);
+            PaintBottomScrim(p, px);
+            card.DrawOutline();
             return;
         }
 
         // Fallback: calm blue dusk over water, zoomed the same way
-        p.translate(w * 0.5, h * 0.5);
-        p.scale(scale, scale);
-        p.translate(-w * 0.5, -h * 0.5);
+        const qreal w = width(), h = height();
+        p.save();
+        p.translate(px.width() / 2.0, px.height() / 2.0);
+        p.scale(zoom * card.Scale(), zoom * card.Scale());
+        p.translate(-w / 2, -h / 2);
 
         QLinearGradient sky(0, 0, 0, h);
         sky.setColorAt(0.0, QColor(112, 146, 196));
         sky.setColorAt(0.52, QColor(226, 205, 214));
         sky.setColorAt(0.53, QColor(150, 184, 216));
         sky.setColorAt(1.0, QColor(30, 88, 134));
-        p.fillRect(QRectF(0, 0, w, h), sky);
+        p.fillRect(QRectF(-1, -1, w + 2, h + 2), sky);
 
         QPainterPath hills;
         const qreal hy = h * 0.53;
@@ -515,17 +551,26 @@ protected:
         hills.lineTo(w, hy);
         hills.closeSubpath();
         p.fillPath(hills, QColor(92, 116, 158));
-        p.resetTransform();
-        PaintBottomScrim(p);
+        p.restore();
+        PaintBottomScrim(p, px);
+        card.DrawOutline();
     }
 
 private:
     // Just enough for the white caption at the bottom to stay readable on bright pictures
-    void PaintBottomScrim(QPainter& p) {
-        QLinearGradient g(0, height() * 0.6, 0, height());
+    static void PaintBottomScrim(QPainter& p, const QSize& px) {
+        QLinearGradient g(0, px.height() * 0.6, 0, px.height());
         g.setColorAt(0.0, QColor(0, 0, 0, 0));
         g.setColorAt(1.0, QColor(0, 0, 0, 70));
-        p.fillRect(rect(), g);
+        p.fillRect(QRect(QPoint(0, 0), px), g);
+    }
+
+    // All of what is visible at rest, in the size it has when fully zoomed. It has to be larger than the widget: cut to
+    // the size of the widget it would not fill it while it grows.
+    void PrepareZoomed() {
+        if (cover_.isNull() || made_for_.isEmpty() || !zoomed_.isNull()) return;
+        auto around = [](int length) { return static_cast<int>(std::ceil(length * (kZoom - 1.0) / 2)); };
+        zoomed_ = QPixmap::fromImage(FillSharp(cover_, made_for_, kZoom, QSize(around(made_for_.width()), around(made_for_.height()))));
     }
 
     void AnimateZoom(double target) {
@@ -536,11 +581,12 @@ private:
         zoom_anim_->start();
     }
 
-    static constexpr qreal kZoom = 1.062;
+    static constexpr qreal kZoom = 1.05;
     QImage cover_;
     QString cover_version_;
     QPixmap still_, zoomed_; // cover_ in pixels of the screen, at rest and at full zoom
     QSize made_for_;
+    QTimer prepare_; // makes zoomed_ ahead of time, but not for every size while the window is being resized
     double zoom_t_ = 0.0;
     QVariantAnimation* zoom_anim_ = nullptr;
     std::function<void()> on_click_;
@@ -2019,9 +2065,9 @@ void MainWindow::BuildUi() {
     hc_lay->addWidget(backdrop);
 
     // Bottom White Action Bar: 文件传输 | 观看模式 | 终端 | 端口映射 | ⊞
-    auto* bar = new QWidget(hero_card);
+    auto* bar = new HeroBarWidget(hero_card);
     bar->setFixedHeight(50);
-    bar->setStyleSheet("background:#FFFFFF; border:none; border-bottom-left-radius:3px; border-bottom-right-radius:3px;");
+    bar->setStyleSheet("background:transparent; border:none;");
     auto* bar_lay = new QHBoxLayout(bar);
     bar_lay->setContentsMargins(8, 0, 8, 0);
     bar_lay->setSpacing(0);
