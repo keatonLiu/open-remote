@@ -150,6 +150,10 @@ jobs:
           ./build_macos/rate_controller_test
           ./build_macos/mac_encoder_test
 
+      - name: Test remote sound
+        timeout-minutes: 2
+        run: ./build_macos/audio_test
+
       - name: Upload macOS arm64 DMG artifact
         uses: actions/upload-artifact@v4
         with:

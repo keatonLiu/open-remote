@@ -852,6 +852,35 @@ QPushButton[class="VideoWinCloseBtn"]:hover {
     background-color: #E81123;
 }
 
+QSlider {
+    background: transparent;
+    min-height: 20px;
+}
+
+QSlider::groove:horizontal {
+    height: 4px;
+    border-radius: 2px;
+    background: #DDE3EA;
+}
+
+QSlider::sub-page:horizontal {
+    height: 4px;
+    border-radius: 2px;
+    background: #2B75F3;
+}
+
+QSlider::handle:horizontal {
+    width: 14px;
+    height: 14px;
+    margin: -5px 0px;
+    border-radius: 7px;
+    background: #2B75F3;
+}
+
+QSlider::sub-page:horizontal:disabled, QSlider::handle:horizontal:disabled {
+    background: #C5CCD6;
+}
+
 QPushButton[class="SegBtn"] {
     background-color: #F4F6FA;
     color: #4E5969;

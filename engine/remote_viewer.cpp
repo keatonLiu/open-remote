@@ -93,6 +93,9 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
         return false;
     }
 
+    audio_.Start([this, transport](uint8_t type, const void* data, size_t len) {
+        transport->SendAppPacket(type, FLAG_NONE, data, static_cast<uint16_t>(len), pkt_seq_.fetch_add(1));
+    });
     running_.store(true);
     watchdog_thread_ = std::thread(&RemoteViewer::WatchdogLoop, this);
     return true;
@@ -100,6 +103,7 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
 
 void RemoteViewer::Stop() {
     running_.store(false);
+    audio_.Stop();
     svc_channel_.Clear();
     if (watchdog_thread_.joinable()) {
         watchdog_thread_.join();
@@ -317,6 +321,16 @@ void RemoteViewer::DeliverCompleteFrame(const FrameAssembly& fa) {
 }
 
 void RemoteViewer::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t len) {
+    if (hdr.type == PKT_AUDIO_FRAME) {
+        audio_.OnFrame(payload, len);
+        return;
+    }
+    if (hdr.type == PKT_AUDIO_STATE && len >= sizeof(AudioStatePayload)) {
+        AudioStatePayload st{};
+        std::memcpy(&st, payload, sizeof(st));
+        audio_.OnState(st);
+        return;
+    }
     if (hdr.type == PKT_CLIPBOARD) {
         if (on_clipboard_ && len > 0) {
             on_clipboard_(std::string(reinterpret_cast<const char*>(payload), len));

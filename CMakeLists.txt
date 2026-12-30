@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(OpenRemote LANGUAGES CXX)
+project(OpenRemote LANGUAGES C CXX)
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -102,6 +102,27 @@ if(WIN32 OR APPLE)
         endforeach()
     endif()
 
+    # Remote sound: Opus codec + WASAPI / ScreenCaptureKit + CoreAudio
+    add_subdirectory(vendor/opus EXCLUDE_FROM_ALL)
+    if(WIN32)
+        set(AUDIO_PLATFORM_SRC engine/audio_win.cpp)
+    else()
+        set(AUDIO_PLATFORM_SRC engine/audio_mac.mm)
+        set_source_files_properties(engine/audio_mac.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    endif()
+    add_library(openremote_audio STATIC engine/audio_stream.cpp common/logger.cpp ${AUDIO_PLATFORM_SRC})
+    target_include_directories(openremote_audio PUBLIC common engine)
+    target_link_libraries(openremote_audio PUBLIC opus)
+    if(WIN32)
+        target_compile_definitions(openremote_audio PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(openremote_audio PUBLIC ole32 shell32)
+    else()
+        target_link_libraries(openremote_audio PUBLIC "-framework AudioToolbox" "-framework CoreAudio"
+            "-framework CoreMedia" "-framework Foundation" "-framework ScreenCaptureKit")
+    endif()
+    add_executable(audio_test tests/audio_test.cpp)
+    target_link_libraries(audio_test PRIVATE openremote_audio)
+
     set(CLIENT_COMMON_SRCS
         common/logger.cpp
         common/udp_transport.cpp
@@ -196,6 +217,11 @@ if(WIN32 OR APPLE)
 
     target_include_directories(OpenRemote PRIVATE common engine client)
 
+    target_link_libraries(OpenRemote PRIVATE openremote_audio)
+    if(WIN32)
+        target_link_libraries(openremote_selftest PRIVATE openremote_audio)
+    endif()
+
     # Remote terminal / port mapping shutdown regression test (no server or screen needed)
     add_executable(host_services_test
         tests/host_services_test.cpp common/logger.cpp common/udp_transport.cpp engine/host_services.cpp)
@@ -218,6 +244,7 @@ if(WIN32 OR APPLE)
         target_include_directories(motion_session_test PRIVATE common engine)
         target_compile_definitions(motion_session_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(motion_session_test PRIVATE
+            openremote_audio
             ws2_32 iphlpapi shell32 dwmapi d3d11 dxgi gdi32 user32 mfplat mfuuid wmcodecdspuuid ole32)
     endif()
 

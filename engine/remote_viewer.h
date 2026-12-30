@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#include "audio_stream.h"
 #include "fec_xor.h"
 #include "platform_engine.h"
 #include "protocol.h"
@@ -73,6 +74,9 @@ public:
     void SetPrivacyScreen(bool enable);
     void RequestKeyFrame();
 
+    // Sound of the remote computer. Settings may be changed any time, also before Start()
+    AudioReceiver& Audio() { return audio_; }
+
     // Reliable multiplexed service channel (File Transfer / Terminal / Port Mapping / Quick Launch)
     void SetServiceCallback(ServiceCallback cb);
     bool SendServiceMessage(uint8_t svc_id, uint8_t op, uint32_t stream_id, const void* data, size_t len);
@@ -111,6 +115,7 @@ private:
     void WatchdogLoop();
 
     UdpP2PTransport* transport_ = nullptr;
+    AudioReceiver audio_;
     PlatformH264Decoder decoder_;
     FrameCallback on_frame_;
     ClipboardCallback on_clipboard_;

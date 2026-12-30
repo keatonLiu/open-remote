@@ -1145,6 +1145,9 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
         } else {
             cur_codec_ = CODEC_H264;
         }
+        audio_on_ = st.value("audio_play", true).toBool();
+        audio_volume_ = std::clamp(st.value("audio_volume", 100).toInt(), 0, 100);
+        audio_mute_host_ = st.value("audio_mute_host", false).toBool();
     }
     QString title = target_alias_.isEmpty()
         ? QStringLiteral("OpenRemote - 设备 %1").arg(target_id_)
@@ -1198,6 +1201,7 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
     viewer_.SetHostStatusCallback([this](const HostStatusPayload& hs) {
         QMetaObject::invokeMethod(this, [this, hs]() { ApplyHostStatus(hs); }, Qt::QueuedConnection);
     });
+    ApplyAudio(false);
     viewer_.Start(
         transport, peer,
         [this](const uint8_t* bgra, uint32_t w, uint32_t h) {
@@ -1496,6 +1500,33 @@ void VideoWindow::BuildLatencyPopover() {
     latency_popover_->hide();
 }
 
+void VideoWindow::ApplyAudio(bool save) {
+    // Someone who only watches must not change anything over there
+    viewer_.Audio().Configure(audio_on_, audio_volume_, audio_mute_host_ && !view_only_);
+    if (audio_slider_) audio_slider_->setEnabled(audio_on_);
+    if (audio_mute_btn_) audio_mute_btn_->setEnabled(!view_only_);
+    UpdateAudioHint();
+    if (!save) return;
+    QSettings st("OpenRemote", "OpenRemote");
+    st.setValue("audio_play", audio_on_);
+    st.setValue("audio_volume", audio_volume_);
+    st.setValue("audio_mute_host", audio_mute_host_);
+}
+
+void VideoWindow::UpdateAudioHint() {
+    if (!audio_hint_) return;
+    QString text;
+    if (audio_on_ || audio_mute_host_) {
+        switch (viewer_.Audio().HostState()) {
+        case -1: if (has_stream_meta_) text = QStringLiteral("被控端版本较旧，请先更新"); break;
+        case AUDIO_HOST_UNSUPPORTED: text = QStringLiteral("被控端系统版本较低，不支持声音"); break;
+        case AUDIO_HOST_UNAVAILABLE: text = QStringLiteral("正在获取被控端声音..."); break;
+        default: if (viewer_.Audio().HostMuted()) text = QStringLiteral("被控端已静音"); break;
+        }
+    }
+    if (audio_hint_->text() != text) audio_hint_->setText(text);
+}
+
 void VideoWindow::BuildControlCenterPanel() {
     cc_panel_ = new QFrame(canvas_);
     cc_panel_->setObjectName("ControlCenterPanel");
@@ -1620,6 +1651,62 @@ void VideoWindow::BuildControlCenterPanel() {
     }
     lay->addLayout(codec_row);
 
+    // Remote sound: on/off, volume, and whether the remote speakers stay silent meanwhile
+    auto* snd_head = new QHBoxLayout();
+    auto* snd_lbl = new QLabel(QStringLiteral("声音"), cc_panel_);
+    snd_lbl->setProperty("class", "SectionTitle");
+    snd_head->addWidget(snd_lbl);
+    snd_head->addStretch(1);
+    audio_hint_ = new QLabel(cc_panel_);
+    audio_hint_->setProperty("class", "Muted");
+    snd_head->addWidget(audio_hint_);
+    lay->addLayout(snd_head);
+
+    auto* snd_row = new QHBoxLayout();
+    snd_row->setSpacing(6);
+    audio_btn_ = new QPushButton(QStringLiteral("播放被控端声音"), cc_panel_);
+    audio_btn_->setProperty("class", "SegBtn");
+    audio_btn_->setCheckable(true);
+    audio_btn_->setChecked(audio_on_);
+    connect(audio_btn_, &QPushButton::toggled, this, [this](bool on) {
+        audio_on_ = on;
+        ApplyAudio(true);
+    });
+    snd_row->addWidget(audio_btn_, 1);
+    audio_mute_btn_ = new QPushButton(QStringLiteral("被控端静音运行"), cc_panel_);
+    audio_mute_btn_->setProperty("class", "SegBtn");
+    audio_mute_btn_->setToolTip(QStringLiteral("被控端的扬声器不出声，本机仍可收听；远程结束后自动恢复"));
+    audio_mute_btn_->setCheckable(true);
+    audio_mute_btn_->setChecked(audio_mute_host_);
+    connect(audio_mute_btn_, &QPushButton::toggled, this, [this](bool on) {
+        audio_mute_host_ = on;
+        ApplyAudio(true);
+    });
+    snd_row->addWidget(audio_mute_btn_, 1);
+    lay->addLayout(snd_row);
+
+    auto* vol_row = new QHBoxLayout();
+    vol_row->setSpacing(10);
+    auto* vol_lbl = new QLabel(QStringLiteral("音量"), cc_panel_);
+    vol_lbl->setProperty("class", "Muted");
+    vol_row->addWidget(vol_lbl);
+    audio_slider_ = new QSlider(Qt::Horizontal, cc_panel_);
+    audio_slider_->setRange(0, 100);
+    audio_slider_->setPageStep(10);
+    audio_slider_->setValue(audio_volume_);
+    vol_row->addWidget(audio_slider_, 1);
+    auto* vol_val = new QLabel(QStringLiteral("%1%").arg(audio_volume_), cc_panel_);
+    vol_val->setProperty("class", "Muted");
+    vol_val->setFixedWidth(34);
+    vol_val->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    vol_row->addWidget(vol_val);
+    connect(audio_slider_, &QSlider::valueChanged, this, [this, vol_val](int v) {
+        audio_volume_ = v;
+        vol_val->setText(QStringLiteral("%1%").arg(v));
+        ApplyAudio(true);
+    });
+    lay->addLayout(vol_row);
+
     // Quick Action & Peripheral Grid (4x2)
     auto* fn_lbl = new QLabel(QStringLiteral("外设与快捷控制"), cc_panel_);
     fn_lbl->setProperty("class", "SectionTitle");
@@ -1695,6 +1782,7 @@ void VideoWindow::BuildControlCenterPanel() {
     connect(tile_viewonly, &QPushButton::toggled, this, [this, tile_viewonly](bool ctrl) {
         view_only_ = !ctrl;
         if (canvas_) canvas_->SetInputEnabled(ctrl);
+        ApplyAudio(false);
         tile_viewonly->setText(ctrl ? QStringLiteral("🖱 控制中") : QStringLiteral("👁 观看中"));
     });
     grid->addWidget(tile_viewonly, 2, 1);
@@ -2092,6 +2180,7 @@ void VideoWindow::ApplyHostStatus(const HostStatusPayload& status) {
 }
 
 void VideoWindow::onStatsTick() {
+    UpdateAudioHint();
     auto st = viewer_.GetStats();
     bool connected = (st.transport.mode == LinkMode::P2P_LAN ||
                       st.transport.mode == LinkMode::P2P_WAN ||

@@ -11,6 +11,7 @@
 #include <QMutex>
 #include <QPointer>
 #include <QPushButton>
+#include <QSlider>
 #include <QTimer>
 #include <QVariantAnimation>
 #include <QWidget>
@@ -288,6 +289,17 @@ private:
     uint32_t next_launch_id_ = 1;
 
     QTimer stats_timer_;
+
+    // Remote sound
+    bool audio_on_ = true;
+    int audio_volume_ = 100;
+    bool audio_mute_host_ = false;
+    QPushButton* audio_btn_ = nullptr;
+    QPushButton* audio_mute_btn_ = nullptr;
+    QSlider* audio_slider_ = nullptr;
+    QLabel* audio_hint_ = nullptr;
+    void ApplyAudio(bool save);
+    void UpdateAudioHint();
 };
 
 } // namespace openremote

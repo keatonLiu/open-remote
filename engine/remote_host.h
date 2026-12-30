@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#include "audio_stream.h"
 #include "host_services.h"
 #include "link_rate_controller.h"
 #include "platform_engine.h"
@@ -93,6 +94,7 @@ private:
 
     UdpP2PTransport* transport_ = nullptr;
     PlatformCapturer capturer_;
+    AudioSender audio_;
     PlatformH264Encoder encoder_;
     PlatformH264Encoder motion_encoder_; // reduced size, for motion the link cannot carry in full resolution
     uint32_t shrink_ = 1;                // 1 = full size, 2 = half, 3 = a third; stream thread only

@@ -151,6 +151,9 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
         return false;
     }
 
+    audio_.Start([this, transport](uint8_t type, const void* data, size_t len) {
+        transport->SendAppPacket(type, FLAG_NONE, data, static_cast<uint16_t>(len), pkt_seq_.fetch_add(1));
+    }, cfg.allow_input);
     running_.store(true);
     stream_thread_ = std::thread(&RemoteHost::StreamLoop, this);
     return true;
@@ -161,6 +164,7 @@ void RemoteHost::Stop() {
     if (stream_thread_.joinable()) {
         stream_thread_.join();
     }
+    audio_.Stop(); // before the transport it sends through; also gives the speakers back
     // Always release held buttons/modifiers, stop remote services, restore physical monitor, and remove virtual display
     svc_channel_.Clear(); // no new service requests from here on
     host_services_.StopAll();
@@ -405,6 +409,14 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, const uint8_t* payload, size_t l
             PrivacyScreenPayload pp{};
             std::memcpy(&pp, payload, sizeof(pp));
             pending_privacy_cmd_.store(pp.enable ? 1 : 0);
+        }
+        break;
+    }
+    case PKT_AUDIO_CONFIG: {
+        if (len >= sizeof(AudioConfigPayload)) {
+            AudioConfigPayload cfg{};
+            std::memcpy(&cfg, payload, sizeof(cfg));
+            audio_.OnConfig(cfg);
         }
         break;
     }
