@@ -69,6 +69,7 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
     }
 
     wp_jpeg_.clear();
+    clipboard_.Reset();
     svc_channel_.Reset(transport_, [this](uint8_t svc_id, uint8_t op, uint32_t stream_id, Bytes data) {
         if (svc_id == SVC_WALLPAPER) {
             if (wp_jpeg_.size() + data.size() > stream_id || stream_id > 4 * 1024 * 1024) return;
@@ -77,6 +78,10 @@ bool RemoteViewer::Start(UdpP2PTransport* transport, const PeerCandidates& peer,
                 Logf("Viewer", "Received the wallpaper (%zu bytes)", wp_jpeg_.size());
                 on_wallpaper_(wp_jpeg_);
             }
+            return;
+        }
+        if (svc_id == SVC_CLIPBOARD && op != CLIP_TOO_LONG) {
+            if (const auto text = clipboard_.OnPiece(op, stream_id, data); text && on_clipboard_) on_clipboard_(*text);
             return;
         }
         ServiceCallback cb;
@@ -129,9 +134,10 @@ void RemoteViewer::SendInputEvent(const InputEventPayload& ev, bool critical) {
     else Send(PKT_INPUT_EVENT, BytesOf(ev));
 }
 
-void RemoteViewer::SendClipboard(const std::string& utf8_text) {
-    if (!running_.load() || !transport_ || utf8_text.empty()) return;
-    Send(PKT_CLIPBOARD, BytesOf(utf8_text).first(std::min<size_t>(utf8_text.size(), kMaxUdpPayload)));
+bool RemoteViewer::SendClipboard(const std::string& utf8_text) {
+    if (!running_.load() || !transport_ || utf8_text.empty()) return true;
+    if (utf8_text.size() <= kMaxUdpPayload) Send(PKT_CLIPBOARD, BytesOf(utf8_text)); // for older hosts
+    return clipboard_.Offer(utf8_text);
 }
 
 void RemoteViewer::SendQosConfig(const QosConfigPayload& cfg) {
@@ -329,7 +335,7 @@ void RemoteViewer::OnPacket(const UdpHeader& hdr, Bytes payload) {
         svc_channel_.OnAckPacket(payload);
         break;
     case PKT_CLIPBOARD:
-        if (on_clipboard_ && !payload.empty()) on_clipboard_(std::string(TextOf(payload)));
+        if (on_clipboard_ && !payload.empty() && !clipboard_.PeerSendsPieces()) on_clipboard_(std::string(TextOf(payload)));
         break;
     case PKT_DISPLAY_LIST:
         if (!on_displays_) break;
@@ -495,6 +501,7 @@ void RemoteViewer::WatchdogLoop() {
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
         if (!running_.load()) break;
         svc_channel_.TickRetransmit();
+        clipboard_.SendPiece(svc_channel_);
 
         int64_t now = NowMs();
         std::vector<std::vector<uint8_t>> nack_pkts;

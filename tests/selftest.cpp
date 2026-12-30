@@ -61,10 +61,16 @@ int main(int argc, char** argv) {
     cfg.wallpaper_jpeg.resize(300 * 1024 + 7);
     for (size_t i = 0; i < cfg.wallpaper_jpeg.size(); ++i) cfg.wallpaper_jpeg[i] = static_cast<uint8_t>(i * 31 + (i >> 9));
     std::atomic<int> wallpapers{0};
+    std::string long_text; // far more than one packet, or what may arrive out of order
+    for (int i = 0; long_text.size() < 600 * 1024; ++i) long_text += "第" + std::to_string(i) + "行 clipboard\n";
+    const std::string old_text = "old" + std::string(3 * 1024 * 1024, 'x'); // copied right before the other one
+    std::atomic<int> long_texts{0};
 
     if (!host.Start(&host_tr, host_sees_viewer, cfg,
             [&](const std::string& txt) {
                 if (txt == "CLIP_V2H_OK") clip_host_got.store(true);
+                if (txt == long_text) long_texts.fetch_add(1);
+                if (txt.starts_with("old")) long_texts.fetch_add(100);
             })) {
         std::cerr << "[FAIL] RemoteHost::Start failed\n";
         return 3;
@@ -79,6 +85,8 @@ int main(int argc, char** argv) {
             },
             [&](const std::string& txt) {
                 if (txt == "CLIP_H2V_OK") clip_viewer_got.store(true);
+                if (txt == long_text) long_texts.fetch_add(1);
+                if (txt.starts_with("old")) long_texts.fetch_add(100);
             },
             [&](const DisplayListPayload& dl) {
                 display_count.store(dl.count);
@@ -111,7 +119,13 @@ int main(int argc, char** argv) {
     viewer.SendClipboard("CLIP_V2H_OK");
     host.SendClipboard("CLIP_H2V_OK");
     viewer.SendServiceString(SVC_FS, FS_LIST_REQ, 77, "");
-    std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const bool sent = viewer.SendClipboard(old_text) && host.SendClipboard(old_text);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const bool too_long_refused = !viewer.SendClipboard(std::string(5 * 1024 * 1024, 'y'));
+    const bool clipboard_ok = sent && too_long_refused && viewer.SendClipboard(long_text) && host.SendClipboard(long_text);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1400));
+    for (int i = 0; i < 160 && long_texts.load() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     for (int i = 0; i < 100 && wallpapers.load() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     auto vst = viewer.GetStats();
@@ -123,6 +137,7 @@ int main(int argc, char** argv) {
               << " displays=" << display_count.load()
               << " clip_v2h=" << clip_host_got.load()
               << " clip_h2v=" << clip_viewer_got.load()
+              << " clip_long=" << long_texts.load()
               << " fs_svc=" << fs_list_ok.load()
               << " wallpaper=" << wallpapers.load() << "\n";
 
@@ -130,7 +145,7 @@ int main(int argc, char** argv) {
     host.Stop();
 
     bool p2p_ok = (vst.transport.mode == LinkMode::P2P_LAN || vst.transport.mode == LinkMode::P2P_WAN);
-    if (!p2p_ok || decoded_frames.load() < 5 || display_count.load() < 1 || !clip_host_got.load() || !clip_viewer_got.load() || !fs_list_ok.load() || wallpapers.load() != 1) {
+    if (!p2p_ok || decoded_frames.load() < 5 || display_count.load() < 1 || !clip_host_got.load() || !clip_viewer_got.load() || !clipboard_ok || long_texts.load() != 2 || !fs_list_ok.load() || wallpapers.load() != 1) {
         std::cerr << "[FAIL] Verification criteria not met\n";
         return 5;
     }

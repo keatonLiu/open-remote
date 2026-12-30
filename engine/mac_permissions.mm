@@ -45,4 +45,10 @@ void ResetMacStaleTccPermissions() {
     @try { [t2 launchAndReturnError:nil]; [t2 waitUntilExit]; } @catch (NSException*) {}
 }
 
+long MacClipboardChangeCount() {
+    @autoreleasepool {
+        return static_cast<long>([NSPasteboard generalPasteboard].changeCount);
+    }
+}
+
 } // namespace openremote

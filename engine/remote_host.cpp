@@ -138,8 +138,13 @@ bool RemoteHost::Start(UdpP2PTransport* transport, const PeerCandidates& peer, c
         nack_rtx_sent_ = 0;
     }
 
+    clipboard_.Reset();
     svc_channel_.Reset(transport_, [this](uint8_t svc_id, uint8_t op, uint32_t stream_id, Bytes data) {
-        host_services_.OnMessage(svc_id, op, stream_id, data);
+        if (svc_id != SVC_CLIPBOARD) {
+            host_services_.OnMessage(svc_id, op, stream_id, data);
+        } else if (const auto text = clipboard_.OnPiece(op, stream_id, data); text && on_clipboard_) {
+            on_clipboard_(*text);
+        }
     });
     host_services_.AttachChannel(&svc_channel_);
 
@@ -209,9 +214,10 @@ void RemoteHost::SendUpdateState(uint8_t phase, uint8_t percent) {
     Send(PKT_HOST_UPDATE, BytesOf(HostUpdatePayload{.phase = phase, .percent = percent}));
 }
 
-void RemoteHost::SendClipboard(const std::string& utf8_text) {
-    if (!running_.load() || !transport_ || utf8_text.empty()) return;
-    Send(PKT_CLIPBOARD, BytesOf(utf8_text).first(std::min<size_t>(utf8_text.size(), kMaxUdpPayload)));
+bool RemoteHost::SendClipboard(const std::string& utf8_text) {
+    if (!running_.load() || !transport_ || utf8_text.empty()) return true;
+    if (utf8_text.size() <= kMaxUdpPayload) Send(PKT_CLIPBOARD, BytesOf(utf8_text)); // for older viewers
+    return clipboard_.Offer(utf8_text);
 }
 
 void RemoteHost::SendDisplayList() {
@@ -410,7 +416,7 @@ void RemoteHost::OnPacket(const UdpHeader& hdr, Bytes payload) {
         }
         break;
     case PKT_CLIPBOARD:
-        if (on_clipboard_ && !payload.empty()) on_clipboard_(std::string(TextOf(payload)));
+        if (on_clipboard_ && !payload.empty() && !clipboard_.PeerSendsPieces()) on_clipboard_(std::string(TextOf(payload)));
         break;
     case PKT_SVC_DATA:
         svc_channel_.OnDataPacket(payload);
@@ -712,6 +718,7 @@ void RemoteHost::StreamLoop() {
             cap.Clear();
             refine_passes_left = 0;
             svc_channel_.TickRetransmit();
+            clipboard_.SendPiece(svc_channel_);
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
@@ -872,6 +879,7 @@ void RemoteHost::StreamLoop() {
 
         int64_t loop_start = NowMs();
         svc_channel_.TickRetransmit();
+        clipboard_.SendPiece(svc_channel_);
         if (wallpaper_sent_ < wallpaper_jpeg_.size()) SendWallpaperPiece(loop_start);
         if (loop_start - last_meta_sync_ms >= 3000) {
             last_meta_sync_ms = loop_start;

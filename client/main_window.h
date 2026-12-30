@@ -123,7 +123,9 @@ private:
     QString FormatDeviceId(const QString& raw) const;
     QString LookupAlias(const QString& dev_id) const;
     QString GenerateDeviceId() const;
-    QString GeneratePassword() const;
+    static QString GeneratePassword();
+    static bool IsGoodPassword(const QString& password);
+    void SetPassword(const QString& password);
 
     QString profile_name_;
     QString device_id_;
@@ -208,6 +210,8 @@ private:
     QWidget* self_cred_panel_ = nullptr;
     QLabel* device_id_lbl_ = nullptr;
     QLineEdit* password_edit_ = nullptr;
+    QPushButton* weak_password_btn_ = nullptr;
+    QString password_; // the one in use; password_edit_ may be half typed
     QCheckBox* allow_control_chk_ = nullptr;
     QCheckBox* allow_input_chk_ = nullptr;
     QCheckBox* auto_clip_chk_ = nullptr;

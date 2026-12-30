@@ -9,6 +9,7 @@ Deploy on Beijing Alibaba Cloud 200Mbps Linux with:
 import argparse
 import asyncio
 import json
+import math
 import secrets
 import socket
 import struct
@@ -123,14 +124,55 @@ class RelayProtocol(asyncio.DatagramProtocol):
                 del self.sessions[tok]
 
 
+class PasswordGuard:
+    """Keeps passwords from being guessed, see the C++ edition"""
+
+    def __init__(self, first_wait: float):
+        self.first_wait = first_wait
+        self.by_address = {}  # key -> [wrong ones, time of the last one, blocked until]
+        self.by_device = {}
+        self.known = set()  # address and device that have been connected with the right password
+
+    def judge(self, address: str, device: str, correct: bool):
+        """Whether to accept this attempt, and how long to wait if there were too many wrong ones"""
+        now = time.time()
+        wait = self.by_address.get(address, (0, 0, 0))[2] - now
+        if (address, device) not in self.known:
+            wait = max(wait, self.by_device.get(device, (0, 0, 0))[2] - now)
+        if wait > 0:
+            return False, wait
+        if correct:
+            if len(self.known) >= 10000:
+                self.known.clear()
+            self.known.add((address, device))
+            return True, 0
+        for counters, key, allowed in ((self.by_address, address, 5), (self.by_device, device, 20)):
+            if len(counters) >= 10000:
+                for k in [k for k, e in counters.items() if now - e[1] > 3 * 3600]:
+                    del counters[k]
+            wrong, last, until = counters.get(key, (0, now, 0))
+            wrong = 1 if now - last > 3 * 3600 else wrong + 1
+            if wrong >= allowed:
+                until = now + self.first_wait * min(2 ** min(wrong - allowed, 4), 10)
+            counters[key] = (wrong, now, until)
+        return False, 0
+
+
 class SignalServer:
-    def __init__(self, relay_port: int):
+    def __init__(self, relay_port: int, first_wait: float):
         self.relay_port = relay_port
+        self.passwords = PasswordGuard(first_wait)
         self.devices: dict[str, DeviceRecord] = {}
         self.updating: dict[str, float] = {}  # gone for an update since
 
     def _alloc_token(self) -> int:
         return 1 + secrets.randbelow(0x7FFFFFFF)  # the two computers know each other by it: nobody may guess it
+
+    def _sign_off(self, dev_id, writer):
+        rec = self.devices.get(dev_id)
+        if rec and rec.writer is writer:  # or it has connected again meanwhile
+            del self.devices[dev_id]
+            print(f"[SIGNAL] Unregistered device={dev_id}")
 
     def _is_updating(self, dev_id: str) -> bool:
         return time.time() - self.updating.get(dev_id, 0) < 300
@@ -178,6 +220,8 @@ class SignalServer:
                     rec.pub_ip = str(msg.get("pub_ip", "") or peer_ip)
                     rec.pub_port = int(msg.get("pub_port", 0) or rec.udp_port)
                     rec.nat_type = str(msg.get("nat_type", "unknown"))
+                    if my_device_id != dev_id:
+                        self._sign_off(my_device_id, writer)
                     self.devices[dev_id] = rec
                     self.updating.pop(dev_id, None)
                     my_device_id = dev_id
@@ -224,15 +268,19 @@ class SignalServer:
                         await self.send_json(writer, {
                             "type": "connect_ack", "ok": False, "session_id": session_id,
                             "error": "Target device updating" if self._is_updating(target_id)
-                                     else f"目标设备 {target_id} 不在线"
+                                     else "Target device offline"
                         })
                         continue
-                    if target.token and target.token != req_token:
-                        await self.send_json(writer, {
-                            "type": "connect_ack", "ok": False, "session_id": session_id,
-                            "error": "访问密码错误"
-                        })
-                        continue
+                    if target.token:
+                        correct = secrets.compare_digest(target.token.encode(), req_token.encode())
+                        accepted, wait = self.passwords.judge(peer_ip, target_id, correct)
+                        if not accepted:
+                            await self.send_json(writer, {
+                                "type": "connect_ack", "ok": False, "session_id": session_id,
+                                "error": f"密码输错次数过多，请 {math.ceil(wait / 60)} 分钟后再试" if wait > 0
+                                         else "Invalid access password"
+                            })
+                            continue
 
                     relay_token = self._alloc_token()
                     from_pub_ip = str(msg.get("from_pub_ip", "") or peer_ip)
@@ -278,16 +326,14 @@ class SignalServer:
                     target_id = str(msg.get("target_id", "")).strip()
                     target = self.devices.get(target_id)
                     if target:
-                        await self.send_json(target.writer, {
-                            "type": "peer_disconnected",
-                            "session_id": str(msg.get("session_id", "")),
-                        })
+                        ended = {"type": "peer_disconnected", "session_id": str(msg.get("session_id", ""))}
+                        if msg.get("reason"):
+                            ended["reason"] = str(msg["reason"])
+                        await self.send_json(target.writer, ended)
         except Exception as e:
             print(f"[SIGNAL] Client error ({peer_ip}): {e}")
         finally:
-            if my_device_id and self.devices.get(my_device_id) and self.devices[my_device_id].writer is writer:
-                del self.devices[my_device_id]
-                print(f"[SIGNAL] Unregistered device={my_device_id}")
+            self._sign_off(my_device_id, writer)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -297,7 +343,7 @@ class SignalServer:
 
 async def main_async(args):
     loop = asyncio.get_running_loop()
-    signal_srv = SignalServer(args.relay_port)
+    signal_srv = SignalServer(args.relay_port, args.first_wait_ms / 1000)
     tcp_srv = await asyncio.start_server(signal_srv.handle_client, args.bind, args.signal_port)
 
     t1, _ = await loop.create_datagram_endpoint(lambda: StunProtocol(args.stun1), local_addr=(args.bind, args.stun1))
@@ -335,4 +381,5 @@ if __name__ == "__main__":
     p.add_argument("--stun1", type=int, default=21115)
     p.add_argument("--stun2", type=int, default=21118)
     p.add_argument("--relay-port", type=int, default=21117)
+    p.add_argument("--first-wait-ms", type=int, default=60000)  # for tests
     asyncio.run(main_async(p.parse_args()))

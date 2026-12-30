@@ -11,6 +11,7 @@
 
 #include "capture_size.h"
 #include "audio_stream.h"
+#include "clipboard_sync.h"
 #include "host_services.h"
 #include "link_rate_controller.h"
 #include "platform_engine.h"
@@ -65,7 +66,7 @@ public:
     void SetAllowInput(bool allow) { allow_input_.store(allow); }
     void SetPrivacyScreen(bool enable);
     bool IsPrivacyScreenEnabled() const { return privacy_screen_.IsEnabled(); }
-    void SendClipboard(const std::string& utf8_text);
+    bool SendClipboard(const std::string& utf8_text); // false: too long
     void SendUpdateState(uint8_t phase, uint8_t percent); // HostUpdatePhase
     HostRuntimeStats GetStats() const;
 
@@ -119,6 +120,7 @@ private:
     MacVirtualDisplayController virtual_display_;
 #endif
     ClipboardCallback on_clipboard_;
+    ClipboardSync clipboard_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> allow_input_{true};

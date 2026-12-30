@@ -78,6 +78,7 @@ enum ServiceId : uint8_t {
     SVC_TUNNEL = 3,
     SVC_LAUNCH = 4,
     SVC_WALLPAPER = 5, // Host -> Viewer: pieces of a JPEG in order, stream_id = its size (older viewers ignore it)
+    SVC_CLIPBOARD = 6, // Both ways: pieces of a text in order, stream_id = its size in bytes (older versions ignore it)
 };
 
 enum FsOp : uint8_t {
@@ -111,6 +112,12 @@ enum TunnelOp : uint8_t {
 enum LaunchOp : uint8_t {
     LAUNCH_RUN = 1,
     LAUNCH_ACK = 2,
+};
+
+enum ClipboardOp : uint8_t {
+    CLIP_BEGIN    = 1, // first piece; takes the place of a text that is not complete yet
+    CLIP_MORE     = 2,
+    CLIP_TOO_LONG = 3, // a text was copied that is too long to be sent
 };
 
 constexpr uint16_t kSvcFlagMore = 0x0001u; // Message continues in next sequential packet

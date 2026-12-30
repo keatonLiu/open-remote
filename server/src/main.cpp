@@ -39,6 +39,7 @@ inline void close_sock(sock_t s) { close(s); }
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -160,6 +161,69 @@ bool is_updating_locked(const std::string& id) {
     const auto it = g_updating.find(id);
     return it != g_updating.end() && NowMs() - it->second < kUpdatingMs;
 }
+
+// Keeps passwords from being guessed. Wrong ones are counted per address, whatever computers they were for, and per
+// computer, whatever addresses they came from. After too many, nothing is accepted for a minute, then two, and so on.
+class PasswordGuard {
+public:
+    int64_t first_wait_ms = 60 * 1000;
+
+    // Judges one attempt. Returns how long to wait, in ms, if there were too many wrong ones: a correct password is
+    // refused then as well, or the answers would still tell which one it is.
+    struct Verdict {
+        bool ok = false;
+        int64_t wait_ms = 0;
+    };
+    Verdict Judge(const std::string& address, const std::string& device, bool correct) {
+        std::lock_guard lk(mtx_);
+        const int64_t now = NowMs();
+        // Strangers must not be able to lock out those who have been here before
+        const std::string pair = address + ' ' + device;
+        const int64_t wait = std::max(by_address_.Wait(address, now), known_.contains(pair) ? 0 : by_device_.Wait(device, now));
+        if (wait > 0) return {.wait_ms = wait};
+        if (correct) {
+            if (known_.size() >= 10000) known_.clear();
+            known_.insert(pair);
+            return {.ok = true};
+        }
+        by_address_.CountWrong(address, now, 5, first_wait_ms);
+        by_device_.CountWrong(device, now, 20, first_wait_ms);
+        return {};
+    }
+
+private:
+    class Counters {
+    public:
+        int64_t Wait(const std::string& key, int64_t now) const {
+            const auto it = entries_.find(key);
+            return it != entries_.end() ? std::max<int64_t>(it->second.blocked_until - now, 0) : 0;
+        }
+
+        void CountWrong(const std::string& key, int64_t now, int allowed, int64_t first_wait_ms) {
+            const auto forgotten = [now](const auto& entry) { return now - entry.second.last_ms > 3 * 60 * 60 * 1000; };
+            if (entries_.size() >= 10000) std::erase_if(entries_, forgotten);
+            if (const auto it = entries_.find(key); it != entries_.end() && forgotten(*it)) entries_.erase(it);
+            Entry& e = entries_[key];
+            e.last_ms = now;
+            if (++e.wrong >= allowed) e.blocked_until = now + std::min(first_wait_ms << std::min(e.wrong - allowed, 4), 10 * first_wait_ms);
+        }
+
+    private:
+        struct Entry {
+            int wrong = 0;
+            int64_t last_ms = 0;
+            int64_t blocked_until = 0;
+        };
+        std::unordered_map<std::string, Entry> entries_;
+    };
+
+    std::mutex mtx_;
+    Counters by_address_;
+    Counters by_device_;
+    std::unordered_set<std::string> known_; // address and computer that have been connected with the right password
+};
+
+PasswordGuard g_passwords;
 
 // The two computers of a session know each other by this number, so nobody else may be able to guess it.
 // Below 2^31, because some programs read it as a signed number.
@@ -474,7 +538,13 @@ private:
             }
         }
         if (!target) return refuse(target_updating ? "Target device updating" : "Target device offline");
-        if (!target->token.empty() && target->token != json_get_str(line, "token")) return refuse("Invalid access password");
+        if (!target->token.empty()) {
+            const auto verdict = g_passwords.Judge(peer_ip_, target_id, target->token == json_get_str(line, "token"));
+            if (verdict.wait_ms > 0) { // shown to the user as it is
+                return refuse("密码输错次数过多，请 " + std::to_string((verdict.wait_ms + 59999) / 60000) + " 分钟后再试");
+            }
+            if (!verdict.ok) return refuse("Invalid access password");
+        }
 
         std::cout << "[SIGNAL] Match session=" << session_id << " " << from_id << " -> " << target_id << "\n";
 
@@ -532,6 +602,7 @@ int main(int argc, char** argv) {
         else if (arg == "--stun1") stun1_port = static_cast<uint16_t>(std::stoi(argv[++i]));
         else if (arg == "--stun2") stun2_port = static_cast<uint16_t>(std::stoi(argv[++i]));
         else if (arg == "--relay-port") relay_port = static_cast<uint16_t>(std::stoi(argv[++i]));
+        else if (arg == "--first-wait-ms") g_passwords.first_wait_ms = std::stoi(argv[++i]); // for tests
     }
 
 #ifdef _WIN32

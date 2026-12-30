@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "audio_stream.h"
+#include "clipboard_sync.h"
 #include "fec_xor.h"
 #include "platform_engine.h"
 #include "protocol.h"
@@ -68,7 +69,7 @@ public:
     bool IsRunning() const { return running_.load(); }
 
     void SendInputEvent(const InputEventPayload& ev, bool critical = false);
-    void SendClipboard(const std::string& utf8_text);
+    bool SendClipboard(const std::string& utf8_text); // false: too long
     void SendQosConfig(const QosConfigPayload& cfg);
     void SwitchDisplay(uint8_t display_index, uint32_t display_id = 0, bool take_focus = false);
     void SetVirtualDisplay(bool enable, uint16_t width = 1920, uint16_t height = 1080);
@@ -130,6 +131,7 @@ private:
     PlatformH264Decoder decoder_;
     FrameCallback on_frame_;
     ClipboardCallback on_clipboard_;
+    ClipboardSync clipboard_;
     DisplayListCallback on_displays_;
     PrivacyStateCallback on_privacy_;
     CursorShapeCallback on_cursor_;

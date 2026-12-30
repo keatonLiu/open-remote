@@ -177,7 +177,9 @@ jobs:
 
       - name: Test the server
         timeout-minutes: 2
-        run: python3 tests/server_test.py server/build/openremote_server
+        run: |
+          python3 tests/server_test.py server/build/openremote_server
+          python3 tests/server_test.py server/signal_relay_server.py
 
   publish-latest-release:
     name: Publish release of this version & update channel

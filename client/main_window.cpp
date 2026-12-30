@@ -1160,6 +1160,15 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     network_timer_.start();
     connect(&signal_client_, &SignalClient::logMessage, this, &MainWindow::onAppendLog);
     connect(QApplication::clipboard(), &QClipboard::dataChanged, this, &MainWindow::onLocalClipboardChanged);
+#ifdef __APPLE__
+    // Qt looks at the clipboard only when this program comes to the front, but who controls this Mac works in another
+    auto* clipboard_timer = new QTimer(this);
+    connect(clipboard_timer, &QTimer::timeout, this, [this, seen = MacClipboardChangeCount()]() mutable {
+        const long now = MacClipboardChangeCount();
+        if (std::exchange(seen, now) != now && (HostActive() || video_window_)) emit QApplication::clipboard()->dataChanged();
+    });
+    clipboard_timer->start(500);
+#endif
 
     host_stats_timer_.setInterval(700);
     connect(&host_stats_timer_, &QTimer::timeout, this, &MainWindow::onHostStatsTick);
@@ -1735,9 +1744,30 @@ QString MainWindow::GenerateDeviceId() const {
     return QString::number(v);
 }
 
-QString MainWindow::GeneratePassword() const {
-    uint32_t v = QRandomGenerator::global()->bounded(100000u, 999999u);
-    return QString::number(v);
+// Letters and digits, both of them, 8 to 16 characters
+bool MainWindow::IsGoodPassword(const QString& password) {
+    static const QRegularExpression rule(QStringLiteral("^(?=.*[0-9])(?=.*[A-Za-z])[A-Za-z0-9]{8,16}$"));
+    return rule.match(password).hasMatch();
+}
+
+QString MainWindow::GeneratePassword() {
+    static const QString chars = QStringLiteral("abcdefghjkmnpqrstuvwxyz23456789"); // without 0 and o, 1, i and l
+    for (;;) {
+        QString password;
+        while (password.size() < 8) password += chars[QRandomGenerator::system()->bounded(static_cast<int>(chars.size()))];
+        if (IsGoodPassword(password)) return password; // chance may have left out the digits
+    }
+}
+
+void MainWindow::SetPassword(const QString& password) {
+    password_ = password;
+    password_edit_->setText(password);
+    weak_password_btn_->setVisible(!IsGoodPassword(password));
+    SaveSettings();
+    signal_client_.UpdateEndpoint(lan_ips_, host_transport_.LocalPort(),
+                                  QString::fromStdString(nat_info_.public_ip),
+                                  nat_info_.public_port1,
+                                  QString::fromStdString(nat_info_.nat_type), password_);
 }
 
 QString MainWindow::FormatDeviceId(const QString& raw) const {
@@ -1769,7 +1799,7 @@ void MainWindow::CopyWithFeedback(const QString& text, QPushButton* btn, const Q
     if (auto* cb = QApplication::clipboard()) {
         cb->setText(text, QClipboard::Clipboard);
     }
-    onAppendLog(QStringLiteral("[剪贴板] 已复制: %1").arg(text));
+    onAppendLog(QStringLiteral("[剪贴板] 已复制")); // not what: it may be the password
 
     if (!btn) return;
     if (!btn->isVisible() || btn->text().isEmpty()) {
@@ -1973,7 +2003,7 @@ void MainWindow::BuildUi() {
                 CopyWithFeedback(device_id_, hero_banner_btn_);
             });
             menu.addAction(QStringLiteral("复制控制码 + 密码"), [this]() {
-                QString txt = QStringLiteral("设备ID: %1  密码: %2").arg(device_id_, password_edit_->text());
+                QString txt = QStringLiteral("设备ID: %1  密码: %2").arg(device_id_, password_);
                 CopyWithFeedback(txt, hero_banner_btn_);
             });
             menu.addAction(QStringLiteral("查看实时链路日志"), [this]() { onSwitchPage(4); });
@@ -2242,32 +2272,35 @@ void MainWindow::BuildUi() {
     cred_row->addWidget(pwd_cap);
 
     password_edit_ = new QLineEdit(self_cred_panel_);
-    password_edit_->setFixedWidth(96);
+    password_edit_->setFixedWidth(168);
+    password_edit_->setToolTip(QStringLiteral("8-16 位，同时包含字母和数字；字母区分大小写"));
     cred_row->addWidget(password_edit_);
 
     auto* copy_pwd_btn = make_icon_btn("copy", QStringLiteral("复制密码"));
     connect(copy_pwd_btn, &QPushButton::clicked, this, [this, copy_pwd_btn]() {
-        CopyWithFeedback(password_edit_->text(), copy_pwd_btn, QStringLiteral("✓ 已复制"));
+        CopyWithFeedback(password_, copy_pwd_btn, QStringLiteral("✓ 已复制"));
     });
     cred_row->addWidget(copy_pwd_btn);
 
     auto* rand_pwd_btn = make_icon_btn("refresh", QStringLiteral("换一个随机密码"));
-    connect(rand_pwd_btn, &QPushButton::clicked, this, [this]() {
-        password_edit_->setText(GeneratePassword());
-        SaveSettings();
-        signal_client_.UpdateEndpoint(lan_ips_, host_transport_.LocalPort(),
-                                      QString::fromStdString(nat_info_.public_ip),
-                                      nat_info_.public_port1,
-                                      QString::fromStdString(nat_info_.nat_type),
-                                      password_edit_->text());
-    });
+    connect(rand_pwd_btn, &QPushButton::clicked, this, [this]() { SetPassword(GeneratePassword()); });
     cred_row->addWidget(rand_pwd_btn);
+
+    // Not changed without asking: every computer that has saved the old one would be locked out
+    weak_password_btn_ = new QPushButton(QStringLiteral("密码较弱，点此更换"), self_cred_panel_);
+    weak_password_btn_->setFlat(true);
+    weak_password_btn_->setCursor(Qt::PointingHandCursor);
+    weak_password_btn_->setStyleSheet("color:#D97706; font-size:12px; border:none; background:transparent; padding:0 4px;");
+    weak_password_btn_->setToolTip(QStringLiteral("换成 8 位字母数字组合。更换后，保存过旧密码的设备需要重新输入一次"));
+    weak_password_btn_->setVisible(false);
+    connect(weak_password_btn_, &QPushButton::clicked, this, [this]() { SetPassword(GeneratePassword()); });
+    cred_row->addWidget(weak_password_btn_);
 
     auto* copy_both_btn = new QPushButton(QStringLiteral("复制ID+密码"), self_cred_panel_);
     copy_both_btn->setProperty("class", "PrimaryBtn");
     copy_both_btn->setStyleSheet("padding:5px 12px; font-size:12px;");
     connect(copy_both_btn, &QPushButton::clicked, this, [this, copy_both_btn]() {
-        QString combined = QStringLiteral("设备ID: %1  密码: %2").arg(device_id_, password_edit_->text());
+        QString combined = QStringLiteral("设备ID: %1  密码: %2").arg(device_id_, password_);
         CopyWithFeedback(combined, copy_both_btn, QStringLiteral("✓ 已复制"));
     });
     cred_row->addStretch(1);
@@ -2275,12 +2308,16 @@ void MainWindow::BuildUi() {
     scp->addLayout(cred_row);
 
     connect(password_edit_, &QLineEdit::editingFinished, this, [this]() {
-        SaveSettings();
-        signal_client_.UpdateEndpoint(lan_ips_, host_transport_.LocalPort(),
-                                      QString::fromStdString(nat_info_.public_ip),
-                                      nat_info_.public_port1,
-                                      QString::fromStdString(nat_info_.nat_type),
-                                      password_edit_->text());
+        const QString typed = password_edit_->text().trimmed();
+        if (typed != password_ && IsGoodPassword(typed)) {
+            SetPassword(typed);
+            return;
+        }
+        password_edit_->setText(password_);
+        if (typed != password_) {
+            QToolTip::showText(password_edit_->mapToGlobal(QPoint(0, password_edit_->height())),
+                               QStringLiteral("密码没有修改：需要 8-16 位，同时包含字母和数字"), password_edit_, {}, 5000);
+        }
     });
 
     auto* tog_row = new QHBoxLayout();
@@ -2810,9 +2847,13 @@ void MainWindow::LoadSettings() {
     device_id_lbl_->setText(formatted);
     if (assist_my_id_lbl_) assist_my_id_lbl_->setText(formatted);
 
-    QString pwd = s.value("password").toString();
-    if (pwd.isEmpty()) pwd = GeneratePassword();
-    password_edit_->setText(pwd);
+    password_ = s.value("password").toString();
+    if (password_.isEmpty()) {
+        password_ = GeneratePassword();
+        s.setValue("password", password_);
+    }
+    password_edit_->setText(password_);
+    weak_password_btn_->setVisible(!IsGoodPassword(password_));
 
     // Not in the settings page; whoever runs a server of their own changes these stored values
     server_host_ = s.value("server_host", "39.106.176.56").toString().trimmed();
@@ -2868,7 +2909,7 @@ void MainWindow::SaveSettings() {
     if (loading_settings_) return;
     QSettings s("OpenRemote", QString("Client_%1").arg(profile_name_));
     s.setValue("device_id", device_id_);
-    s.setValue("password", password_edit_->text());
+    s.setValue("password", password_);
     s.setValue("fec_enabled", fec_chk_->isChecked());
     s.setValue("prevent_sleep", prevent_sleep_chk_->isChecked());
     s.setValue("close_to_tray", close_action_combo_->currentData().toBool());
@@ -3150,9 +3191,9 @@ void MainWindow::onProbed(const NatProbeResult& result) {
     }
     const QString pub_ip = QString::fromStdString(nat_info_.public_ip);
     if (std::exchange(probe_again_, false) && signal_client_.IsConnected()) { // same network, only this was missing
-        signal_client_.UpdateEndpoint(lan_ips_, host_transport_.LocalPort(), pub_ip, nat_info_.public_port1, nat_text, password_edit_->text());
+        signal_client_.UpdateEndpoint(lan_ips_, host_transport_.LocalPort(), pub_ip, nat_info_.public_port1, nat_text, password_);
     } else {
-        signal_client_.ConnectToServer(server_host_, signal_port_, device_id_, password_edit_->text(),
+        signal_client_.ConnectToServer(server_host_, signal_port_, device_id_, password_,
                                        lan_ips_, host_transport_.LocalPort(), pub_ip, nat_info_.public_port1, nat_text);
     }
     RefreshNetworkStatus();
@@ -3446,7 +3487,7 @@ void MainWindow::onLocalClipboardChanged() {
     QString txt = QApplication::clipboard()->text();
     if (txt.isEmpty() || txt == last_host_clip_) return;
     last_host_clip_ = txt;
-    remote_host_.SendClipboard(txt.toUtf8().toStdString());
+    if (!remote_host_.SendClipboard(txt.toUtf8().toStdString())) onAppendLog(QStringLiteral("[剪贴板] 文字超过 4 MB，没有同步到控制端"));
 }
 
 void MainWindow::onIncomingCall(const IncomingCallInfo& info) {

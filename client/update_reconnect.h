@@ -49,6 +49,8 @@ public:
         if (!active_) return;
         if (ok) {
             Cancel();
+        } else if (error.contains(QStringLiteral("次数过多"))) {
+            GiveUp(error); // too many wrong passwords from here lately
         } else if (error.contains(QStringLiteral("密码")) || error.contains(QStringLiteral("password"), Qt::CaseInsensitive)) {
             GiveUp(QStringLiteral("远端的访问密码已更改，请重新输入密码连接")); // asking again cannot help
         } else {

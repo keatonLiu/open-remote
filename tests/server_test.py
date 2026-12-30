@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Talks to a freshly started server the way the programs do: server_test.py <path of openremote_server>"""
+"""Talks to a freshly started server the way the programs do: server_test.py <openremote_server or signal_relay_server.py>"""
 import json
 import os
 import socket
@@ -11,6 +11,7 @@ import time
 SIGNAL, STUN1, STUN2, RELAY = 31116, 31115, 31118, 31117
 MAGIC = 0x5555524D
 STUN_REQ, STUN_RESP, BIND, BIND_ACK, DATA = 1, 2, 3, 4, 21
+WAIT = 0.8  # seconds; 60 outside of this test
 failed = False
 
 
@@ -21,8 +22,8 @@ def check(ok, what):
 
 
 class Client:
-    def __init__(self, device_id=None, token="secret"):
-        self.s = socket.create_connection(("127.0.0.1", SIGNAL), timeout=5)
+    def __init__(self, device_id=None, token="secret", address="127.0.0.1"):
+        self.s = socket.create_connection(("127.0.0.1", SIGNAL), timeout=5, source_address=(address, 0))
         self.s.settimeout(3)
         self.f = self.s.makefile("r", encoding="utf-8")
         if device_id:
@@ -139,6 +140,27 @@ def run():
     host = Client("host")
     check(status("host") == (["host"], []), "back after the update")
 
+    # Every address of its own: whatever starts with 127 is this computer
+    limited = "次数过多"
+    guesser = Client(address="127.0.1.1")
+    errors = [call(guesser, "host", token=f"wrong{i}")["error"] for i in range(6)]
+    check(errors[:5] == ["Invalid access password"] * 5 and limited in errors[5], "five wrong passwords, then a break")
+    check(limited in call(guesser, "host")["error"] and limited in call(Client(address="127.0.1.1"), "host")["error"],
+          "during it not even the right one is accepted, nor on a new connection")
+    check(call(Client(address="127.0.1.2"), "host")["ok"], "others are not affected")
+    host.read()
+    time.sleep(WAIT * 1.2)
+    check(call(guesser, "host")["ok"], "accepted again after the break")
+    host.read()
+    again = [call(guesser, "host", token="wrong")["error"] for _ in range(2)]
+    time.sleep(WAIT * 1.2)
+    check(limited in again[1] and limited in call(guesser, "host")["error"], "the next break is longer")
+    for i in range(16):  # with those above far more than 20 for this computer, each from another place
+        call(Client(address=f"127.0.2.{i + 1}"), "host", token="guess")
+    check(limited in call(Client(address="127.0.3.1"), "host")["error"], "guessing from many places is limited too")
+    check(call(Client(address="127.0.1.2"), "host")["ok"], "but it does not lock out who has been here before")
+    host.read()
+
     two = Client("first")
     two.ask(type="register", device_id="second", token="", lan_ips=[], udp_port=1)
     check(status("first", "second") == (["second"], []), "a connection stands for one computer only")
@@ -162,7 +184,8 @@ def run():
     check(viewer.ask(type="ping") is not None and status("host") == (["host"], []), "computers that vanish while being written to")
 
 
-server = subprocess.Popen([os.path.abspath(sys.argv[1]), "--signal-port", str(SIGNAL), "--stun1", str(STUN1), "--stun2", str(STUN2),
+program = os.path.abspath(sys.argv[1])
+server = subprocess.Popen(([sys.executable] if program.endswith(".py") else []) + [program, "--first-wait-ms", str(int(WAIT * 1000)), "--signal-port", str(SIGNAL), "--stun1", str(STUN1), "--stun2", str(STUN2),
                            "--relay-port", str(RELAY)], stdout=subprocess.DEVNULL)
 try:
     for _ in range(50):

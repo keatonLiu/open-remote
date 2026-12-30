@@ -1470,6 +1470,8 @@ VideoWindow::VideoWindow(const QString& session_id, const QString& target_id,
                     int colon = payload.indexOf(':');
                     QString msg = (colon >= 0) ? QString::fromUtf8(payload.mid(colon + 1)) : QString::fromUtf8(payload);
                     emit launchResult(ok, msg);
+                } else if (svc_id == SVC_CLIPBOARD && op == CLIP_TOO_LONG && auto_clipboard_) {
+                    ShowHint(QStringLiteral("远端复制的文字太长（超过 4 MB），没有同步过来"), 5000);
                 }
             }, Qt::QueuedConnection);
         });
@@ -2353,7 +2355,7 @@ void VideoWindow::onLocalClipboardChanged() {
     QString txt = QApplication::clipboard()->text();
     if (txt.isEmpty() || txt == last_remote_clip_) return;
     last_remote_clip_ = txt;
-    viewer_.SendClipboard(txt.toUtf8().toStdString());
+    if (!viewer_.SendClipboard(txt.toUtf8().toStdString())) ShowHint(QStringLiteral("复制的文字太长（超过 4 MB），没有同步到远端"), 5000);
 }
 
 QSize VideoWindow::ScreenPixels() const {

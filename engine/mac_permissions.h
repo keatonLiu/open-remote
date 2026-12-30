@@ -9,4 +9,7 @@ void RequestMacScreenRecordingPermission();
 void RequestMacAccessibilityPermission();
 void ResetMacStaleTccPermissions();
 
+// Another number after every change of the clipboard, whatever program made it
+long MacClipboardChangeCount();
+
 } // namespace openremote
