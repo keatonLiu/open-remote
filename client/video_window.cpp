@@ -1139,7 +1139,7 @@ void VideoCanvasWidget::keyReleaseEvent(QKeyEvent* event) {
 
 class HostUpdateOverlay : public QWidget {
 public:
-    explicit HostUpdateOverlay(QWidget* parent) : QWidget(parent) {
+    HostUpdateOverlay(bool updating, QWidget* parent) : QWidget(parent), updating_(updating) {
         setObjectName("HostUpdateOverlay");
         setCursor(Qt::ArrowCursor);
         auto button = [this](const QString& text, const char* style) {
@@ -1214,14 +1214,17 @@ protected:
         p.setFont(f);
         p.setPen(Qt::white);
         p.drawText(QRectF(20, c.y() + 44, width() - 40, 30), Qt::AlignCenter,
-                   failed_ ? QStringLiteral("未能自动重新连接") : QStringLiteral("远端正在更新"));
+                   failed_ ? QStringLiteral("未能自动重新连接")
+                           : updating_ ? QStringLiteral("远端正在更新") : QStringLiteral("远端已离线"));
         f.setPixelSize(14);
         f.setBold(false);
         p.setFont(f);
         p.setPen(QColor(190, 199, 214));
         p.drawText(QRectF(20, c.y() + 80, width() - 40, 24), Qt::AlignCenter,
                    failed_ ? why_
-                           : QStringLiteral("更新完成后会自动重新连接，已等待 %1 秒").arg(clock_.elapsed() / 1000));
+                           : (updating_ ? QStringLiteral("更新完成后会自动重新连接，已等待 %1 秒")
+                                        : QStringLiteral("可能正在更新或重启，上线后会自动重新连接，已等待 %1 秒"))
+                                 .arg(clock_.elapsed() / 1000));
     }
 
 private:
@@ -1240,6 +1243,7 @@ private:
     QTimer spin_;
     QElapsedTimer clock_;
     QString why_;
+    bool updating_ = true;
     bool failed_ = false;
 };
 
@@ -2311,7 +2315,7 @@ void VideoWindow::ApplyHostUpdate(const HostUpdatePayload& update) {
     }
 }
 
-void VideoWindow::EnterUpdateWait() {
+void VideoWindow::EnterUpdateWait(bool updating) {
     if (update_overlay_ || !canvas_) return;
     if (fs_dialog_) fs_dialog_->close();
     if (term_dialog_) term_dialog_->close();
@@ -2329,7 +2333,7 @@ void VideoWindow::EnterUpdateWait() {
     viewer_.Stop();
     link_connected_ = false;
 
-    update_overlay_ = new HostUpdateOverlay(canvas_);
+    update_overlay_ = new HostUpdateOverlay(updating, canvas_);
     connect(update_overlay_->leave, &QPushButton::clicked, this, &QWidget::close);
     connect(update_overlay_->retry, &QPushButton::clicked, this, [this]() {
         update_overlay_->Wait();
@@ -2342,7 +2346,7 @@ void VideoWindow::EnterUpdateWait() {
 
 void VideoWindow::ShowUpdateFailed(const QString& why) {
     if (!update_overlay_) return;
-    update_overlay_->Fail(why.isEmpty() ? QStringLiteral("远端更新后仍未上线，请确认它已重新启动 OpenRemote") : why);
+    update_overlay_->Fail(why.isEmpty() ? QStringLiteral("远端仍未上线，请确认它已开机联网并启动 OpenRemote") : why);
 }
 
 void VideoWindow::ApplyHostStatus(const HostStatusPayload& status) {
@@ -2407,6 +2411,9 @@ void VideoWindow::onStatsTick() {
         host_status_clock_.invalidate();
         if (canvas_) canvas_->SetNotice(QString());
     }
+    // A living host answers pings several times a second, picture or not
+    if (st.transport.peer_silent_ms < 5000) silent_ticks_ = 0;
+    else if (silent_ticks_++ % 6 == 0) emit hostSilent();
     if (update_notice_clock_.isValid() && update_notice_clock_.elapsed() > 5000) {
         update_notice_clock_.invalidate(); // the end of the download was not reported (packet lost)
         if (canvas_) canvas_->SetNotice(QString());

@@ -184,7 +184,7 @@ public:
     bool IsViewOnly() const { return view_only_; }
 
     // The host restarts for an update: ends the stream, keeps the window and covers the last picture
-    void EnterUpdateWait();
+    void EnterUpdateWait(bool updating = true); // false: the host vanished without saying why
     bool IsWaitingForUpdate() const { return update_overlay_ != nullptr; }
     void ShowUpdateFailed(const QString& why);
 
@@ -202,6 +202,7 @@ signals:
     void qualityChanged(int bitrate_kbps, int fps);
     void launchResult(bool ok, const QString& message);
     void hostRestarting();     // entered the update wait
+    void hostSilent();         // nothing heard for a while, repeated: is it still online?
     void reconnectRequested(); // "retry" on the update screen
 
 protected:
@@ -238,6 +239,7 @@ private:
     void ApplyHostStatus(const HostStatusPayload& status);
     void ApplyHostUpdate(const HostUpdatePayload& update);
     HostUpdateOverlay* update_overlay_ = nullptr;
+    int silent_ticks_ = 0;
     QElapsedTimer update_notice_clock_; // running while the host reports a download
     QElapsedTimer host_status_clock_; // running while the host reports that it has no picture
     DisplayListPayload last_display_list_{};

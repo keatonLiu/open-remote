@@ -1094,6 +1094,12 @@ MainWindow::MainWindow(const QString& profile_name, QWidget* parent)
     connect(&signal_client_, &SignalClient::incomingCall, this, &MainWindow::onIncomingCall);
     connect(&signal_client_, &SignalClient::connectAck, this, &MainWindow::onConnectAck);
     connect(&signal_client_, &SignalClient::peerDisconnected, this, &MainWindow::onPeerDisconnected);
+    connect(&signal_client_, &SignalClient::deviceStatus, this, &MainWindow::onDeviceStatus);
+    status_timer_.setInterval(5000);
+    connect(&status_timer_, &QTimer::timeout, this, [this]() {
+        if (isVisible() && !isMinimized()) QueryDeviceStatus();
+    });
+    status_timer_.start();
     connect(&signal_client_, &SignalClient::logMessage, this, &MainWindow::onAppendLog);
     connect(QApplication::clipboard(), &QClipboard::dataChanged, this, &MainWindow::onLocalClipboardChanged);
 
@@ -1608,6 +1614,7 @@ void MainWindow::TellViewerAboutRestart() {
         }
         signal_client_.SendDisconnect(active_host_session_id_, active_host_peer_id_, UpdateRestartReason());
     }
+    signal_client_.SendUpdating();
     signal_client_.SignOff();
 }
 
@@ -2631,14 +2638,23 @@ void MainWindow::RefreshSelectedDeviceHero() {
     }
     QString title = cur.alias.isEmpty() ? QStringLiteral("设备 %1").arg(cur.device_id) : cur.alias;
     hero_device_name_->setText(title);
-    hero_status_pill_->setText(QStringLiteral("<span style='color:#0EFFAF;'>●</span>&nbsp;在线"));
+    const char* dot = "#9CA3AF";
+    QString state = QStringLiteral("状态未知");
+    switch (StateOf(cur.device_id)) {
+    case DeviceState::Online:   dot = "#0EFFAF"; state = QStringLiteral("在线"); break;
+    case DeviceState::Updating: dot = "#F5A524"; state = QStringLiteral("正在更新"); break;
+    case DeviceState::Offline:  state = QStringLiteral("离线"); break;
+    case DeviceState::Unknown:  break;
+    }
+    hero_status_pill_->setText(QStringLiteral("<span style='color:%1;'>●</span>&nbsp;%2").arg(QLatin1String(dot), state));
 
     bool viewing_this = (video_window_ && video_window_->TargetId() == cur.device_id);
     if (viewing_this) {
-        hero_banner_tag_->setText(QStringLiteral("被控中"));
-        hero_banner_lbl_->setText(QStringLiteral("本机正在控制此电脑"));
+        const bool waiting = video_window_->IsWaitingForUpdate();
+        hero_banner_tag_->setText(waiting ? QStringLiteral("等待重连") : QStringLiteral("被控中"));
+        hero_banner_lbl_->setText(waiting ? QStringLiteral("对方上线后会自动重新连接") : QStringLiteral("本机正在控制此电脑"));
         hero_banner_btn_->setText(QStringLiteral("断开所有远控"));
-        hero_center_status_lbl_->setText(QStringLiteral("已建立远程连接"));
+        hero_center_status_lbl_->setText(waiting ? QStringLiteral("远程连接已中断") : QStringLiteral("已建立远程连接"));
         hero_primary_btn_->setText(QStringLiteral("显示远控窗口"));
     } else {
         hero_banner_tag_->setText(QStringLiteral("待连接"));
@@ -3063,7 +3079,7 @@ void MainWindow::RebuildDeviceViews() {
         QString label = d.alias.isEmpty() ? FormatDeviceId(d.device_id) : d.alias;
         bool is_mac = label.contains("Mac", Qt::CaseInsensitive);
         bool viewing = (video_window_ && video_window_->TargetId() == d.device_id);
-        add_sidebar_item(d.device_id, label, true, viewing, is_mac);
+        add_sidebar_item(d.device_id, label, StateOf(d.device_id) == DeviceState::Online, viewing, is_mac);
     }
     sidebar_devices_layout_->addStretch(1);
     // Exactly fit the rows (up to 7), then scroll
@@ -3199,7 +3215,42 @@ void MainWindow::onProbeAndRegister() {
         QString::fromStdString(nat_info_.public_ip), nat_info_.public_port1, nat_text);
 }
 
-void MainWindow::onSignalStateChanged(bool /*connected*/) {
+void MainWindow::QueryDeviceStatus() {
+    if (saved_devices_.isEmpty() || !signal_client_.IsConnected()) return;
+    QStringList ids;
+    for (const auto& d : saved_devices_) ids << d.device_id;
+    signal_client_.QueryStatus(ids);
+}
+
+MainWindow::DeviceState MainWindow::StateOf(const QString& dev_id) const {
+    if (video_window_ && video_window_->TargetId() == dev_id && video_window_->IsLinkConnected()) return DeviceState::Online;
+    return device_states_.value(dev_id, DeviceState::Unknown);
+}
+
+void MainWindow::onDeviceStatus(const QStringList& online, const QStringList& updating) {
+    QHash<QString, DeviceState> now;
+    for (const auto& d : saved_devices_) {
+        now[d.device_id] = updating.contains(d.device_id) ? DeviceState::Updating
+                         : online.contains(d.device_id)   ? DeviceState::Online
+                                                          : DeviceState::Offline;
+    }
+    const bool changed = now != device_states_;
+    device_states_ = now;
+    if (video_window_ && !video_window_->IsWaitingForUpdate() &&
+        video_window_->Viewer()->GetStats().transport.peer_silent_ms >= 5000) {
+        // Silent and signed off: a crash, a reboot, or an update by a version that does not announce it. While the
+        // server still sees the computer it is only the direct connection that is troubled, which recovers itself.
+        const DeviceState st = device_states_.value(video_window_->TargetId(), DeviceState::Unknown);
+        if (st == DeviceState::Offline || st == DeviceState::Updating) video_window_->EnterUpdateWait(st == DeviceState::Updating);
+    }
+    if (changed) {
+        RebuildDeviceViews();
+        RefreshSelectedDeviceHero();
+    }
+}
+
+void MainWindow::onSignalStateChanged(bool connected) {
+    if (!connected) device_states_.clear(); // no longer known
     RebuildDeviceViews();
     RefreshSelectedDeviceHero();
     UpdateTrayStatus();
@@ -3208,6 +3259,7 @@ void MainWindow::onSignalStateChanged(bool /*connected*/) {
 void MainWindow::onRegistered(bool ok, const QString& obs_ip, quint16 relay_port, const QString& error) {
     if (ok) {
         onAppendLog(QStringLiteral("[信令] 注册成功! 观测IP=%1, Relay端口=%2").arg(obs_ip).arg(relay_port));
+        QueryDeviceStatus();
     } else {
         onAppendLog(QStringLiteral("[信令] 注册失败: %1").arg(error));
     }
@@ -3299,7 +3351,16 @@ void MainWindow::onConnectAck(const ConnectAckInfo& info) {
         pending_viewer_launch_target_.clear();
         pending_viewer_launch_args_.clear();
         onAppendLog(QStringLiteral("[主控] 连接被拒绝: %1").arg(info.error));
-        QMessageBox::warning(this, QStringLiteral("连接失败"), info.error);
+        QString why = info.error;
+        if (why.contains(QStringLiteral("updating"))) {
+            why = QStringLiteral("对方正在更新 OpenRemote，通常一分钟内完成。\n设备状态变回「在线」后即可连接。");
+        } else if (why.contains(QStringLiteral("offline")) || why.contains(QStringLiteral("不在线"))) {
+            why = QStringLiteral("对方不在线。\n请确认它已开机联网并启动 OpenRemote；如果刚刚更新过，请稍等片刻再试。");
+        } else if (why.contains(QStringLiteral("password"))) {
+            why = QStringLiteral("访问密码错误");
+        }
+        QueryDeviceStatus();
+        QMessageBox::warning(this, QStringLiteral("连接失败"), why);
         return;
     }
 
@@ -3361,9 +3422,13 @@ void MainWindow::onConnectAck(const ConnectAckInfo& info) {
         SaveSettings();
     });
     connect(video_window_, &VideoWindow::hostRestarting, this, [this]() {
-        onAppendLog(QStringLiteral("[主控] 远端正在更新，等待它重新上线..."));
+        onAppendLog(QStringLiteral("[主控] 远端正在更新或已离线，等待它重新上线..."));
         update_reconnect_.Begin();
+        QueryDeviceStatus();
+        RebuildDeviceViews(); // no longer "online" because of this window
+        RefreshSelectedDeviceHero();
     });
+    connect(video_window_, &VideoWindow::hostSilent, this, &MainWindow::QueryDeviceStatus);
     connect(video_window_, &VideoWindow::reconnectRequested, this, [this]() { update_reconnect_.Begin(true); });
     connect(video_window_, &VideoWindow::sessionClosed, this, [this](const QString& sid, const QString& tid) {
         if (video_window_ && video_window_->IsWaitingForUpdate()) StopUpdateReconnect();
@@ -3380,13 +3445,14 @@ void MainWindow::onConnectAck(const ConnectAckInfo& info) {
     }
     video_window_->show();
     if (updated) {
-        onAppendLog(QStringLiteral("[主控] 远端已更新完成，已自动重新连接"));
+        onAppendLog(QStringLiteral("[主控] 远端已重新上线，已自动重新连接"));
         updated->close();
     }
     selected_device_id_ = info.peer_id;
     RebuildDeviceViews();
     RefreshSelectedDeviceHero();
     onSwitchPage(0);
+    QueryDeviceStatus();
 }
 
 void MainWindow::onLocalClipboardChanged() {

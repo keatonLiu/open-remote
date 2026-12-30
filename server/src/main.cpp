@@ -131,6 +131,8 @@ struct DeviceInfo {
 
 std::mutex g_dev_mtx;
 std::unordered_map<std::string, std::shared_ptr<DeviceInfo>> g_devices;
+std::unordered_map<std::string, int64_t> g_updating; // gone for an update since; under g_dev_mtx
+constexpr int64_t kUpdatingMs = 5 * 60 * 1000;
 std::atomic<uint32_t> g_next_token{100001};
 
 void send_line(const std::shared_ptr<DeviceInfo>& dev, const std::string& line) {
@@ -349,6 +351,7 @@ void handle_signal_client(sock_t csock, sockaddr_in peer_addr, uint16_t relay_po
                 {
                     std::lock_guard<std::mutex> lk(g_dev_mtx);
                     g_devices[dev_id] = dev;
+                    g_updating.erase(dev_id);
                 }
                 my_device_id = dev_id;
                 my_dev = dev;
@@ -374,6 +377,41 @@ void handle_signal_client(sock_t csock, sockaddr_in peer_addr, uint16_t relay_po
                     if (lans != "[]") my_dev->lan_ips_json = lans;
                     my_dev->last_seen_ms = now_ms();
                 }
+            } else if (mtype == "updating") {
+                // Sent right before the device goes offline to install a new version
+                if (my_dev) {
+                    std::lock_guard<std::mutex> lk(g_dev_mtx);
+                    for (auto it = g_updating.begin(); it != g_updating.end();) {
+                        if (now_ms() - it->second > kUpdatingMs) it = g_updating.erase(it);
+                        else ++it;
+                    }
+                    g_updating[my_device_id] = now_ms();
+                }
+            } else if (mtype == "query_status") {
+                const std::string ids = json_get_raw_array(line, "ids");
+                std::string online, updating;
+                {
+                    std::lock_guard<std::mutex> lk(g_dev_mtx);
+                    size_t pos = 0;
+                    for (int count = 0; count < 200; ++count) {
+                        const size_t b = ids.find('"', pos);
+                        if (b == std::string::npos) break;
+                        const size_t e = ids.find('"', b + 1);
+                        if (e == std::string::npos) break;
+                        const std::string id = ids.substr(b + 1, e - b - 1);
+                        pos = e + 1;
+                        auto up = g_updating.find(id);
+                        auto it = g_devices.find(id);
+                        std::string* list = nullptr;
+                        if (up != g_updating.end() && now_ms() - up->second < kUpdatingMs) list = &updating;
+                        // Clients ping every 10 s; a computer that lost its network never says goodbye
+                        else if (it != g_devices.end() && now_ms() - it->second->last_seen_ms < 35000) list = &online;
+                        if (list) *list += (list->empty() ? "\"" : ",\"") + json_escape(id) + "\"";
+                    }
+                }
+                const std::string reply = "{\"type\":\"device_status\",\"online\":[" + online + "],\"updating\":[" + updating + "]}\n";
+                if (my_dev) send_line(my_dev, reply);
+                else send_all(csock, reply);
             } else if (mtype == "connect_req") {
                 std::string target_id = json_get_str(line, "target_id");
                 std::string req_token = json_get_str(line, "token");
@@ -381,10 +419,13 @@ void handle_signal_client(sock_t csock, sockaddr_in peer_addr, uint16_t relay_po
                 std::string from_id = json_get_str(line, "from_id");
 
                 std::shared_ptr<DeviceInfo> target;
+                bool target_updating = false;
                 {
                     std::lock_guard<std::mutex> lk(g_dev_mtx);
                     auto it = g_devices.find(target_id);
                     if (it != g_devices.end()) target = it->second;
+                    auto up = g_updating.find(target_id);
+                    target_updating = up != g_updating.end() && now_ms() - up->second < kUpdatingMs;
                 }
 
                 auto reply_err = [&](const std::string& msg) {
@@ -396,7 +437,7 @@ void handle_signal_client(sock_t csock, sockaddr_in peer_addr, uint16_t relay_po
                 };
 
                 if (!target) {
-                    reply_err("Target device offline");
+                    reply_err(target_updating ? "Target device updating" : "Target device offline");
                     continue;
                 }
                 if (!target->token.empty() && target->token != req_token) {

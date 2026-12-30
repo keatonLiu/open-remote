@@ -45,6 +45,8 @@ public:
                         int fps, int bitrate_kbps);
     void SendDisconnect(const QString& session_id, const QString& target_id, const QString& reason = {});
     void DisconnectFromServer();
+    void QueryStatus(const QStringList& device_ids); // answered by deviceStatus, or not at all by an old server
+    void SendUpdating(); // this computer goes offline for an update
     void SignOff(); // delivers what was sent, then goes offline
     void ForceReconnect();
 
@@ -56,6 +58,7 @@ signals:
     void registered(bool ok, const QString& obs_ip, quint16 relay_port, const QString& error);
     void incomingCall(const IncomingCallInfo& info);
     void connectAck(const ConnectAckInfo& info);
+    void deviceStatus(const QStringList& online, const QStringList& updating);
     void peerDisconnected(const QString& session_id, const QString& reason);
     void logMessage(const QString& msg);
 

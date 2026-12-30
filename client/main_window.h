@@ -17,6 +17,7 @@
 #include <QSystemTrayIcon>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QHash>
 #include <QVector>
 
 #include "power_manager.h"
@@ -92,6 +93,8 @@ private:
     void TellViewerAboutRestart();
     void RequestViewerSession(const QString& target_id, const QString& password);
     void StopUpdateReconnect();
+    void QueryDeviceStatus();
+    void onDeviceStatus(const QStringList& online, const QStringList& updating);
     void SaveDevicesStore();
     void UpsertDeviceRecord(const QString& dev_id, const QString& pwd, const QString& alias, bool mark_favorite_if_new);
     void ToggleFavoriteDevice(const QString& dev_id);
@@ -127,6 +130,10 @@ private:
     QString active_host_peer_id_;
     QString pending_viewer_session_id_;
     QString pending_viewer_alias_;
+    enum class DeviceState { Unknown, Online, Offline, Updating };
+    DeviceState StateOf(const QString& dev_id) const;
+    QHash<QString, DeviceState> device_states_; // what the server last said
+    QTimer status_timer_;
     QString pending_viewer_pwd_;
     UpdateReconnector update_reconnect_; // the computer being viewed restarts for an update
     int pending_viewer_bitrate_ = 8000;

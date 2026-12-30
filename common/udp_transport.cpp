@@ -322,6 +322,7 @@ bool UdpP2PTransport::StartSession(PeerRole role, const PeerCandidates& peer, Pa
         p2p_is_lan_ = false;
         last_p2p_rx_ms_ = 0;
         last_relay_rx_ms_ = 0;
+        last_peer_rx_ms_ = 0;
         session_start_ms_ = NowMs();
         punch_epoch_ = 1;
         rtt_ms_ = 0.0;
@@ -492,6 +493,7 @@ void UdpP2PTransport::RecvLoop() {
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             rx_bytes_ += static_cast<uint64_t>(n);
+            if (hdr->type != PKT_RELAY_BIND_ACK) last_peer_rx_ms_ = now;
         }
 
         if (hdr->type == PKT_RELAY_BIND_ACK) {
@@ -621,6 +623,7 @@ TransportStats UdpP2PTransport::GetStats() const {
     st.rx_bytes = rx_bytes_;
     st.p2p_punch_sent = punch_sent_;
     st.p2p_punch_ack = punch_ack_;
+    if (last_peer_rx_ms_ != 0) st.peer_silent_ms = NowMs() - last_peer_rx_ms_;
     if (p2p_established_) {
         st.active_remote_addr = AddrToString(p2p_addr_);
     } else if (relay_bound_ && has_relay_addr_) {

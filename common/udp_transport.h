@@ -66,6 +66,7 @@ struct TransportStats {
     uint64_t rx_bytes = 0;
     uint64_t p2p_punch_sent = 0;
     uint64_t p2p_punch_ack = 0;
+    int64_t peer_silent_ms = 0; // since the other computer (not the relay server) was last heard; 0 = never yet
 };
 
 class UdpP2PTransport {
@@ -118,6 +119,7 @@ private:
     bool p2p_is_lan_ = false;
     sockaddr_in p2p_addr_{};
     int64_t last_p2p_rx_ms_ = 0;
+    int64_t last_peer_rx_ms_ = 0;
     int64_t last_relay_rx_ms_ = 0;
     int64_t session_start_ms_ = 0;
     uint16_t punch_epoch_ = 1;

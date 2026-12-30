@@ -48,6 +48,19 @@ void SignalClient::DisconnectFromServer() {
     socket_.abort();
 }
 
+void SignalClient::QueryStatus(const QStringList& device_ids) {
+    QJsonObject obj;
+    obj["type"] = "query_status";
+    obj["ids"] = QJsonArray::fromStringList(device_ids);
+    SendJson(obj);
+}
+
+void SignalClient::SendUpdating() {
+    QJsonObject obj;
+    obj["type"] = "updating";
+    SendJson(obj);
+}
+
 void SignalClient::SignOff() {
     auto_reconnect_ = false;
     reconnect_timer_.stop();
@@ -245,6 +258,13 @@ void SignalClient::HandleLine(const QByteArray& line) {
         ack.peer_id = obj.value("peer_id").toString();
         if (ack.ok) ack.candidates = parse_candidates(obj);
         emit connectAck(ack);
+    } else if (type == "device_status") {
+        auto list = [&](const char* key) {
+            QStringList out;
+            for (const auto& v : obj.value(QLatin1String(key)).toArray()) out << v.toString();
+            return out;
+        };
+        emit deviceStatus(list("online"), list("updating"));
     } else if (type == "peer_disconnected") {
         QString raw_sid = obj.value("session_id").toString();
         QString reason = obj.value("reason").toString();

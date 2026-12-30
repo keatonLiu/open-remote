@@ -127,6 +127,7 @@ class SignalServer:
     def __init__(self, relay_port: int):
         self.relay_port = relay_port
         self.devices: dict[str, DeviceRecord] = {}
+        self.updating: dict[str, float] = {}  # gone for an update since
         self.next_token = random.randint(100000, 900000)
 
     def _alloc_token(self) -> int:
@@ -134,6 +135,9 @@ class SignalServer:
         if self.next_token > 0x7FFFFFFF:
             self.next_token = 100000
         return self.next_token
+
+    def _is_updating(self, dev_id: str) -> bool:
+        return time.time() - self.updating.get(dev_id, 0) < 300
 
     async def send_json(self, writer: asyncio.StreamWriter, obj: dict):
         try:
@@ -179,6 +183,7 @@ class SignalServer:
                     rec.pub_port = int(msg.get("pub_port", 0) or rec.udp_port)
                     rec.nat_type = str(msg.get("nat_type", "unknown"))
                     self.devices[dev_id] = rec
+                    self.updating.pop(dev_id, None)
                     my_device_id = dev_id
                     print(f"[SIGNAL] Registered device={dev_id} pub={rec.pub_ip}:{rec.pub_port} nat={rec.nat_type} lan={rec.lan_ips}")
                     await self.send_json(writer, {
@@ -199,6 +204,21 @@ class SignalServer:
                             rec.lan_ips = msg["lan_ips"]
                         rec.last_seen = time.time()
 
+                elif mtype == "updating":
+                    # Sent right before the device goes offline to install a new version
+                    if my_device_id:
+                        self.updating = {k: v for k, v in self.updating.items() if self._is_updating(k)}
+                        self.updating[my_device_id] = time.time()
+
+                elif mtype == "query_status":
+                    ids = msg.get("ids", [])
+                    ids = [str(i) for i in ids[:200]] if isinstance(ids, list) else []
+                    updating = [i for i in ids if self._is_updating(i)]
+                    # Clients ping every 10 s; a computer that lost its network never says goodbye
+                    online = [i for i in ids if i not in updating and i in self.devices
+                              and time.time() - self.devices[i].last_seen < 35]
+                    await self.send_json(writer, {"type": "device_status", "online": online, "updating": updating})
+
                 elif mtype == "connect_req":
                     target_id = str(msg.get("target_id", "")).strip()
                     req_token = str(msg.get("token", ""))
@@ -207,7 +227,8 @@ class SignalServer:
                     if not target:
                         await self.send_json(writer, {
                             "type": "connect_ack", "ok": False, "session_id": session_id,
-                            "error": f"目标设备 {target_id} 不在线"
+                            "error": "Target device updating" if self._is_updating(target_id)
+                                     else f"目标设备 {target_id} 不在线"
                         })
                         continue
                     if target.token and target.token != req_token:
