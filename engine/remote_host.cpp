@@ -778,7 +778,7 @@ void RemoteHost::StreamLoop() {
     int too_heavy = 0;
     int64_t last_big_change_ms = 0;
 
-    // The same when full-size frames take longer to encode than the frame rate allows (4K) while someone drags or
+    // The same when full-size frames really take longer to encode than the frame rate allows while someone drags or
     // scrolls. Not for a video that merely plays: that would keep the text around it soft.
     int motion_run = 0;
     bool shrunk_for_drag = false;
@@ -1049,7 +1049,7 @@ void RemoteHost::StreamLoop() {
                     last_big_change_ms = NowMs();
                 }
                 if (shrink_ == 1 && motion_run >= 2 && NowMs() - last_big_change_ms < 50 &&
-                    NowMs() - last_drag_ms_.load() < 500 && full_encode_ms * 1.3 > 1000.0 / fps) {
+                    NowMs() - last_drag_ms_.load() < 500 && full_encode_ms > 1000.0 / fps) {
                     set_shrink(2);
                     shrunk_for_drag = shrink_ > 1;
                     need_idr = force_idr_.exchange(false) || need_idr;

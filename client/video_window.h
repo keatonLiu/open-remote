@@ -3,6 +3,7 @@
 #include <atomic>
 #include <QButtonGroup>
 #include <QElapsedTimer>
+#include <QSize>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QImage>
@@ -234,6 +235,8 @@ private:
 
     int cur_bitrate_kbps_ = 30000;
     int cur_fps_ = 60;
+    QSize sent_max_size_; // picture size limit the host was told
+    QSize MaxPictureSize() const;
     uint8_t cur_codec_ = CODEC_H264;
     bool initial_qos_sent_ = false;
     bool auto_clipboard_ = true;

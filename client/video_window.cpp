@@ -18,6 +18,7 @@
 #include <QPainterPath>
 #include <QPixmap>
 #include <QResizeEvent>
+#include <QScreen>
 #include <QSettings>
 #include <QSizeGrip>
 #include <QSysInfo>
@@ -2140,21 +2141,32 @@ void VideoWindow::onLocalClipboardChanged() {
     viewer_.SendClipboard(txt.toUtf8().toStdString());
 }
 
+// The preset's size, but never more pixels than this screen can show: a 4K picture takes the host twice as long to
+// encode as its frame rate allows, only to be scaled down here.
+QSize VideoWindow::MaxPictureSize() const {
+    QSize preset(3840, 2160);
+    if (cur_bitrate_kbps_ <= 4500) preset = QSize(1280, 720);
+    else if (cur_bitrate_kbps_ <= 9000) preset = QSize(1920, 1080);
+    else if (cur_bitrate_kbps_ <= 18000) preset = QSize(2560, 1440);
+    const QScreen* s = screen();
+    if (!s) return preset;
+    const QSizeF px = QSizeF(s->size()) * s->devicePixelRatio();
+    // The host turns the limit around for a portrait display
+    const int w = qRound(std::max(px.width(), px.height()));
+    const int h = qRound(std::min(px.width(), px.height()));
+    if (w < 1280 || h < 720) return preset;
+    return QSize(std::min(preset.width(), w), std::min(preset.height(), h));
+}
+
 void VideoWindow::onApplyQuality(int bitrate_kbps, int fps) {
     cur_bitrate_kbps_ = bitrate_kbps;
     cur_fps_ = fps;
     QosConfigPayload cfg{};
     cfg.target_bitrate_kbps = static_cast<uint32_t>(cur_bitrate_kbps_);
     cfg.target_fps = static_cast<uint16_t>(cur_fps_);
-    if (cur_bitrate_kbps_ <= 4500) {
-        cfg.max_width = 1280; cfg.max_height = 720;
-    } else if (cur_bitrate_kbps_ <= 9000) {
-        cfg.max_width = 1920; cfg.max_height = 1080;
-    } else if (cur_bitrate_kbps_ <= 18000) {
-        cfg.max_width = 2560; cfg.max_height = 1440;
-    } else {
-        cfg.max_width = 3840; cfg.max_height = 2160;
-    }
+    sent_max_size_ = MaxPictureSize();
+    cfg.max_width = static_cast<uint16_t>(sent_max_size_.width());
+    cfg.max_height = static_cast<uint16_t>(sent_max_size_.height());
     cfg.fec_enabled = 1;
     cfg.codec_type = cur_codec_;
     viewer_.SendQosConfig(cfg);
@@ -2210,6 +2222,8 @@ void VideoWindow::onStatsTick() {
     if (connected && !initial_qos_sent_) {
         initial_qos_sent_ = true;
         onApplyQuality(cur_bitrate_kbps_, cur_fps_);
+    } else if (connected && !(QGuiApplication::mouseButtons() & Qt::LeftButton) && MaxPictureSize() != sent_max_size_) {
+        onApplyQuality(cur_bitrate_kbps_, cur_fps_); // moved to another screen
     }
     if (connected && pending_action_ != PendingToolAction::None) {
         auto act = pending_action_;

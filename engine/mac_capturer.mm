@@ -59,6 +59,9 @@ void ComputeCappedCaptureSize(uint32_t raw_w, uint32_t raw_h, uint32_t max_w, ui
         w = static_cast<uint32_t>((static_cast<uint64_t>(w) * eff_mh) / h);
         h = eff_mh;
     }
+    // The encoder takes a width that is a multiple of 16 as it is; any other costs it an extra copy (4 ms at 4K).
+    // Only when scaling anyway: a native-size picture must stay pixel for pixel.
+    if (w != raw_w) w &= ~15u;
     out_w = std::max<uint32_t>(64, w & ~1u);
     out_h = std::max<uint32_t>(64, h & ~1u);
 }
@@ -110,6 +113,9 @@ SCStreamConfiguration* MakeStreamConfig(uint32_t cap_w, uint32_t cap_h, int fps)
     // the rate falls towards 30. The display limits the real rate, the stream thread takes only the newest frame.
     cfg.minimumFrameInterval = CMTimeMake(1, (fps > 0 ? fps : 60) * 2);
     cfg.showsCursor = NO;
+    if (@available(macOS 14.0, *)) {
+        cfg.preservesAspectRatio = NO; // the size may be a few pixels off the exact ratio: no black line for that
+    }
     // Map Display P3 desktop cleanly into sRGB for accurate, vivid BT.709 encoding on all receivers
     cfg.colorSpaceName = kCGColorSpaceSRGB;
     // We hold up to three buffers (newest, being encoded, last static picture); leave ScreenCaptureKit enough
