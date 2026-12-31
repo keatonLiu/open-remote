@@ -57,6 +57,7 @@ public:
 
     void ShowAndActivate();
     void PrepareQuit();
+    void QuitForUpdate(); // another program puts the new version in place and starts it
 
 protected:
     void closeEvent(QCloseEvent* event) override;

@@ -50,21 +50,31 @@ jobs:
           cmd.exe /c build_ci.bat
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          New-Item -ItemType Directory -Force -Path dist_win\OpenRemote-Windows-x86_64 | Out-Null
-          Copy-Item build_win\OpenRemote.exe dist_win\OpenRemote-Windows-x86_64\
-          Copy-Item build_win\openremote_server.exe dist_win\OpenRemote-Windows-x86_64\
-          Copy-Item build_win\openremote_service.exe dist_win\OpenRemote-Windows-x86_64\
-          Copy-Item build_win\openremote_selftest.exe dist_win\OpenRemote-Windows-x86_64\
-          & "$qtDir\bin\windeployqt.exe" --release --no-translations --no-opengl-sw --no-system-d3d-compiler dist_win\OpenRemote-Windows-x86_64\OpenRemote.exe
+          $app = "dist_win\OpenRemote"
+          .\windows\stage.ps1 -BuildDir build_win -QtDir $qtDir -VsDir $vsPath -To $app
+          .\windows\build_msi.ps1 -Source $app -Version "1.2.$buildNum" -Out dist_win\OpenRemote-Windows-x86_64.msi
+          .\windows\build_msi.ps1 -Source $app -Version "1.2.$([int]$buildNum + 1)" -Out dist_win\next.msi # to test an update
+
+          # Copies that were only unpacked update themselves from an archive
+          Copy-Item build_win\openremote_server.exe, build_win\openremote_selftest.exe $app
+          Compress-Archive -Path $app\* -DestinationPath dist_win\OpenRemote-Windows-x86_64.zip -Force
+
+      - name: Test installing, updating & removing
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Qt\6.8.3\msvc2022_64\bin;$env:PATH"
+          build_win\update_script_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tests\msi_test.ps1 -Msi dist_win\OpenRemote-Windows-x86_64.msi -Next dist_win\next.msi -Portable dist_win\OpenRemote -ScriptWriter build_win\update_script_test.exe
 
-          Compress-Archive -Path dist_win\OpenRemote-Windows-x86_64\* -DestinationPath dist_win\OpenRemote-Windows-x86_64.zip -Force
-
-      - name: Upload Windows x86_64 ZIP artifact
+      - name: Upload Windows x86_64 packages
         uses: actions/upload-artifact@v4
         with:
           name: OpenRemote-Windows-x86_64
-          path: dist_win/OpenRemote-Windows-x86_64.zip
+          path: |
+            dist_win/OpenRemote-Windows-x86_64.msi
+            dist_win/OpenRemote-Windows-x86_64.zip
 
   build-macos-arm64:
     name: macOS arm64 (Self-Hosted Apple Silicon)
@@ -210,10 +220,10 @@ jobs:
           BUILD_NUM="$(git rev-list --count HEAD)"
           TAG="v1.2.${BUILD_NUM}"
           mkdir -p release_out
-          cp release_assets/OpenRemote-Windows-x86_64/OpenRemote-Windows-x86_64.zip release_out/
+          cp release_assets/OpenRemote-Windows-x86_64/OpenRemote-Windows-x86_64.{msi,zip} release_out/
           cp release_assets/OpenRemote-macOS-arm64/OpenRemote-macOS-arm64.dmg release_out/
           python3 .github/release_notes.py "$BUILD_NUM" "${COMMIT_SHA:0:7}" "$(git log -1 --pretty=%s)" release_out
-          ASSETS="release_out/OpenRemote-Windows-x86_64.zip release_out/OpenRemote-macOS-arm64.dmg"
+          ASSETS="release_out/OpenRemote-Windows-x86_64.msi release_out/OpenRemote-macOS-arm64.dmg"
 
           if gh release view "$TAG" >/dev/null 2>&1; then # the job was run again
             gh release upload "$TAG" $ASSETS --clobber
@@ -222,11 +232,12 @@ jobs:
             gh release create "$TAG" $ASSETS --title "OpenRemote $TAG" --notes-file release_out/notes.md --target "$COMMIT_SHA" --latest
           fi
 
-          # Installed programs look for version.json under the tag "latest"
+          # Installed programs look for version.json under the tag "latest". The archive is only there: it is what Windows
+          # programs that were unpacked instead of installed update themselves from, among them all up to 1.2.72.
           CHANNEL_NOTES="供程序自动更新使用，内容与 $TAG 相同。更新内容请看 [$TAG](https://github.com/${GITHUB_REPOSITORY}/releases/tag/$TAG)。"
           if ! gh release view latest >/dev/null 2>&1; then
             gh release create latest --title "自动更新通道" --notes "$CHANNEL_NOTES" --target main --latest=false
           fi
-          gh release upload latest $ASSETS --clobber
+          gh release upload latest $ASSETS release_out/OpenRemote-Windows-x86_64.zip --clobber
           gh release upload latest release_out/version.json --clobber
           gh release edit latest --title "自动更新通道（$TAG）" --notes "$CHANNEL_NOTES" --latest=false

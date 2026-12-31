@@ -105,6 +105,12 @@ int main(int argc, char* argv[]) {
                     if (data.contains("SHOW")) {
                         win.ShowAndActivate();
                     }
+                    if (data.contains("UPDATE")) { // from the installer, which waits for the end of this process
+                        client->write("OK\n");
+                        client->waitForBytesWritten(200);
+                        QTimer::singleShot(0, &win, &openremote::MainWindow::QuitForUpdate);
+                        return; // the connection ends with this process
+                    }
                     client->disconnectFromServer();
                     client->deleteLater();
                 });
@@ -135,5 +141,7 @@ int main(int argc, char* argv[]) {
         QObject::connect(beat, &QTimer::timeout, &win, [&win]() { openremote::self_heal::Beat(win.isVisible()); });
         beat->start(1000);
     }
-    return app.exec();
+    const int result = app.exec();
+    openremote::Logf("App", "Ended OpenRemote profile=%s", profile.toUtf8().constData());
+    return result;
 }

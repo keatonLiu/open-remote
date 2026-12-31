@@ -1,0 +1,76 @@
+<!-- The Windows installer. Built by windows/build_msi.ps1.
+     It installs for the current user only: updating a computer nobody sits at must not wait for an administrator. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="OpenRemote" Manufacturer="keatonLiu" Version="$(Version)" Language="2052" Scope="perUser"
+           UpgradeCode="6E0B7C0D-52C4-4B2F-9E0B-6A1D3F7C9A41">
+    <SummaryInformation Description="OpenRemote 远程桌面" />
+    <!-- The old version is taken back if the new one cannot be installed -->
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="已经安装了更新版本的 OpenRemote。" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon" SourceFile="app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/keatonLiu/open-remote" />
+    <Property Id="REINSTALLMODE" Value="amus" /> <!-- also over files that were unpacked into the same folder before -->
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" /> <!-- CloseApp does it -->
+
+    <!-- An update goes to the folder chosen before, and does not bring back a desktop shortcut that was deleted -->
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="InstallDir" Root="HKCU" Key="Software\OpenRemote\Installer" Name="InstallDir" Type="raw" />
+    </Property>
+    <Property Id="DESKTOPLINK" Secure="yes">
+      <DirectorySearch Id="Desktop" Path="[DesktopFolder]" Depth="0">
+        <FileSearch Id="DesktopLink" Name="OpenRemote.lnk" />
+      </DirectorySearch>
+    </Property>
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="Programs" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="OpenRemote" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="OpenRemote">
+      <Component Id="App" Directory="INSTALLFOLDER">
+        <File Id="AppExe" Source="!(bindpath.app)\OpenRemote.exe" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\OpenRemote\Installer" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+      </Component>
+      <Files Directory="INSTALLFOLDER" Include="!(bindpath.app)\**">
+        <Exclude Files="!(bindpath.app)\OpenRemote.exe" />
+      </Files>
+      <Component Id="StartMenuLink" Directory="ProgramMenuFolder">
+        <Shortcut Id="StartMenu" Name="OpenRemote" Target="[INSTALLFOLDER]OpenRemote.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\OpenRemote\Installer" Name="StartMenuLink" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="DesktopLinkFile" Directory="DesktopFolder" Condition="NOT WIX_UPGRADE_DETECTED OR DESKTOPLINK">
+        <Shortcut Id="Desktop" Name="OpenRemote" Target="[INSTALLFOLDER]OpenRemote.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\OpenRemote\Installer" Name="DesktopLink" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- See service/setup.h -->
+    <Binary Id="Setup" SourceFile="!(bindpath.app)\openremote_service.exe" />
+    <CustomAction Id="CloseApp" BinaryRef="Setup" ExeCommand="--close-app &quot;[INSTALLFOLDER].&quot;" Return="ignore" />
+    <CustomAction Id="CleanUp" BinaryRef="Setup" ExeCommand="--clean-up [UILevel] &quot;[INSTALLFOLDER].&quot;" Return="ignore" />
+    <!-- By itself, not with a box to tick on the last page: whoever installs it by remote control would be locked out.
+         NOSTART=1 is for the update from within the program, which starts it after a failure as well. -->
+    <CustomAction Id="StartApp" FileRef="AppExe" ExeCommand="" Return="asyncNoWait" />
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
+    <InstallExecuteSequence>
+      <Custom Action="CloseApp" Before="InstallValidate" />
+      <Custom Action="CleanUp" After="CloseApp" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="StartApp" After="InstallFinalize" Condition="NOT REMOVE AND NOT NOSTART" />
+    </InstallExecuteSequence>
+
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUIDialogBmp" Value="installer_welcome.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="installer_banner.bmp" />
+    <UI> <!-- without the page for a license -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="NOT Installed" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" />
+    </UI>
+  </Package>
+</Wix>

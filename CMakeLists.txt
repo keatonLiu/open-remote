@@ -137,6 +137,7 @@ if(WIN32 OR APPLE)
         client/settings_widgets.h
         client/vector_icon.h
         client/picture_filter.h
+        client/update_script.h
         client/settings_page.cpp
         client/main_window.cpp
         client/main.cpp
@@ -159,7 +160,7 @@ if(WIN32 OR APPLE)
         )
 
         # Optional system service for the lock screen and UAC prompts. A single file that is copied to Program Files.
-        add_executable(openremote_service WIN32 service/main.cpp service/agent.cpp common/logger.cpp
+        add_executable(openremote_service WIN32 service/main.cpp service/agent.cpp service/setup.cpp common/logger.cpp
             engine/dxgi_capturer.cpp engine/secure_desktop.cpp engine/input_injector.cpp windows/app.rc)
         add_executable(secure_desktop_test tests/secure_desktop_test.cpp service/agent.cpp common/logger.cpp
             engine/dxgi_capturer.cpp engine/secure_desktop.cpp engine/input_injector.cpp)
@@ -269,6 +270,10 @@ if(WIN32 OR APPLE)
     target_include_directories(rate_controller_test PRIVATE engine)
     if(WIN32)
         target_compile_definitions(rate_controller_test PRIVATE NOMINMAX)
+
+        add_executable(update_script_test tests/update_script_test.cpp)
+        target_include_directories(update_script_test PRIVATE client)
+        target_link_libraries(update_script_test PRIVATE Qt6::Core)
 
         # Needs a real screen and GPU, so it is not run on CI
         add_executable(picture_fit_test tests/picture_fit_test.cpp common/logger.cpp engine/mf_h264_codec.cpp engine/nv12_scaler.cpp)

@@ -13,6 +13,8 @@ server/build/
 *.exp
 *.lib
 *.dmg
+*.msi
+*.wixpdb
 *.app/
 
 # Bundled third-party SDKs (auto-downloaded via aqt / Homebrew)

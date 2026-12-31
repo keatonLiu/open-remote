@@ -33,12 +33,13 @@ def main():
         "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "notes": log[0][1],
         "changelog": [{"build": b, "notes": n} for b, n in log[:30]],
-        "windows_url": f"{assets}/OpenRemote-Windows-x86_64.zip",
+        "windows_url": f"{REPO}/releases/download/latest/OpenRemote-Windows-x86_64.zip",  # for copies that were unpacked
+        "windows_msi_url": f"{assets}/OpenRemote-Windows-x86_64.msi",
         "macos_url": f"{assets}/OpenRemote-macOS-arm64.dmg",
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     (out / "notes.md").write_text(
         f"## 更新内容\n\n{log[0][1]}\n\n## 下载\n\n"
-        f"- Windows：`OpenRemote-Windows-x86_64.zip`，解压后运行 `OpenRemote.exe`\n"
+        f"- Windows：`OpenRemote-Windows-x86_64.msi`，双击安装，不需要管理员权限\n"
         f"- Mac（Apple 芯片）：`OpenRemote-macOS-arm64.dmg`\n\n已安装的程序会自动提示更新。\n", encoding="utf-8")
 
 

@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include "secure_desktop.h"
+#include "update_script.h"
 #include <QBuffer>
 #endif
 
@@ -1464,7 +1465,8 @@ void MainWindow::CheckForUpdates(bool silent) {
 #ifdef __APPLE__
         QString dl_url = o.value("macos_url").toString();
 #else
-        QString dl_url = o.value("windows_url").toString();
+        // windows_url is an archive, also for the versions up to 1.2.72, which know nothing else
+        QString dl_url = o.value(IsInstalledCopy(QCoreApplication::applicationFilePath()) ? "windows_msi_url" : "windows_url").toString();
 #endif
 
         bool has_update = false;
@@ -1530,7 +1532,8 @@ void MainWindow::StartDownloadAndInstallUpdate(const QString& url_str, const QSt
 #ifdef __APPLE__
     QString pkg_path = tmp_dir + QStringLiteral("/OpenRemote-macOS-arm64.dmg");
 #else
-    QString pkg_path = tmp_dir + QStringLiteral("/OpenRemote-Windows-x86_64.zip");
+    const bool msi = url_str.endsWith(QStringLiteral(".msi"), Qt::CaseInsensitive);
+    QString pkg_path = tmp_dir + (msi ? QStringLiteral("/OpenRemote-Windows-x86_64.msi") : QStringLiteral("/OpenRemote-Windows-x86_64.zip"));
 #endif
     QFile::remove(pkg_path);
     auto* out_file = new QFile(pkg_path, this);
@@ -1611,24 +1614,14 @@ void MainWindow::StartDownloadAndInstallUpdate(const QString& url_str, const QSt
 
         const qint64 pid = QCoreApplication::applicationPid();
 #ifdef _WIN32
-        QString install_dir = QDir::toNativeSeparators(QCoreApplication::applicationDirPath());
-        QString exe_path = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
-        QString zip_native = QDir::toNativeSeparators(pkg_path);
-        QString stage_dir = QDir::toNativeSeparators(tmp_dir + QStringLiteral("/stage"));
-        QString ps_path = QDir::toNativeSeparators(tmp_dir + QStringLiteral("/apply_update.ps1"));
-
-        QFile ps(ps_path);
-        if (ps.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-            QTextStream ts(&ps);
-            ts << "$ErrorActionPreference = 'SilentlyContinue'\n"
-               << "Wait-Process -Id " << pid << " -Timeout 20\n"
-               << "Start-Sleep -Milliseconds 600\n"
-               << "Remove-Item -Recurse -Force '" << stage_dir << "'\n"
-               << "Expand-Archive -Path '" << zip_native << "' -DestinationPath '" << stage_dir << "' -Force\n"
-               << "Copy-Item -Path '" << stage_dir << "\\*' -Destination '" << install_dir << "' -Recurse -Force\n"
-               << "Start-Process -FilePath '" << exe_path << "' -WorkingDirectory '" << install_dir << "'\n"
-               << "Remove-Item -Recurse -Force '" << stage_dir << "'\n";
-            ps.close();
+        const QString exe = QCoreApplication::applicationFilePath(), ps_path = QDir::toNativeSeparators(tmp_dir + QStringLiteral("/apply_update.ps1"));
+        const QString script = pkg_path.endsWith(QStringLiteral(".msi"))
+            ? UpdateScript::ForInstaller(pid, pkg_path, exe, tmp_dir + QStringLiteral("/install.log"))
+            : UpdateScript::ForArchive(pid, pkg_path, tmp_dir + QStringLiteral("/stage"), exe);
+        if (!UpdateScript::Write(ps_path, script)) {
+            remote_host_.SendUpdateState(HOST_UPDATE_NONE, 0);
+            QMessageBox::warning(this, QStringLiteral("更新失败"), QStringLiteral("无法写入临时文件：%1").arg(ps_path));
+            return;
         }
         QProcess installer;
         // Started from a PowerShell 7 prompt we inherit its module path, and with those modules the Windows
@@ -1641,9 +1634,7 @@ void MainWindow::StartDownloadAndInstallUpdate(const QString& url_str, const QSt
             {QStringLiteral("-NoProfile"), QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"),
              QStringLiteral("-WindowStyle"), QStringLiteral("Hidden"), QStringLiteral("-File"), ps_path});
         installer.startDetached();
-        TellViewerAboutRestart();
-        PrepareQuit();
-        QCoreApplication::quit();
+        QuitForUpdate();
 #elif defined(__APPLE__)
         QString sh_path = tmp_dir + QStringLiteral("/apply_update.sh");
         QFile sh(sh_path);
@@ -1668,11 +1659,15 @@ void MainWindow::StartDownloadAndInstallUpdate(const QString& url_str, const QSt
             sh.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
         }
         QProcess::startDetached(QStringLiteral("/bin/bash"), {sh_path});
-        TellViewerAboutRestart();
-        PrepareQuit();
-        QCoreApplication::quit();
+        QuitForUpdate();
 #endif
     });
+}
+
+void MainWindow::QuitForUpdate() {
+    TellViewerAboutRestart();
+    PrepareQuit();
+    QCoreApplication::quit();
 }
 
 // The viewer keeps its window open and reconnects by itself (UpdateReconnector). Signing off right away matters: as

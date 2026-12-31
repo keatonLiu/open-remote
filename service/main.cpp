@@ -2,7 +2,9 @@
 // screen or a UAC prompt is showing. The service itself only keeps the agent running in the session at the console.
 //   --install <path of OpenRemote.exe>   --uninstall     (as administrator)
 //   --service, --agent                                   (internal)
+//   --close-app, --clean-up, --clean-up-admin            (for the installer, see setup.h)
 #include <windows.h>
+#include <msi.h>
 #include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -15,6 +17,7 @@
 #include "agent.h"
 #include "logger.h"
 #include "secure_desktop.h"
+#include "setup.h"
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "ole32.lib")
@@ -230,7 +233,9 @@ int Install(const std::wstring& app) {
     return ok ? 0 : 15;
 }
 
-int Uninstall() {
+} // namespace
+
+int openremote::UninstallService() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) return 11;
     if (SC_HANDLE svc = OpenServiceW(scm, kSecureServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE)) {
@@ -256,14 +261,25 @@ int Uninstall() {
     return 0;
 }
 
-} // namespace
-
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     const std::wstring mode = argc > 1 ? argv[1] : L"";
     if (mode == L"--install") return Install(argc > 2 ? argv[2] : L"");
-    if (mode == L"--uninstall") return Uninstall();
+    if (mode == L"--uninstall") return UninstallService();
+    if (mode == L"--close-app" && argc > 2) return CloseApp(argv[2], argc > 3 ? argv[3] : L"default");
+    if (mode == L"--clean-up" && argc > 3) {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const int result = CleanUp(argv[3], _wtoi(argv[2]) > INSTALLUILEVEL_NONE);
+        if (SUCCEEDED(com)) CoUninitialize();
+        return result;
+    }
+    if (mode == L"--clean-up-admin" && argc > 2) {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const int result = CleanUpAsAdmin(argv[2]);
+        if (SUCCEEDED(com)) CoUninitialize();
+        return result;
+    }
     if (mode == L"--agent") {
         InitLogger("agent");
         return RunAgent();

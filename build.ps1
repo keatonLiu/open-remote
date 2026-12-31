@@ -1,3 +1,4 @@
+param([switch]$Msi) # also makes the installer, in dist_win\
 $ErrorActionPreference = "Stop"
 
 $Root = $PSScriptRoot
@@ -50,14 +51,15 @@ Remove-Item -Force $batPath -ErrorAction SilentlyContinue
 if ($rc -ne 0) { throw "Build failed with exit code $rc" }
 
 Write-Host "=== Packaging standalone binaries to $DistDir ===" -ForegroundColor Cyan
-New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
-Copy-Item -Force (Join-Path $BuildDir "OpenRemote.exe") $DistDir
+& (Join-Path $Root "windows\stage.ps1") -BuildDir $BuildDir -QtDir $QtDir -VsDir $VsDir -To $DistDir
 Copy-Item -Force (Join-Path $BuildDir "openremote_server.exe") $DistDir
-Copy-Item -Force (Join-Path $BuildDir "openremote_service.exe") $DistDir
 Copy-Item -Force (Join-Path $BuildDir "openremote_selftest.exe") $DistDir
 
-$WinDeployQt = Join-Path $QtDir "bin\windeployqt.exe"
-& $WinDeployQt --release --no-translations --no-opengl-sw --no-system-d3d-compiler (Join-Path $DistDir "OpenRemote.exe")
-if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
+if ($Msi) {
+    $Stage = Join-Path $Root "dist_win\OpenRemote"
+    if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
+    & (Join-Path $Root "windows\stage.ps1") -BuildDir $BuildDir -QtDir $QtDir -VsDir $VsDir -To $Stage
+    & (Join-Path $Root "windows\build_msi.ps1") -Source $Stage -Version "1.2.$BuildNum" -Out (Join-Path $Root "dist_win\OpenRemote-Windows-x86_64.msi")
+}
 
 Write-Host "=== DONE! Standalone outputs in $DistDir ===" -ForegroundColor Green

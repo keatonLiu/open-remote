@@ -28,6 +28,12 @@
 - `server/`：跨平台 C++ 单二进制信令/STUN/Relay 服务端（`src/main.cpp`）与零依赖 Python 3 便携版（`signal_relay_server.py`）
 - `.github/workflows/build-all.yml`：GitHub Actions 自动化构建工作流（Windows x86_64、macOS arm64）
 
+## 安装
+
+在 [Releases](https://github.com/keatonLiu/open-remote/releases/latest) 下载：
+- **Windows**：`OpenRemote-Windows-x86_64.msi`，双击安装。只为当前用户安装，不需要管理员权限；默认位置是 `%LOCALAPPDATA%\Programs\OpenRemote`，安装时可以更改。静默安装：`msiexec /i OpenRemote-Windows-x86_64.msi /qn`
+- **macOS (Apple Silicon)**：`OpenRemote-macOS-arm64.dmg`
+
 ## 部署自建服务端（Linux / Windows）
 
 开放防火墙端口：
@@ -52,7 +58,7 @@
 ```powershell
 .\build.ps1
 ```
-编译与独立运行时产物输出至 `dist/`。支持多实例参数测试：
+编译与独立运行时产物输出至 `dist/`；加上 `-Msi` 还会在 `dist_win/` 生成安装包。支持多实例参数测试：
 ```powershell
 .\dist\OpenRemote.exe --profile host
 .\dist\OpenRemote.exe --profile viewer
