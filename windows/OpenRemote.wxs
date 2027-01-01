@@ -58,6 +58,9 @@
     <!-- By itself, not with a box to tick on the last page: whoever installs it by remote control would be locked out.
          NOSTART=1 is for the update from within the program, which starts it after a failure as well. -->
     <CustomAction Id="StartApp" FileRef="AppExe" ExeCommand="" Return="asyncNoWait" />
+    <!-- Otherwise Windows Installer asks every drive for its free space to choose one, which nothing here uses. With a
+         defective or sleeping drive that takes minutes, twice in an update. -->
+    <SetProperty Id="ROOTDRIVE" Value="[WindowsVolume]" Before="CostInitialize" Sequence="both" />
     <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
     <InstallExecuteSequence>
       <Custom Action="CloseApp" Before="InstallValidate" />

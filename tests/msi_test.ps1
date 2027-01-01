@@ -66,6 +66,9 @@ Check "it listens" (Until { [IO.File]::Exists("\\.\pipe\OpenRemote_IPC_default")
 Start-Sleep 1
 $id = (Get-ItemProperty $settings).device_id
 Check "installed" ((Msiexec "/i `"$Msi`" /qn") -eq 0)
+$log = Get-Content (Join-Path $Logs "$run.log") -Raw
+$set = $log.IndexOf("Adding ROOTDRIVE property")
+Check "the drives are not searched for free space" ($set -gt 0 -and $set -lt $log.IndexOf("Doing action: CostInitialize"))
 Check "the copy has ended, by itself" ((Running $old).Count -eq 0 -and (Goodbyes) -eq 1)
 Check "the installed one runs" (Until { (Running $exe).Count -eq 1 })
 Start-Sleep 4
