@@ -255,6 +255,13 @@ if(WIN32 OR APPLE)
         target_link_libraries(host_services_test PRIVATE ws2_32 iphlpapi shell32 advapi32)
     endif()
 
+    add_executable(udp_transport_test tests/udp_transport_test.cpp common/logger.cpp common/udp_transport.cpp)
+    target_include_directories(udp_transport_test PRIVATE common)
+    if(WIN32)
+        target_compile_definitions(udp_transport_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(udp_transport_test PRIVATE ws2_32 iphlpapi)
+    endif()
+
     # Reconnecting to a host that restarts for an update
     add_executable(update_reconnect_test tests/update_reconnect_test.cpp)
     target_include_directories(update_reconnect_test PRIVATE client)

@@ -202,7 +202,7 @@ struct RelayBindPayload {
 
 struct PunchPayload {
     uint8_t  role;           // PeerRole
-    uint8_t  candidate_kind; // 0=LAN, 1=WAN, 2=SYMMETRIC_PREDICT
+    uint8_t  candidate_kind; // 0=LAN, 1=WAN, 2=SYMMETRIC_PREDICT, 3=IPv6
     uint16_t punch_epoch;
     uint64_t timestamp_us;
 };

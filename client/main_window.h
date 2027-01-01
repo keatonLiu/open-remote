@@ -93,7 +93,7 @@ private:
     QWidget* BuildSettingsPage(); // settings_page.cpp
     void onProbed(const NatProbeResult& result);
     void RefreshNetworkStatus();
-    static QStringList CurrentLanIps();
+    static QStringList CurrentLanIps(); // and the public IPv6 addresses
 #ifdef _WIN32
     void EnsureFirewallRule();
     bool firewall_blocked_ = false;

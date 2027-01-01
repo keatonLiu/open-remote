@@ -2648,14 +2648,11 @@ void VideoWindow::onStatsTick() {
 
     QString chan = QStringLiteral("UDP 打洞中");
     if (st.transport.mode == LinkMode::P2P_LAN) chan = QStringLiteral("UDP P2P (局域网)");
-    else if (st.transport.mode == LinkMode::P2P_WAN) chan = QStringLiteral("UDP P2P");
+    else if (st.transport.mode == LinkMode::P2P_WAN) chan = st.transport.direct_ipv6 ? QStringLiteral("UDP P2P (IPv6)") : QStringLiteral("UDP P2P");
     else if (st.transport.mode == LinkMode::RELAY) chan = QStringLiteral("UDP 中继");
     pop_channel_val_->setText(chan);
 
-    // Strip port from active_remote_addr for clean IP display
-    QString active_ip = QString::fromStdString(st.transport.active_remote_addr);
-    int colon = active_ip.indexOf(':');
-    if (colon > 0) active_ip = active_ip.left(colon);
+    const QString active_ip = QString::fromStdString(st.transport.active_remote_ip);
     if (!active_ip.isEmpty()) pop_host_ip_val_->setText(active_ip);
     else if (!remote_pub_ip_.isEmpty()) pop_host_ip_val_->setText(remote_pub_ip_);
 

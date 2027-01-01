@@ -59,6 +59,10 @@ jobs:
           Copy-Item build_win\openremote_server.exe, build_win\openremote_selftest.exe $app
           Compress-Archive -Path $app\* -DestinationPath dist_win\OpenRemote-Windows-x86_64.zip -Force
 
+      - name: Test direct connections
+        timeout-minutes: 1
+        run: build_win\udp_transport_test.exe
+
       - name: Test installing, updating & removing
         timeout-minutes: 8
         shell: pwsh
@@ -151,9 +155,10 @@ jobs:
           chmod +x build_macos.sh
           ./build_macos.sh
 
-      - name: Test remote terminal & port mapping shutdown
+      - name: Test direct connections, remote terminal & port mapping shutdown
         timeout-minutes: 2
         run: |
+          ./build_macos/udp_transport_test
           ./build_macos/host_services_test
           ./build_macos/self_heal_test
           ./build_macos/update_reconnect_test

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -41,6 +42,20 @@ enum class LinkMode {
     RELAY        = 4,
 };
 
+// An address and port of either IP version
+union UdpEndpoint {
+    sockaddr sa;
+    sockaddr_in v4;
+    sockaddr_in6 v6;
+
+    UdpEndpoint() : v6{} {}
+    bool IsV6() const { return sa.sa_family == AF_INET6; }
+    socklen_t Size() const { return IsV6() ? sizeof(v6) : sizeof(v4); }
+    bool operator==(const UdpEndpoint& o) const;
+    std::string Ip() const;
+    std::string ToString() const; // 1.2.3.4:5 or [1:2::3]:5
+};
+
 struct NatProbeResult {
     bool ok = false;
     std::string public_ip;
@@ -50,7 +65,7 @@ struct NatProbeResult {
 };
 
 struct PeerCandidates {
-    std::vector<std::string> lan_ips;
+    std::vector<std::string> lan_ips; // also public IPv6 addresses: nothing translates those, so the port is the same
     uint16_t lan_udp_port = 0;
     std::string pub_ip;
     uint16_t pub_port = 0;
@@ -63,6 +78,8 @@ struct PeerCandidates {
 struct TransportStats {
     LinkMode mode = LinkMode::DISCONNECTED;
     std::string active_remote_addr;
+    std::string active_remote_ip;
+    bool direct_ipv6 = false;
     double rtt_ms = 0.0;
     uint64_t tx_bytes = 0;
     uint64_t rx_bytes = 0;
@@ -82,6 +99,8 @@ public:
     bool BindLocal(uint16_t preferred_port = 0);
     uint16_t LocalPort() const { return local_port_; }
     static std::vector<std::string> EnumerateLanIPv4s();
+    // Those the internet can reach this computer at, the one it sends from first. Empty without a way out over IPv6.
+    static std::vector<std::string> EnumeratePublicIPv6s();
 
     NatProbeResult ProbeNat(const std::string& server_host, uint16_t stun1_port, uint16_t stun2_port, int timeout_ms = 1200);
 
@@ -95,15 +114,17 @@ public:
 private:
     void RecvLoop();
     void MaintenanceLoop(std::stop_token stop);
-    bool UseDirectPath(const sockaddr_in& from, bool is_lan, int64_t now_ms); // state_mtx_ held; true if that is new
+    bool UseDirectPath(const UdpEndpoint& from, bool is_lan, int64_t now_ms); // state_mtx_ held; true if that is new
     void SendPunchBurst();
     void SendRelayBind();
     void SendPing();
-    bool SendRawTo(const sockaddr_in& dst, uint8_t type, uint8_t flags, uint32_t token, uint32_t seq, Bytes payload);
-    static bool ResolveIPv4(const std::string& host, uint16_t port, sockaddr_in& out);
-    static std::string AddrToString(const sockaddr_in& a);
+    int Receive(std::span<uint8_t> buf, UdpEndpoint& from, int timeout_us); // size of one packet, or <= 0
+    bool SendRawTo(const UdpEndpoint& dst, uint8_t type, uint8_t flags, uint32_t token, uint32_t seq, Bytes payload);
+    static bool ResolveIPv4(const std::string& host, uint16_t port, UdpEndpoint& out);
 
     openremote_sock_t sock_ = kInvalidUdpSock;
+    openremote_sock_t sock6_ = kInvalidUdpSock; // same port; none if the system has IPv6 switched off
+    bool last_was_v6_ = false; // receiving thread
     uint16_t local_port_ = 0;
 
     std::atomic<bool> running_{false};
@@ -112,7 +133,7 @@ private:
 
     PeerRole role_ = ROLE_VIEWER;
     PeerCandidates peer_;
-    sockaddr_in relay_addr_{};
+    UdpEndpoint relay_addr_;
     bool has_relay_addr_ = false;
     PacketCallback on_packet_;
 
@@ -121,7 +142,7 @@ private:
     bool relay_bound_ = false;
     bool p2p_established_ = false;
     bool p2p_is_lan_ = false;
-    sockaddr_in p2p_addr_{};
+    UdpEndpoint p2p_addr_;
     int64_t last_p2p_rx_ms_ = 0;
     int64_t last_peer_rx_ms_ = 0;
     int64_t last_relay_rx_ms_ = 0;
@@ -134,8 +155,8 @@ private:
     uint64_t punch_ack_ = 0;
 
     struct PunchTarget {
-        sockaddr_in addr{};
-        uint8_t kind = 0; // 0=LAN, 1=WAN, 2=PREDICT
+        UdpEndpoint addr;
+        uint8_t kind = 0; // see PunchPayload::candidate_kind
     };
     std::vector<PunchTarget> punch_targets_;
 };

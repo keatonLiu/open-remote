@@ -3137,8 +3137,12 @@ void MainWindow::onProbed(const NatProbeResult& result) {
 QStringList MainWindow::CurrentLanIps() {
     QStringList out;
     for (const auto& ip : UdpP2PTransport::EnumerateLanIPv4s()) out.append(QString::fromStdString(ip));
+    // In the same list, as the server hands that on as it is and older versions skip what they cannot read
+    for (const auto& ip : UdpP2PTransport::EnumeratePublicIPv6s()) out.append(QString::fromStdString(ip));
     return out;
 }
+
+static bool IsIPv6(const QString& ip) { return ip.contains(QLatin1Char(':')); }
 
 // Another Wi-Fi, a cable, a VPN: the addresses other computers were told are wrong from then on
 void MainWindow::WatchNetwork() {
@@ -3151,6 +3155,10 @@ void MainWindow::WatchNetwork() {
         const bool settled = now == seen_lan_ips_;
         seen_lan_ips_ = now;
         if (!settled || now.isEmpty()) return;
+        // Windows and macOS take a new IPv6 address every day. That is no reason to leave the server for a moment.
+        now.removeIf(IsIPv6);
+        known.removeIf(IsIPv6);
+        probe_again_ = now == known;
         onAppendLog(QStringLiteral("[网络] 网络已变化，自动重新探测"));
         probe_failures_ = 0;
         onProbeAndRegister();
@@ -3164,7 +3172,10 @@ void MainWindow::WatchNetwork() {
 
 void MainWindow::RefreshNetworkStatus() {
     QString s;
+    const bool ipv6 = std::ranges::any_of(lan_ips_, IsIPv6);
     if (!signal_client_.IsConnected()) s = QStringLiteral("未连接到服务器，正在自动重试…");
+    else if (ipv6 && nat_info_.ok && nat_info_.nat_type == "cone") s = QStringLiteral("已连接，支持与其他设备直连（包括公网 IPv6）");
+    else if (ipv6) s = QStringLiteral("已连接。有公网 IPv6，与同样有公网 IPv6 的设备可以直连，与其他设备可能会改用服务器中转");
     else if (!nat_info_.ok) s = QStringLiteral("已连接。当前网络可能不支持直连，远程时会改用服务器中转；会自动重新检测");
     else if (nat_info_.nat_type == "cone") s = QStringLiteral("已连接，支持与其他设备直连");
     else s = QStringLiteral("已连接。当前网络限制较多，与部分设备会改用服务器中转");
